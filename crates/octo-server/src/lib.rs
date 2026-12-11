@@ -12,11 +12,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use octo_core::manifest::{self, Manifest, SavedPane};
 use octo_core::{Engine, EngineConfig, EngineEvent};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::Notify;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::{Notify, oneshot};
 use tokio::time::MissedTickBehavior;
 
 /// How often time-based agent state is re-evaluated.
@@ -25,6 +26,9 @@ const TICK: Duration = Duration::from_millis(250);
 /// How often the changes in agent worktrees are re-measured.
 const CHANGES_TICK: Duration = Duration::from_secs(2);
 
+/// How long pane changes are collected before they are saved together.
+const SAVE_DELAY: Duration = Duration::from_millis(100);
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub socket_path: PathBuf,
@@ -32,6 +36,9 @@ pub struct ServerConfig {
     pub agent_hooks: Option<PathBuf>,
     /// How to announce a waiting pane while no client is attached.
     pub notifier: Notifier,
+    /// Where panes are saved, to be restored at the next start; None disables
+    /// both.
+    pub state_path: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -63,6 +70,11 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
         agent_hooks: config.agent_hooks,
         ..EngineConfig::default()
     });
+    // Before accepting connections, so the first client sees every pane.
+    let persistence = match config.state_path {
+        Some(state_path) => start_persistence(&engine, state_path).await,
+        None => None,
+    };
     let shutdown = Arc::new(Notify::new());
     let attached = Arc::new(AtomicUsize::new(0));
 
@@ -133,9 +145,140 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
     if let Some(task) = notifications {
         task.abort();
     }
+    // Finished first, so the panes closed by the shutdown stay saved.
+    if let Some((stop, task)) = persistence {
+        let _ = stop.send(());
+        if let Err(e) = task.await {
+            tracing::warn!("saving panes failed: {e}");
+        }
+    }
     engine.shutdown();
     let _ = std::fs::remove_file(&path);
     Ok(())
+}
+
+/// Restores the panes saved at `path`, then keeps the file up to date until
+/// told to stop. Does neither if the file can't be understood, so that it is
+/// never overwritten.
+async fn start_persistence(
+    engine: &Engine,
+    path: PathBuf,
+) -> Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
+    let events = engine.subscribe();
+    let restored = {
+        let engine = engine.clone();
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || restore_panes(&engine, &path)).await
+    };
+    let repos = match restored {
+        Ok(Ok(repos)) => repos,
+        Ok(Err(e)) => {
+            tracing::error!(path = %path.display(), "not restoring or saving panes: {e}");
+            return None;
+        }
+        Err(e) => {
+            tracing::error!("restoring panes failed: {e}");
+            return None;
+        }
+    };
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(save_on_change(engine.clone(), path, events, repos, stopped));
+    Some((stop, task))
+}
+
+/// Starts every saved pane, plus a shell in each worktree that none of them
+/// owns. Returns the repositories to keep searching for such worktrees.
+fn restore_panes(engine: &Engine, path: &Path) -> Result<Vec<PathBuf>, manifest::ManifestError> {
+    let saved = manifest::load(path)?;
+    for pane in &saved.panes {
+        if let Err(e) = engine.restore(pane) {
+            tracing::error!(name = %pane.name, "restore failed: {e}");
+        }
+    }
+    let mut repos = saved.repos;
+    merge_repos(&mut repos, &saved.panes);
+    let known: Vec<PathBuf> = saved
+        .panes
+        .iter()
+        .filter_map(|p| p.worktree.as_ref())
+        .map(|wt| wt.path.clone())
+        .collect();
+    for result in engine.restore_orphans(&repos, &known) {
+        if let Err(e) = result {
+            tracing::error!("restoring an orphaned worktree failed: {e}");
+        }
+    }
+    Ok(repos)
+}
+
+/// Adds the repositories of `panes` to `repos` and drops those that are gone.
+fn merge_repos(repos: &mut Vec<PathBuf>, panes: &[SavedPane]) {
+    for wt in panes.iter().filter_map(|p| p.worktree.as_ref()) {
+        if !repos.contains(&wt.repo) {
+            repos.push(wt.repo.clone());
+        }
+    }
+    repos.retain(|repo| repo.is_dir());
+}
+
+/// Saves the panes now, after every change to them, and a last time when
+/// `stop` fires.
+async fn save_on_change(
+    engine: Engine,
+    path: PathBuf,
+    mut events: broadcast::Receiver<EngineEvent>,
+    mut repos: Vec<PathBuf>,
+    mut stop: oneshot::Receiver<()>,
+) {
+    let mut written = None;
+    let mut stopping = false;
+    loop {
+        let panes = engine.saved();
+        merge_repos(&mut repos, &panes);
+        let current = Manifest {
+            repos: repos.clone(),
+            panes,
+            ..Manifest::default()
+        };
+        // Most updates (e.g. agent state) change nothing that is saved.
+        if written.as_ref() != Some(&current) {
+            let path = path.clone();
+            let manifest = current.clone();
+            match tokio::task::spawn_blocking(move || manifest::save(&path, &manifest)).await {
+                Ok(Ok(())) => written = Some(current),
+                Ok(Err(e)) => tracing::warn!("saving panes failed: {e}"),
+                Err(e) => tracing::warn!("saving panes failed: {e}"),
+            }
+        }
+        if stopping {
+            break;
+        }
+        tokio::select! {
+            _ = &mut stop => stopping = true,
+            () = pane_change(&mut events) => {
+                tokio::time::sleep(SAVE_DELAY).await;
+                // Everything up to here is covered by the next save.
+                events = events.resubscribe();
+            }
+        }
+    }
+}
+
+/// Waits until a pane is added, updated or removed.
+async fn pane_change(events: &mut broadcast::Receiver<EngineEvent>) {
+    loop {
+        match events.recv().await {
+            Ok(EngineEvent::Output { .. } | EngineEvent::Snapshot(_)) => {}
+            Ok(
+                EngineEvent::PaneAdded(_)
+                | EngineEvent::PaneUpdated(_)
+                | EngineEvent::PaneRemoved(_),
+            )
+            | Err(RecvError::Lagged(_)) => return,
+            // No more changes can happen; only `stop` is left to wait for.
+            Err(RecvError::Closed) => std::future::pending().await,
+        }
+    }
 }
 
 /// Runs the notifier when a pane starts waiting and no client is attached.

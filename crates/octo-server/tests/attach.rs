@@ -24,15 +24,20 @@ async fn start_server_with(notifier: Notifier) -> (tempfile::TempDir, PathBuf) {
         socket_path: socket.clone(),
         agent_hooks: None,
         notifier,
+        state_path: None,
     };
     tokio::spawn(run(config));
+    wait_for(&socket).await;
+    (dir, socket)
+}
+
+async fn wait_for(socket: &Path) {
     for _ in 0..200 {
         if socket.exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    (dir, socket)
 }
 
 fn sh(script: &str) -> ClientMsg {
@@ -156,6 +161,7 @@ async fn hooks_and_close_update_attached_clients() {
     let hook = ClientMsg::Hook {
         pane,
         event: HookEvent::Waiting,
+        session: None,
     };
     assert_eq!(ctl.request(&hook).await.unwrap(), ServerMsg::Ok);
     recv_until(
@@ -197,6 +203,7 @@ async fn spawn_waiting_pane(ctl: &mut Connection) {
     let hook = ClientMsg::Hook {
         pane,
         event: HookEvent::Waiting,
+        session: None,
     };
     assert_eq!(ctl.request(&hook).await.unwrap(), ServerMsg::Ok);
 }
@@ -379,4 +386,39 @@ async fn rejects_protocol_mismatch_and_shuts_down() {
         connect(&socket, ClientKind::Control).await,
         Err(ClientError::NotRunning)
     ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_brings_panes_back_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("test.sock");
+    let config = ServerConfig {
+        socket_path: socket.clone(),
+        agent_hooks: None,
+        notifier: Notifier::Off,
+        state_path: Some(dir.path().join("state/test.panes.json")),
+    };
+
+    let server = tokio::spawn(run(config.clone()));
+    wait_for(&socket).await;
+    let mut ctl = control(&socket).await;
+    let ServerMsg::Spawned { .. } = ctl.request(&sh("sleep 30")).await.unwrap() else {
+        panic!("expected Spawned")
+    };
+    // At once: the shutdown itself must save what is still pending.
+    assert_eq!(
+        ctl.request(&ClientMsg::Shutdown).await.unwrap(),
+        ServerMsg::Ok
+    );
+    server.await.unwrap().unwrap();
+
+    tokio::spawn(run(config));
+    wait_for(&socket).await;
+    let mut ctl = control(&socket).await;
+    let ServerMsg::Panes(panes) = ctl.request(&ClientMsg::ListPanes).await.unwrap() else {
+        panic!("expected Panes")
+    };
+    assert_eq!(panes.len(), 1, "panes: {panes:?}");
+    assert_eq!(panes[0].name, "test");
+    assert!(panes[0].restored);
 }

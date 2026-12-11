@@ -1,6 +1,6 @@
 //! Layout and drawing. Reads [`App`]; never mutates it.
 
-use octo_protocol::{AgentState, Size};
+use octo_protocol::{AgentState, PaneInfo, Size};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -79,6 +79,15 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 }
 
+/// The pane's name, marked if it was brought back from an earlier server.
+fn display_name(info: &PaneInfo) -> String {
+    if info.restored {
+        format!("↻ {}", info.name)
+    } else {
+        info.name.clone()
+    }
+}
+
 fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
         .borders(Borders::RIGHT)
@@ -96,7 +105,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
             let (glyph, color) = state_glyph(p.info.state, app.frame);
             let label = p.info.state.label();
             let name_width = width.saturating_sub(6 + label.len());
-            let name = truncate(&p.info.name, name_width);
+            let name = truncate(&display_name(&p.info), name_width);
             let mut pad = name_width.saturating_sub(name.chars().count());
             let stats = p
                 .info
@@ -154,7 +163,7 @@ fn draw_pane(f: &mut Frame, app: &App, areas: &Areas) {
     let (glyph, color) = state_glyph(entry.info.state, app.frame);
     let mut spans = vec![
         Span::styled(format!(" {glyph} "), Style::default().fg(color)),
-        Span::raw(entry.info.name.clone()).bold(),
+        Span::raw(display_name(&entry.info)).bold(),
         Span::raw(" · ").dark_gray(),
         Span::styled(entry.info.state.label(), Style::default().fg(color)),
     ];
@@ -405,7 +414,7 @@ fn draw_spawn_menu(f: &mut Frame, app: &App, selected: usize, worktree: bool) {
 #[cfg(test)]
 mod tests {
     use octo_client::Welcome;
-    use octo_protocol::{DiffStat, PaneId, PaneInfo, ServerMsg};
+    use octo_protocol::{DiffStat, PaneId, ServerMsg};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -436,6 +445,7 @@ mod tests {
                     title: None,
                     branch: None,
                     changes: None,
+                    restored: false,
                 }],
                 profiles: vec!["claude".into()],
             },
@@ -473,6 +483,7 @@ mod tests {
                         insertions,
                         deletions: 3,
                     }),
+                    restored: false,
                 }],
                 profiles: vec!["claude".into()],
             },
@@ -502,6 +513,15 @@ mod tests {
         let huge = render(&worktree_app(AgentState::Idle, 4_000_000_000));
         assert!(!huge.contains("+4000000000"));
         assert!(huge.contains("claude"));
+    }
+
+    #[test]
+    fn marks_restored_panes() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        assert!(!render(&app).contains('↻'));
+        app.panes[0].info.restored = true;
+        // Once in the sidebar, once in the pane header.
+        assert_eq!(render(&app).matches("↻ claude").count(), 2);
     }
 
     #[test]

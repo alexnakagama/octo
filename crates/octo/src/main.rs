@@ -75,8 +75,13 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
         rest: Vec<String>,
     },
-    /// Stop the daemon and every agent in it.
-    KillServer,
+    /// Stop the daemon and every agent in it. The panes come back the next
+    /// time it starts.
+    KillServer {
+        /// Also discard the saved panes. Worktrees are left on disk.
+        #[arg(long)]
+        forget: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -129,7 +134,13 @@ async fn run(cli: Cli) -> Result<()> {
             hook::run(&event).await;
             Ok(())
         }
-        Cmd::KillServer => kill_server(&socket).await,
+        Cmd::KillServer { forget } => {
+            kill_server(&socket).await?;
+            if forget {
+                forget_panes(&paths::state_path(&cli.session))?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -194,6 +205,7 @@ async fn server(session: &str, socket: PathBuf, daemon: bool) -> Result<()> {
         socket_path: socket,
         agent_hooks: agent_hooks_exe(),
         notifier: octo_server::Notifier::from_env(std::env::var("OCTO_NOTIFY_CMD").ok().as_deref()),
+        state_path: Some(paths::state_path(session)),
     })
     .await?;
     Ok(())
@@ -255,6 +267,8 @@ async fn kill_server(socket: &Path) -> Result<()> {
     match connect(socket, ClientKind::Control).await {
         Ok((mut conn, _)) => {
             conn.request(&ClientMsg::Shutdown).await?;
+            // The reply comes before the server has saved its panes.
+            wait_for_exit(socket).await?;
         }
         Err(ClientError::NotRunning) => {
             println!("no server running");
@@ -280,14 +294,29 @@ async fn terminate_server(socket: &Path) -> Result<()> {
         .context("can't find the server's process id; stop it with `kill`")?;
     kill(Pid::from_raw(pid), Signal::SIGTERM)
         .with_context(|| format!("stopping the server (pid {pid})"))?;
+    wait_for_exit(socket).await
+}
+
+/// Waits for the server to stop listening.
+async fn wait_for_exit(socket: &Path) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(3);
     while !matches!(server_pid(socket).await, Err(ClientError::NotRunning)) {
         if Instant::now() > deadline {
-            bail!("the server (pid {pid}) is still running");
+            bail!("the server is still running");
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     Ok(())
+}
+
+/// Deletes the saved panes, so the next server starts empty.
+fn forget_panes(state: &Path) -> Result<()> {
+    match std::fs::remove_file(state) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", state.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

@@ -30,6 +30,12 @@ pub(crate) struct PaneState {
     pub seq: u64,
     pub tracker: AgentTracker,
     pub info: PaneInfo,
+    /// Agent profile the pane was spawned from.
+    pub profile: String,
+    /// Command the spawn request asked for; empty means the profile's own.
+    pub requested_command: Vec<String>,
+    /// The agent's own conversation id, as last reported by a hook.
+    pub agent_session: Option<String>,
 }
 
 impl PaneState {

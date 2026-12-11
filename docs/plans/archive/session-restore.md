@@ -1,3 +1,4 @@
+Status: done 2026-12-11
 # Session restore
 **Goal:** panes survive a daemon restart (crash, reboot, `kill-server`): the daemon saves them to disk, brings them back on startup in their existing worktrees, and Claude panes resume their conversation.   **ADR:** to write as `docs/decisions/0008-session-restore.md` (task 10); builds on 0005/0006.
 

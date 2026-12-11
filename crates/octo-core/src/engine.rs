@@ -2,13 +2,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use octo_protocol::{ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId, PaneInfo, Size, SpawnRequest};
+use octo_protocol::{
+    AgentState, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId, PaneInfo, Size, SpawnRequest,
+};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::broadcast;
 
 use crate::agent::{AgentTracker, Heuristics};
+use crate::manifest::{SavedPane, SavedWorktree};
 use crate::pane::{Pane, PaneParts, PaneState};
 use crate::profile;
 use crate::sync::lock;
@@ -17,6 +20,9 @@ use crate::worktree::{self, Cleanup, Worktree};
 
 /// Largest diff handed out, well under the protocol's frame limit.
 const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
+
+/// A resumed agent that fails sooner than this is started again from scratch.
+const RESUME_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -149,7 +155,7 @@ impl Engine {
             None
         };
 
-        let result = self.start_pane(&req, command, name, worktree.clone());
+        let result = self.start_pane(&req, command, name, worktree.clone(), None);
         if result.is_err()
             && let Some(wt) = &worktree
         {
@@ -158,13 +164,110 @@ impl Engine {
         result
     }
 
+    /// What it takes to start the current panes again.
+    pub fn saved(&self) -> Vec<SavedPane> {
+        self.pane_list()
+            .iter()
+            .map(|pane| {
+                let st = lock(&pane.state);
+                SavedPane {
+                    name: st.info.name.clone(),
+                    profile: st.profile.clone(),
+                    command: st.requested_command.clone(),
+                    cwd: st.info.cwd.clone(),
+                    worktree: pane.worktree.as_ref().map(SavedWorktree::from),
+                    agent_session: st.agent_session.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// Starts a saved pane again, in its old worktree if it had one, resuming
+    /// the agent's conversation where possible. If the resumed agent fails at
+    /// once, it is replaced by a fresh one under a new id.
+    pub fn restore(&self, saved: &SavedPane) -> Result<PaneId, CoreError> {
+        let req = SpawnRequest {
+            command: saved.command.clone(),
+            name: Some(saved.name.clone()),
+            cwd: saved.cwd.clone(),
+            ..SpawnRequest::profile(&saved.profile)
+        };
+        let mut command = resolve_command(&req, self.inner.config.agent_hooks.as_deref())?;
+        let resume = resume_command(saved, &command);
+        let resumed = !resume.is_empty();
+        command.extend(resume);
+
+        let worktree = saved
+            .worktree
+            .as_ref()
+            .map(worktree::reattach)
+            .transpose()
+            .map_err(|e| CoreError::Worktree(e.to_string()))?;
+        // A failure leaves the worktree alone: it may hold work.
+        let id = self.start_pane(&req, command, saved.name.clone(), worktree, Some(saved))?;
+        if resumed {
+            self.watch_resume(id, saved.clone())?;
+        }
+        Ok(id)
+    }
+
+    /// Starts a shell in every worktree under `repos` whose path isn't in
+    /// `known`, so that its work can be reviewed, merged or discarded.
+    pub fn restore_orphans(
+        &self,
+        repos: &[PathBuf],
+        known: &[PathBuf],
+    ) -> Vec<Result<PaneId, CoreError>> {
+        let mut results = Vec::new();
+        for repo in repos {
+            match worktree::orphans(repo, known) {
+                Ok(found) => results.extend(found.iter().map(|wt| self.restore(&orphan(wt)))),
+                Err(e) => {
+                    results.push(Err(CoreError::Worktree(format!("{}: {e}", repo.display()))))
+                }
+            }
+        }
+        results
+    }
+
+    /// Replaces pane `id` with a fresh agent if resuming fails.
+    fn watch_resume(&self, id: PaneId, mut saved: SavedPane) -> std::io::Result<()> {
+        let engine = self.clone();
+        saved.agent_session = None;
+        std::thread::Builder::new()
+            .name(format!("octo-pane-{id}-resume"))
+            .spawn(move || {
+                let deadline = Instant::now() + RESUME_GRACE;
+                while Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                    let Ok(pane) = engine.pane(id) else {
+                        return; // Closed meanwhile.
+                    };
+                    let state = lock(&pane.state).info.state;
+                    let AgentState::Exited { code } = state else {
+                        continue;
+                    };
+                    if code != Some(0) && engine.remove(id).is_ok() {
+                        tracing::warn!(pane = %id, "resume failed, starting fresh");
+                        if let Err(e) = engine.restore(&saved) {
+                            tracing::error!(name = %saved.name, "restore failed: {e}");
+                        }
+                    }
+                    return;
+                }
+            })?;
+        Ok(())
+    }
+
     /// Starts `command` on a new PTY, inside `worktree` if there is one.
+    /// `restoring` is the saved pane this one brings back, if any.
     fn start_pane(
         &self,
         req: &SpawnRequest,
         command: Vec<String>,
         name: String,
         worktree: Option<Worktree>,
+        restoring: Option<&SavedPane>,
     ) -> Result<PaneId, CoreError> {
         let (program, args) = command.split_first().ok_or(CoreError::EmptyCommand)?;
         let cwd = match &worktree {
@@ -219,16 +322,21 @@ impl Engine {
             name,
             command: command.clone(),
             cwd,
-            state: octo_protocol::AgentState::Starting,
+            state: AgentState::Starting,
             title: None,
             branch: worktree.as_ref().map(|wt| wt.branch.clone()),
             changes: None,
+            restored: restoring.is_some(),
         };
         let state = PaneState {
             emulator: Emulator::new(size),
             seq: 0,
             tracker: AgentTracker::new(self.inner.config.heuristics),
             info: info.clone(),
+            profile: req.profile.clone(),
+            requested_command: req.command.clone(),
+            // Kept until the agent reports again, in case we restart first.
+            agent_session: restoring.and_then(|saved| saved.agent_session.clone()),
         };
 
         // Register and announce before the reader starts, so PaneAdded
@@ -389,11 +497,22 @@ impl Engine {
         Ok(removed)
     }
 
-    pub fn hook(&self, pane: PaneId, event: HookEvent) -> Result<(), CoreError> {
+    /// A state report from the agent's hooks. `session` is its conversation
+    /// id, if the report carried one.
+    pub fn hook(
+        &self,
+        pane: PaneId,
+        event: HookEvent,
+        session: Option<String>,
+    ) -> Result<(), CoreError> {
         let pane = self.pane(pane)?;
         let mut st = lock(&pane.state);
         st.tracker.on_hook(event);
-        let changed = st.refresh(Instant::now());
+        let mut changed = st.refresh(Instant::now());
+        if session.is_some() && st.agent_session != session {
+            st.agent_session = session;
+            changed = Some(st.info.clone());
+        }
         drop(st);
         if let Some(info) = changed {
             let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
@@ -454,6 +573,43 @@ fn resolve_command(
     Ok(command)
 }
 
+/// The arguments that make `command` take up the saved conversation. Empty if
+/// there is none to resume.
+fn resume_command(saved: &SavedPane, command: &[String]) -> Vec<String> {
+    let (Some(session), Some(profile)) = (&saved.agent_session, profile::resolve(&saved.profile))
+    else {
+        return Vec::new();
+    };
+    // A custom command is only resumed if it runs the profile's program and
+    // doesn't already say which conversation to continue.
+    let chooses_its_own = command
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--resume" | "-r" | "--continue" | "-c"));
+    if !saved.command.is_empty()
+        && (chooses_its_own || program_name(&saved.command) != program_name(&profile.command))
+    {
+        return Vec::new();
+    }
+    profile::resume_args(profile.hooks, session)
+}
+
+fn program_name(command: &[String]) -> Option<&std::ffi::OsStr> {
+    Path::new(command.first()?).file_name()
+}
+
+/// A shell pane for a worktree that no saved pane owns.
+fn orphan(wt: &Worktree) -> SavedPane {
+    let name = wt.path.file_name().unwrap_or_default();
+    SavedPane {
+        name: name.to_string_lossy().into_owned(),
+        profile: "shell".to_owned(),
+        command: Vec::new(),
+        cwd: None,
+        worktree: Some(wt.into()),
+        agent_session: None,
+    }
+}
+
 fn worktree_of(pane: &Pane) -> Result<&Worktree, CoreError> {
     pane.worktree
         .as_ref()
@@ -462,10 +618,6 @@ fn worktree_of(pane: &Pane) -> Result<&Worktree, CoreError> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use octo_protocol::AgentState;
-
     use super::*;
 
     fn sh(script: &str) -> SpawnRequest {
@@ -598,8 +750,31 @@ mod tests {
     fn hooks_drive_state() {
         let engine = Engine::new(EngineConfig::default());
         let id = engine.spawn(sh("sleep 5")).unwrap();
-        engine.hook(id, HookEvent::Waiting).unwrap();
+        engine.hook(id, HookEvent::Waiting, None).unwrap();
         assert_eq!(engine.panes()[0].state, AgentState::Waiting);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn hook_session_is_kept_and_announced_once() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        let session = || lock(&engine.pane(id).unwrap().state).agent_session.clone();
+        engine.hook(id, HookEvent::Waiting, None).unwrap();
+        let mut rx = engine.subscribe();
+        let report = |session: Option<&str>| {
+            let session = session.map(str::to_owned);
+            engine.hook(id, HookEvent::Waiting, session).unwrap();
+        };
+
+        report(Some("abc"));
+        report(Some("abc"));
+        // A report without an id doesn't forget the one we have.
+        report(None);
+
+        assert!(matches!(rx.try_recv(), Ok(EngineEvent::PaneUpdated(_))));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(session().as_deref(), Some("abc"));
         engine.shutdown();
     }
 
@@ -780,6 +955,129 @@ mod tests {
         }
         assert_eq!(engine.panes().len(), 1);
         engine.shutdown();
+    }
+
+    #[test]
+    fn restore_brings_a_worktree_pane_back() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
+        engine.hook(id, HookEvent::Idle, Some("abc".into()))?;
+        let before = engine.panes().remove(0);
+        assert!(!before.restored);
+        let saved = engine.saved();
+        engine.shutdown();
+
+        let engine = Engine::new(EngineConfig::default());
+        engine.restore(&saved[0])?;
+
+        let after = engine.panes().remove(0);
+        assert!(after.restored);
+        assert_eq!(
+            (after.name, after.cwd, after.branch, after.command),
+            (before.name, before.cwd, before.branch, before.command)
+        );
+        // Saving again loses nothing, including the conversation id.
+        assert_eq!(engine.saved(), saved);
+        engine.shutdown();
+        Ok(())
+    }
+
+    /// A saved `claude` pane that runs `script` as its `claude` program.
+    fn saved_claude(dir: &Path, script: &str) -> Result<SavedPane, std::io::Error> {
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.join("claude");
+        std::fs::write(&program, format!("#!/bin/sh\n{script}\n"))?;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
+        Ok(SavedPane {
+            name: "claude".into(),
+            profile: "claude".into(),
+            command: vec![program.to_string_lossy().into_owned()],
+            cwd: None,
+            worktree: None,
+            agent_session: Some("abc".into()),
+        })
+    }
+
+    #[test]
+    fn restore_resumes_the_conversation() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+
+        engine.restore(&saved_claude(dir.path(), "echo \"args:$*\"; sleep 5")?)?;
+
+        let mut text = String::new();
+        wait_for(&mut rx, |ev| {
+            if let EngineEvent::Output { data, .. } = ev {
+                text.push_str(&String::from_utf8_lossy(data));
+            }
+            text.contains("args:--resume abc")
+        });
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn restore_starts_fresh_if_resuming_fails_at_once() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let script = "[ \"$1\" = --resume ] && exit 1; echo fresh; sleep 5";
+
+        let first = engine.restore(&saved_claude(dir.path(), script)?)?;
+
+        let mut text = String::new();
+        wait_for(&mut rx, |ev| {
+            if let EngineEvent::Output { data, .. } = ev {
+                text.push_str(&String::from_utf8_lossy(data));
+            }
+            text.contains("fresh")
+        });
+        let panes = engine.panes();
+        assert_eq!(panes.len(), 1);
+        assert_ne!(panes[0].id, first);
+        assert!(panes[0].restored);
+        assert_eq!(engine.saved()[0].agent_session, None);
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn restore_fails_without_the_branch() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
+        let saved = engine.saved();
+        engine.discard(id)?;
+
+        let result = engine.restore(&saved[0]);
+
+        assert!(matches!(result, Err(CoreError::Worktree(_))));
+        assert!(engine.panes().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_orphans_opens_a_shell_in_each_unknown_worktree() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
+        let saved = engine.saved().remove(0).worktree.ok_or("no worktree")?;
+        engine.shutdown();
+        let repos = std::slice::from_ref(&saved.repo);
+
+        let known = std::slice::from_ref(&saved.path);
+        assert!(engine.restore_orphans(repos, known).is_empty());
+        let results = engine.restore_orphans(repos, &[]);
+
+        assert!(matches!(results[..], [Ok(_)]));
+        let info = engine.panes().remove(0);
+        assert_eq!(info.name, "test");
+        assert_eq!(info.branch.as_deref(), Some("octo/test"));
+        assert!(info.restored);
+        engine.shutdown();
+        Ok(())
     }
 
     #[test]

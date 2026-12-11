@@ -166,6 +166,7 @@ mod tests {
             title: None,
             branch: None,
             changes: None,
+            restored: false,
         }
     }
 

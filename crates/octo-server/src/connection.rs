@@ -128,7 +128,11 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
                 },
             };
         }
-        ClientMsg::Hook { pane, event } => engine.hook(pane, event).map_err(|e| e.to_string()),
+        ClientMsg::Hook {
+            pane,
+            event,
+            session,
+        } => engine.hook(pane, event, session).map_err(|e| e.to_string()),
         ClientMsg::ListPanes => return ServerMsg::Panes(engine.panes()),
         ClientMsg::Diff { pane } => {
             return match engine.diff(pane) {

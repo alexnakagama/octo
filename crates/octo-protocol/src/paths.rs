@@ -1,4 +1,4 @@
-//! Where the daemon's socket and logs live.
+//! Where the daemon's socket, logs and saved state live.
 
 use std::path::PathBuf;
 
@@ -19,4 +19,43 @@ pub fn socket_path(session: &str) -> PathBuf {
 /// Log file path for a named session's daemon.
 pub fn log_path(session: &str) -> PathBuf {
     runtime_dir().join(format!("{session}.log"))
+}
+
+/// File listing a session's panes, so they survive a daemon restart:
+/// `$XDG_STATE_HOME/octo/<session>.panes.json`, or under `~/.local/state/octo`.
+/// Unlike the runtime directory, it is kept across reboots.
+pub fn state_path(session: &str) -> PathBuf {
+    state_dir(
+        std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
+    .join(format!("{session}.panes.json"))
+}
+
+fn state_dir(xdg_state: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
+    // The XDG spec says relative paths must be ignored.
+    if let Some(dir) = xdg_state.filter(|d| d.is_absolute()) {
+        return dir.join("octo");
+    }
+    match home.filter(|d| d.is_absolute()) {
+        Some(home) => home.join(".local/state/octo"),
+        None => runtime_dir(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_dir_prefers_xdg_then_home() {
+        let home = Some(PathBuf::from("/home/u"));
+        assert_eq!(
+            state_dir(Some("/state".into()), home.clone()),
+            PathBuf::from("/state/octo")
+        );
+        let fallback = PathBuf::from("/home/u/.local/state/octo");
+        assert_eq!(state_dir(None, home.clone()), fallback);
+        assert_eq!(state_dir(Some("".into()), home), fallback);
+    }
 }

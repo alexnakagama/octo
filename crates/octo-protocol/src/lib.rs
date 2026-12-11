@@ -13,7 +13,7 @@ pub use frame::{FrameError, MAX_FRAME_LEN, read_msg, write_msg};
 pub use messages::*;
 
 /// Bump on every incompatible change to the messages below.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Environment variable holding the pane id, set in every pane's environment.
 pub const ENV_PANE_ID: &str = "OCTO_PANE_ID";

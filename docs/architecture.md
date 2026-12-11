@@ -6,7 +6,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0004](decisions/0004-workspace-and-protocol.md) (crates and protocol),
 [0005](decisions/0005-worktree-per-agent.md) (worktree per agent),
 [0006](decisions/0006-review-and-merge.md) (review and merge),
-[0007](decisions/0007-daemon-notifications.md) (notifications while detached).
+[0007](decisions/0007-daemon-notifications.md) (notifications while detached),
+[0008](decisions/0008-session-restore.md) (session restore).
 
 ## Processes
 
@@ -25,6 +26,9 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
   take it down), then runs the TUI. Detaching (Ctrl-Space d) leaves agents running.
 - Socket: `$XDG_RUNTIME_DIR/octo/<session>.sock` (fallback `/tmp/octo-<uid>/`),
   directory 0700, socket 0600. The daemon log is next to it: `<session>.log`.
+- Saved panes: `$XDG_STATE_HOME/octo/<session>.panes.json` (fallback
+  `~/.local/state/octo/`). `octo kill-server` keeps it, so the panes come back at the
+  next start; `--forget` deletes it.
 - A client and daemon with different `PROTOCOL_VERSION`s refuse each other.
   `octo kill-server` still works then: it sends the daemon SIGTERM.
 
@@ -33,7 +37,7 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 | Crate           | Owns                                                        | Entry points |
 |-----------------|-------------------------------------------------------------|--------------|
 | `octo-protocol` | `ClientMsg`/`ServerMsg`, framing, `PROTOCOL_VERSION`, paths | `src/messages.rs`, `src/frame.rs` |
-| `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state, git worktrees (diff, merge, discard) | `src/engine.rs`, `src/pane.rs`, `src/worktree.rs` |
+| `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state, git worktrees (diff, merge, discard), the saved-panes file | `src/engine.rs`, `src/pane.rs`, `src/worktree.rs`, `src/manifest.rs` |
 | `octo-server`   | Socket listener, one task per connection, resync, periodic tasks | `src/lib.rs` (`run`), `src/connection.rs` |
 | `octo-client`   | Connect + handshake, autostart, typed send/recv             | `src/lib.rs` |
 | `octo-tui`      | `App` state (pure), layout/drawing, diff view, key encoding, mirrors | `src/app.rs`, `src/view.rs`, `src/lib.rs` (`run`) |
@@ -74,6 +78,13 @@ escape sequence, see [Notifications](agents.md#notifications)). While no client 
 attached, the daemon does it instead (`notify.rs`), by running a desktop notifier or
 `OCTO_NOTIFY_CMD` ([ADR 0007](decisions/0007-daemon-notifications.md)).
 
+**Save and restore.** Before accepting connections, the daemon starts every saved
+pane again, reattaching its worktree and, for Claude, resuming the conversation
+whose id `octo hook` reported. Octo worktrees that no saved pane owns get a shell
+pane. From then on it rewrites the file whenever the saved fields change, and a last
+time on shutdown, before closing the panes
+([ADR 0008](decisions/0008-session-restore.md)).
+
 **Worktree review.** Every 2 s the daemon measures each worktree's changes and sends
 `PaneUpdated` if they differ. The client asks for a full diff with `Diff`; `Merge`
 and `Discard` answer with a `Notice` or an `Error`
@@ -84,9 +95,10 @@ and `Discard` answer with a `Notice` or an `Error`
 - Per pane: one reader thread and one writer thread (PTY I/O is blocking).
 - Daemon: tokio runtime; one task per connection, plus a reader task per attached
   connection (frame reads aren't cancel-safe); one tick task; one task that
-  measures worktree changes on a blocking thread; unless notifications are off, one
-  task that watches for panes to notify about, plus a short-lived task per notifier
-  process.
+  measures worktree changes on a blocking thread; one task that saves the panes;
+  unless notifications are off, one task that watches for panes to notify about, plus
+  a short-lived task per notifier process. A resumed pane also gets a thread that
+  watches it for 2 s, to start it fresh if resuming fails.
 - Client: one input thread (crossterm `read`), one server-reader task, and the main
   `select!` loop.
 
@@ -98,8 +110,8 @@ and `Discard` answer with a `Notice` or an `Error`
 - One visible pane at a time (sidebar + focused pane); no tiled layouts.
 - Profiles are built in (`profile.rs`); a TOML config is planned.
 - Prefix key is fixed to Ctrl-Space.
-- `kill-server` leaves the panes' git worktrees and branches on disk; only closing a
-  pane cleans up ([ADR 0005](decisions/0005-worktree-per-agent.md)).
+- A restored pane starts with an empty screen, and only Claude resumes its
+  conversation ([ADR 0008](decisions/0008-session-restore.md)).
 - Diff, merge and discard run git synchronously, stalling the client that asked.
 - Merging is squash-only, into the branch the worktree started from. Conflicts have to
   be resolved with git by hand ([ADR 0006](decisions/0006-review-and-merge.md)).

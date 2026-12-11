@@ -8,6 +8,8 @@ use std::process::{Command, Stdio};
 
 use octo_protocol::DiffStat;
 
+use crate::manifest::SavedWorktree;
+
 /// Directory, relative to the repository's toplevel, that holds the worktrees.
 const WORKTREE_DIR: &str = ".octo/worktrees";
 const BRANCH_PREFIX: &str = "octo/";
@@ -65,6 +67,115 @@ pub(crate) fn create(cwd: &Path, name: &str) -> Result<Worktree, WorktreeError> 
         base,
         base_branch,
     })
+}
+
+impl From<&Worktree> for SavedWorktree {
+    fn from(wt: &Worktree) -> Self {
+        SavedWorktree {
+            repo: wt.repo.clone(),
+            path: wt.path.clone(),
+            branch: wt.branch.clone(),
+            base: wt.base.clone(),
+            base_branch: wt.base_branch.clone(),
+        }
+    }
+}
+
+/// Takes up a worktree saved by an earlier daemon. If its directory is gone,
+/// checks the branch out there again; if the branch is gone too, that's an
+/// error: nothing is ever recreated from scratch.
+pub(crate) fn reattach(saved: &SavedWorktree) -> Result<Worktree, WorktreeError> {
+    let wt = Worktree {
+        repo: saved.repo.clone(),
+        path: saved.path.clone(),
+        branch: saved.branch.clone(),
+        base: saved.base.clone(),
+        base_branch: saved.base_branch.clone(),
+    };
+    let registered = list(&wt.repo)?.iter().any(|(path, _)| *path == wt.path);
+    if wt.path.exists() {
+        if registered {
+            return Ok(wt);
+        }
+        return Err(WorktreeError::Refused(format!(
+            "{} is no longer a worktree of {}",
+            wt.path.display(),
+            wt.repo.display()
+        )));
+    }
+    let reference = format!("refs/heads/{}", wt.branch);
+    if git(&wt.repo, ["rev-parse", "--verify", "--quiet", &reference]).is_err() {
+        return Err(WorktreeError::Refused(format!(
+            "branch {} no longer exists",
+            wt.branch
+        )));
+    }
+    if registered {
+        // Git won't add over its record of the deleted directory.
+        git(
+            &wt.repo,
+            [
+                OsStr::new("worktree"),
+                OsStr::new("remove"),
+                wt.path.as_os_str(),
+            ],
+        )?;
+    }
+    git(
+        &wt.repo,
+        [
+            OsStr::new("worktree"),
+            OsStr::new("add"),
+            wt.path.as_os_str(),
+            OsStr::new(&wt.branch),
+        ],
+    )?;
+    Ok(wt)
+}
+
+/// Worktrees octo made in `repo` whose path isn't in `known`. Where their
+/// branches started wasn't recorded, so the base is where each one forked from
+/// the branch checked out in `repo` now.
+pub(crate) fn orphans(repo: &Path, known: &[PathBuf]) -> Result<Vec<Worktree>, WorktreeError> {
+    let ours = repo.join(WORKTREE_DIR);
+    let base_branch = current_branch(repo);
+    let mut found = Vec::new();
+    for (path, branch) in list(repo)? {
+        if !path.starts_with(&ours) || !path.exists() || known.contains(&path) {
+            continue;
+        }
+        let Some(branch) = branch else {
+            continue; // Detached: there is no branch to merge or discard.
+        };
+        let reference = format!("refs/heads/{branch}");
+        match git(repo, ["merge-base", &reference, "HEAD"]) {
+            Ok(base) => found.push(Worktree {
+                repo: repo.to_path_buf(),
+                path,
+                branch,
+                base,
+                base_branch: base_branch.clone(),
+            }),
+            Err(e) => tracing::warn!(path = %path.display(), "ignoring worktree: {e}"),
+        }
+    }
+    Ok(found)
+}
+
+/// Every worktree of `repo` with the branch it has checked out, if any.
+fn list(repo: &Path) -> Result<Vec<(PathBuf, Option<String>)>, WorktreeError> {
+    let porcelain = git(repo, ["worktree", "list", "--porcelain"])?;
+    let mut worktrees: Vec<(PathBuf, Option<String>)> = Vec::new();
+    for line in porcelain.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            worktrees.push((PathBuf::from(path), None));
+        } else if let Some(branch) = line.strip_prefix("branch refs/heads/")
+            && let Some(last) = worktrees.last_mut()
+        {
+            last.1 = Some(branch.to_string());
+        }
+    }
+    Ok(worktrees)
 }
 
 /// The branch checked out in `dir`, or `None` on a detached HEAD.
@@ -666,6 +777,70 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(wt.repo.join("a.txt"))?, "ours\n");
         assert_eq!(commit_count(&wt.repo)?, "2");
         assert!(wt.path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn reattach_reuses_an_existing_worktree_with_its_changes() -> TestResult {
+        let dir = repo()?;
+        let wt = create(dir.path(), "claude")?;
+        std::fs::write(wt.path.join("notes.txt"), "work")?;
+
+        let again = reattach(&SavedWorktree::from(&wt))?;
+
+        assert_eq!(again.path, wt.path);
+        assert_eq!(again.base, wt.base);
+        assert!(again.path.join("notes.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn reattach_checks_the_branch_out_again_if_the_directory_is_gone() -> TestResult {
+        let dir = repo()?;
+        let wt = create(dir.path(), "claude")?;
+        commit_file(&wt.path, "a.txt", "a")?;
+        std::fs::remove_dir_all(&wt.path)?;
+
+        reattach(&SavedWorktree::from(&wt))?;
+
+        assert_eq!(run(&wt.path, &["branch", "--show-current"])?, wt.branch);
+        assert!(wt.path.join("a.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn reattach_fails_if_the_branch_is_gone() -> TestResult {
+        let dir = repo()?;
+        let wt = create(dir.path(), "claude")?;
+        discard(&wt)?;
+
+        let err = reattach(&SavedWorktree::from(&wt))
+            .err()
+            .ok_or("reattached")?;
+
+        assert!(err.to_string().contains("no longer exists"), "{err}");
+        assert!(!wt.path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn orphans_are_octo_worktrees_nobody_knows_about() -> TestResult {
+        let dir = repo()?;
+        let known = create(dir.path(), "known")?;
+        let lost = create(dir.path(), "lost")?;
+        commit_file(&lost.path, "a.txt", "a")?;
+        commit_file(dir.path(), "b.txt", "b")?;
+        let elsewhere = lost.repo.join("elsewhere");
+        let elsewhere = elsewhere.to_str().ok_or("path")?;
+        run(&lost.repo, &["worktree", "add", "--quiet", elsewhere])?;
+
+        let found = orphans(&lost.repo, std::slice::from_ref(&known.path))?;
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, lost.path);
+        assert_eq!(found[0].branch, "octo/lost");
+        assert_eq!(found[0].base, lost.base);
+        assert_eq!(found[0].base_branch, lost.base_branch);
         Ok(())
     }
 

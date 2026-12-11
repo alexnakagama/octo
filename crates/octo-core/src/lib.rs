@@ -5,6 +5,7 @@
 
 pub mod agent;
 mod engine;
+pub mod manifest;
 mod pane;
 pub mod profile;
 mod sync;

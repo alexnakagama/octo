@@ -71,6 +71,15 @@ pub fn hook_args(hooks: AgentHooks, octo: &Path) -> Vec<String> {
     }
 }
 
+/// Extra arguments that make an agent take up its conversation `session`
+/// again. Empty for agents octo can't resume.
+pub fn resume_args(hooks: AgentHooks, session: &str) -> Vec<String> {
+    match hooks {
+        AgentHooks::None => Vec::new(),
+        AgentHooks::Claude => vec!["--resume".to_owned(), session.to_owned()],
+    }
+}
+
 /// Quotes `s` as a single POSIX shell word.
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -125,6 +134,12 @@ mod tests {
             );
             assert!(args[1].contains(&entry), "{event} missing in {}", args[1]);
         }
+    }
+
+    #[test]
+    fn profile_only_claude_can_resume() {
+        assert_eq!(resume_args(AgentHooks::Claude, "abc"), ["--resume", "abc"]);
+        assert!(resume_args(AgentHooks::None, "abc").is_empty());
     }
 
     #[test]

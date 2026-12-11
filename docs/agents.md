@@ -27,11 +27,28 @@ touched, and your own hooks keep working. If you already added `octo hook` to th
 you can leave it: reporting an event twice does no harm.
 
 To turn this off, set `OCTO_AGENT_HOOKS=off` (or `0`, `false`). The daemon reads
-it when it starts, so a running daemon has to be restarted, which ends its panes.
+it when it starts, so a running daemon has to be restarted with
+`octo kill-server`, which stops its agents (the panes come back at the next start).
 
 If your Claude Code settings have `disableAllHooks`, or managed settings have
 `allowManagedHooksOnly`, the injected hooks are ignored and the pane falls back to
 the heuristics.
+
+### Resuming after a restart
+
+When the daemon restarts, a Claude pane takes up its conversation again
+(`claude --resume <id>`). The id comes from the hooks: Claude Code pipes a JSON
+payload to each one, and `octo hook` forwards its `session_id`. It waits at most
+200 ms for the payload, reads at most 64 KiB, and carries on without an id if there
+is none.
+
+A pane starts a new conversation instead if no hook has reported an id, or if the
+resumed `claude` fails within 2 seconds. A pane with a custom command is resumed
+only if the command runs `claude` and has no `--resume`, `-r`, `--continue` or `-c`
+of its own.
+
+Codex and shell panes are restarted in the same directory, without their history.
+To start with no panes at all, stop the daemon with `octo kill-server --forget`.
 
 ### Manual setup
 
@@ -126,7 +143,7 @@ The command's output is discarded, and it is killed after 5 seconds.
 
 The daemon reads `OCTO_NOTIFY_CMD` when it starts, from the environment of whatever
 started it (usually your first `octo`). After changing it, restart the daemon with
-`octo kill-server`, which ends its panes.
+`octo kill-server`, which stops its agents (the panes come back at the next start).
 
 Failures only show up in the daemon log. In particular, `notify-send` needs a D-Bus
 session, so a daemon started over SSH or from a TTY may not be able to show desktop

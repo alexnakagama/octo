@@ -107,6 +107,8 @@ pub struct PaneInfo {
     pub branch: Option<String>,
     /// What the worktree has changed, once the server has measured it.
     pub changes: Option<DiffStat>,
+    /// The pane was brought back from a previous daemon's saved state.
+    pub restored: bool,
 }
 
 /// Request to start a new pane.
@@ -167,6 +169,8 @@ pub enum ClientMsg {
     Hook {
         pane: PaneId,
         event: HookEvent,
+        /// The agent's own conversation id, used to resume it after a restart.
+        session: Option<String>,
     },
     ListPanes,
     /// Ask for the changes in a pane's worktree.
