@@ -6,12 +6,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use octo_core::{CoreError, Engine, EngineEvent, Snapshot};
 use octo_protocol::{
-    ClientKind, ClientMsg, FrameError, PROTOCOL_VERSION, PaneId, ServerMsg, read_msg, write_msg,
+    ClientKind, ClientMsg, FrameError, PROTOCOL_VERSION, PaneId, ServerMsg, WaitFor, read_msg,
+    write_msg,
 };
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Notify, mpsc};
+
+use crate::wait::{Outcome, Waiter};
 
 pub(crate) async fn serve(
     engine: Engine,
@@ -46,7 +49,14 @@ pub(crate) async fn serve(
         ClientKind::Control => {
             write_msg(&mut wr, &welcome(&engine)).await?;
             while let Some(msg) = read_msg::<_, ClientMsg>(&mut rd).await? {
-                let reply = handle(&engine, msg, &shutdown);
+                let reply = match msg {
+                    ClientMsg::Wait {
+                        pane,
+                        until,
+                        change,
+                    } => wait(&engine, pane, until, change).await,
+                    msg => handle(&engine, msg, &shutdown),
+                };
                 write_msg(&mut wr, &reply).await?;
             }
             Ok(())
@@ -146,6 +156,15 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
                 },
             };
         }
+        ClientMsg::Wait { .. } => Err("wait needs a control connection".to_owned()),
+        ClientMsg::Capture { pane, scrollback } => {
+            return match engine.capture(pane, scrollback) {
+                Some(text) => ServerMsg::Captured { pane, text },
+                None => ServerMsg::Error {
+                    message: format!("no such pane: {pane}"),
+                },
+            };
+        }
         ClientMsg::Merge { pane } => return notice(engine.merge(pane)),
         ClientMsg::Discard { pane } => return notice(engine.discard(pane)),
         ClientMsg::Shutdown => {
@@ -156,6 +175,57 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
     match result {
         Ok(()) => ServerMsg::Ok,
         Err(message) => ServerMsg::Error { message },
+    }
+}
+
+/// Blocks until `pane` reaches one of `until`. Subscribes before reading the
+/// pane's state, so no change can slip in between. Server shutdown closes
+/// every pane, which ends the wait with an error.
+async fn wait(engine: &Engine, pane: PaneId, until: Vec<WaitFor>, change: bool) -> ServerMsg {
+    let mut events = engine.subscribe();
+    let find = |engine: &Engine| engine.panes().into_iter().find(|p| p.id == pane);
+    let Some(initial) = find(engine) else {
+        return ServerMsg::Error {
+            message: format!("no such pane: {pane}"),
+        };
+    };
+    let mut waiter = Waiter::new(until, change, initial.state);
+    let mut info = initial;
+    loop {
+        match waiter.observe(&info.state) {
+            Outcome::Reached | Outcome::Exited => return ServerMsg::Waited(info),
+            Outcome::Pending => {}
+        }
+        loop {
+            match events.recv().await {
+                Ok(EngineEvent::PaneUpdated(i)) if i.id == pane => {
+                    info = i;
+                    break;
+                }
+                Ok(EngineEvent::PaneRemoved(p)) if p == pane => {
+                    return ServerMsg::Error {
+                        message: "pane closed while waiting".to_owned(),
+                    };
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(_)) => match find(engine) {
+                    Some(i) => {
+                        info = i;
+                        break;
+                    }
+                    None => {
+                        return ServerMsg::Error {
+                            message: "pane closed while waiting".to_owned(),
+                        };
+                    }
+                },
+                Err(RecvError::Closed) => {
+                    return ServerMsg::Error {
+                        message: "server shutting down".to_owned(),
+                    };
+                }
+            }
+        }
     }
 }
 

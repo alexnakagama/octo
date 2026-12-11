@@ -127,6 +127,27 @@ impl Emulator {
         data.extend_from_slice(screen.state_formatted().as_bytes());
         data
     }
+
+    /// The visible screen as plain text, trailing blank rows trimmed. With
+    /// `scrollback`, the history comes first (oldest row first).
+    pub fn text(&self, scrollback: bool) -> String {
+        let screen = self.parser.screen();
+        let (_, cols) = screen.size();
+        let mut lines: Vec<String> = Vec::new();
+        if scrollback {
+            // vt100 only exposes history through the view, so scroll a copy.
+            let mut view = screen.clone();
+            for offset in (1..=screen.scrollback_len()).rev() {
+                view.set_scrollback(offset);
+                lines.push(view.rows(0, cols.get()).next().unwrap_or_default());
+            }
+        }
+        lines.extend(screen.rows(0, cols.get()));
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
 }
 
 /// Escape codes that fill a fresh parser's scrollback with `screen`'s history,
@@ -181,6 +202,16 @@ mod tests {
         assert_eq!(s.title.as_deref(), Some("hello"));
         // Signals are drained after each call.
         assert_eq!(e.process(b"x"), TermSignals::default());
+    }
+
+    #[test]
+    fn capture_text_trims_blank_rows_and_adds_history() {
+        let mut e = Emulator::new(Size { rows: 3, cols: 10 });
+        e.process(b"one\r\ntwo\r\nthree\r\nfour");
+        assert_eq!(e.text(false), "two\nthree\nfour");
+        assert_eq!(e.text(true), "one\ntwo\nthree\nfour");
+        let blank = Emulator::new(Size { rows: 3, cols: 10 });
+        assert_eq!(blank.text(true), "");
     }
 
     #[test]

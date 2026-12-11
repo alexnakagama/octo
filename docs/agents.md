@@ -97,6 +97,30 @@ Anything that can run a command on an event can call `octo hook working|waiting|
 Without hooks, the heuristics apply: recent output means working; quiet after
 output, or a bell, means waiting.
 
+## Scripting
+
+Scripts can drive panes and block until an agent finishes:
+
+```sh
+octo new -n fix -p "fix the failing test" claude
+octo wait fix --change --timeout 10m    # exit 0 when waiting/idle
+case $? in 2) echo timed out;; 3) echo agent exited;; esac
+octo capture fix --lines 40             # last 40 lines of the screen
+octo diff fix                           # the worktree's changes
+octo ls --json | jq '.[] | select(.state == "Waiting") | .name'
+```
+
+- `octo wait <pane> [--until working,waiting,idle,exited] [--change] [--timeout 30s]`
+  defaults to `waiting,idle`. Exit codes: 0 reached, 1 error or pane closed,
+  2 timeout, 3 pane exited (and `exited` wasn't a target).
+- Use `--change` right after `send`, or the wait returns at once because the pane
+  is still in its old state.
+- `octo capture` prints the visible screen; `--scrollback` adds history.
+- Without hooks the `waiting` state is a guess (quiet after output), so `wait`
+  can return while an agent is still thinking.
+- A `wait` that times out or is interrupted leaves a small task in the daemon
+  until the state matches or the pane closes.
+
 ## Notifications
 
 When a pane you aren't looking at starts waiting, the attached UI rings the

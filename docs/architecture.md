@@ -10,7 +10,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0008](decisions/0008-session-restore.md) (session restore),
 [0009](decisions/0009-config-file.md) (config file),
 [0010](decisions/0010-initial-prompt.md) (initial prompt and `send`),
-[0011](decisions/0011-tiled-layouts.md) (tiled layouts).
+[0011](decisions/0011-tiled-layouts.md) (tiled layouts),
+[0012](decisions/0012-scripting.md) (scripting: `wait`, `capture`).
 
 ## Processes
 
@@ -46,7 +47,7 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 | `octo-server`   | Socket listener, one task per connection, resync, periodic tasks | `src/lib.rs` (`run`), `src/connection.rs` |
 | `octo-client`   | Connect + handshake, autostart, typed send/recv             | `src/lib.rs` |
 | `octo-tui`      | `App` state (pure), layout/drawing, diff view, key encoding, mirrors | `src/app.rs`, `src/view.rs`, `src/lib.rs` (`run`) |
-| `octo`          | CLI: attach, server, new, ls, send, hook, kill-server             | `src/main.rs`, `src/hook.rs` |
+| `octo`          | CLI: attach, server, new, ls, send, wait, capture, diff, hook, kill-server | `src/main.rs`, `src/hook.rs` |
 
 ## Data flow
 
@@ -96,6 +97,13 @@ time on shutdown, before closing the panes
 `PaneUpdated` if they differ. The client asks for a full diff with `Diff`; `Merge`
 and `Discard` answer with a `Notice` or an `Error`
 ([ADR 0006](decisions/0006-review-and-merge.md)).
+
+**Scripting.** `octo wait` sends `Wait` on a Control connection. The server subscribes
+to engine events before reading the pane's state, then answers `Waited` when the
+state matches (`--change` first requires leaving the starting state). `Capture`
+returns the pane's screen as plain text. A client that gives up leaves its waiter
+running until the state matches or the pane goes away
+([ADR 0012](decisions/0012-scripting.md)).
 
 ## Threads and tasks
 

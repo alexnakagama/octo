@@ -10,7 +10,7 @@ use octo_client::{ClientError, Connection, connect};
 use octo_core::profile;
 use octo_protocol::{
     AgentState, ClientKind, ClientMsg, HookEvent, PROTOCOL_VERSION, PaneId, ServerMsg, Size,
-    SpawnRequest,
+    SpawnRequest, WaitFor,
 };
 use octo_server::{Notifier, ServerConfig, run};
 
@@ -466,4 +466,140 @@ async fn restore_brings_panes_back_after_a_restart() {
     assert_eq!(panes.len(), 1, "panes: {panes:?}");
     assert_eq!(panes[0].name, "test");
     assert!(panes[0].restored);
+}
+
+async fn hook(ctl: &mut Connection, pane: PaneId, event: HookEvent) {
+    let msg = ClientMsg::Hook {
+        pane,
+        event,
+        session: None,
+    };
+    assert_eq!(ctl.request(&msg).await.unwrap(), ServerMsg::Ok);
+}
+
+async fn spawn_pane(ctl: &mut Connection, script: &str) -> PaneId {
+    let ServerMsg::Spawned { pane } = ctl.request(&sh(script)).await.unwrap() else {
+        panic!("expected Spawned")
+    };
+    pane
+}
+
+/// Sends a wait on its own connection and returns the pending reply.
+fn start_wait(
+    socket: &Path,
+    pane: PaneId,
+    until: Vec<WaitFor>,
+    change: bool,
+) -> tokio::task::JoinHandle<ServerMsg> {
+    let socket = socket.to_path_buf();
+    tokio::spawn(async move {
+        let mut conn = control(&socket).await;
+        let msg = ClientMsg::Wait {
+            pane,
+            until,
+            change,
+        };
+        conn.request(&msg).await.unwrap()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_returns_when_hook_sets_waiting() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let pane = spawn_pane(&mut ctl, "sleep 5").await;
+    hook(&mut ctl, pane, HookEvent::Working).await;
+
+    let waiter = start_wait(&socket, pane, vec![WaitFor::Waiting], false);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiter.is_finished());
+    hook(&mut ctl, pane, HookEvent::Waiting).await;
+
+    let reply = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(reply, ServerMsg::Waited(i) if i.state == AgentState::Waiting));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_change_ignores_initial_state() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let pane = spawn_pane(&mut ctl, "sleep 5").await;
+    hook(&mut ctl, pane, HookEvent::Waiting).await;
+
+    let waiter = start_wait(&socket, pane, vec![WaitFor::Waiting], true);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !waiter.is_finished(),
+        "must not return on the initial state"
+    );
+    hook(&mut ctl, pane, HookEvent::Working).await;
+    hook(&mut ctl, pane, HookEvent::Waiting).await;
+
+    let reply = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(reply, ServerMsg::Waited(i) if i.state == AgentState::Waiting));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_errors_when_pane_closes() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let pane = spawn_pane(&mut ctl, "sleep 5").await;
+    hook(&mut ctl, pane, HookEvent::Working).await;
+
+    let waiter = start_wait(&socket, pane, vec![WaitFor::Idle], false);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        ctl.request(&ClientMsg::Close { pane }).await.unwrap(),
+        ServerMsg::Ok
+    );
+    let reply = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(reply, ServerMsg::Error { .. }));
+
+    let unknown = start_wait(&socket, PaneId(999), vec![WaitFor::Idle], false);
+    let reply = tokio::time::timeout(Duration::from_secs(5), unknown)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(reply, ServerMsg::Error { .. }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn capture_returns_screen_text() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let pane = spawn_pane(&mut ctl, "echo hello-capture; sleep 5").await;
+
+    let msg = ClientMsg::Capture {
+        pane,
+        scrollback: false,
+    };
+    let mut text = String::new();
+    for _ in 0..100 {
+        if let ServerMsg::Captured { text: t, .. } = ctl.request(&msg).await.unwrap() {
+            text = t;
+        }
+        if text.contains("hello-capture") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(text.contains("hello-capture"), "got {text:?}");
+
+    let missing = ClientMsg::Capture {
+        pane: PaneId(999),
+        scrollback: false,
+    };
+    assert!(matches!(
+        ctl.request(&missing).await.unwrap(),
+        ServerMsg::Error { .. }
+    ));
 }

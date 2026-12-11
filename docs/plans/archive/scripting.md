@@ -1,3 +1,5 @@
+Status: done 2026-12-11
+
 # Scripting: `wait`, `capture`, `diff`, `ls --json`
 **Goal:** Let shell scripts and other agents read panes and block until an agent
 finishes, adding to `octo new`/`send`.   **ADR:** new `0012-scripting.md` (final task); builds on 0010.

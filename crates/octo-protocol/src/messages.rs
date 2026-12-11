@@ -159,6 +159,28 @@ pub enum ClientKind {
     Control,
 }
 
+/// A state a script can wait for with [`ClientMsg::Wait`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WaitFor {
+    Working,
+    Waiting,
+    Idle,
+    Exited,
+}
+
+impl WaitFor {
+    /// Whether `state` is the state this target names.
+    pub fn matches(&self, state: &AgentState) -> bool {
+        matches!(
+            (self, state),
+            (WaitFor::Working, AgentState::Working)
+                | (WaitFor::Waiting, AgentState::Waiting)
+                | (WaitFor::Idle, AgentState::Idle)
+                | (WaitFor::Exited, AgentState::Exited { .. })
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
     Hello {
@@ -199,6 +221,19 @@ pub enum ClientMsg {
     /// Close the pane and delete its worktree and branch, with any changes.
     Discard {
         pane: PaneId,
+    },
+    /// Block until the pane reaches one of the `until` states; the reply is
+    /// [`ServerMsg::Waited`]. With `change`, the pane must first leave the
+    /// state it was in when the wait began.
+    Wait {
+        pane: PaneId,
+        until: Vec<WaitFor>,
+        change: bool,
+    },
+    /// Ask for the pane's screen as plain text, optionally with its history.
+    Capture {
+        pane: PaneId,
+        scrollback: bool,
     },
     /// Stop the daemon and every pane.
     Shutdown,
@@ -251,4 +286,25 @@ pub enum ServerMsg {
         /// The diff was too large and `text` holds only its beginning.
         truncated: bool,
     },
+    /// Reply to [`ClientMsg::Wait`]: the pane as it was when the wait ended.
+    Waited(PaneInfo),
+    /// Reply to [`ClientMsg::Capture`].
+    Captured {
+        pane: PaneId,
+        text: String,
+    },
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    #[test]
+    fn wait_for_matches_states() {
+        assert!(WaitFor::Working.matches(&AgentState::Working));
+        assert!(WaitFor::Exited.matches(&AgentState::Exited { code: Some(1) }));
+        assert!(WaitFor::Exited.matches(&AgentState::Exited { code: None }));
+        assert!(!WaitFor::Idle.matches(&AgentState::Waiting));
+        assert!(!WaitFor::Waiting.matches(&AgentState::Starting));
+    }
 }

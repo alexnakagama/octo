@@ -408,7 +408,10 @@ impl App {
                 text,
                 truncated,
             } => self.open_diff(pane, &text, truncated),
-            ServerMsg::Welcome { .. } | ServerMsg::Ok => {}
+            ServerMsg::Welcome { .. }
+            | ServerMsg::Ok
+            | ServerMsg::Waited(_)
+            | ServerMsg::Captured { .. } => {}
         }
     }
 

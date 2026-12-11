@@ -13,7 +13,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use octo_client::{ClientError, connect, connect_or_start, server_pid};
 use octo_protocol::{
-    ClientKind, ClientMsg, ENV_PANE_ID, PaneId, PaneInfo, ServerMsg, SpawnRequest, paths,
+    ClientKind, ClientMsg, ENV_PANE_ID, PaneId, PaneInfo, ServerMsg, SpawnRequest, WaitFor, paths,
 };
 use octo_tui::NotifyStyle;
 
@@ -71,7 +71,11 @@ enum Cmd {
         command: Vec<String>,
     },
     /// List panes.
-    Ls,
+    Ls {
+        /// Print the panes as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Type text into a running pane, then press Enter.
     Send {
         /// Pane id or name.
@@ -81,6 +85,37 @@ enum Cmd {
         /// Don't press Enter after the text.
         #[arg(long)]
         no_enter: bool,
+    },
+    /// Block until a pane reaches a state. Exit code: 0 reached, 1 error or
+    /// pane closed, 2 timeout, 3 pane exited (and `exited` wasn't a target).
+    Wait {
+        /// Pane id or name.
+        pane: String,
+        /// Comma-separated states to wait for: working, waiting, idle, exited.
+        #[arg(long, default_value = "waiting,idle")]
+        until: String,
+        /// First wait for the pane to leave its current state (use after `send`).
+        #[arg(long)]
+        change: bool,
+        /// Give up after this long: seconds, or a number with s, m or h.
+        #[arg(long)]
+        timeout: Option<String>,
+    },
+    /// Print a pane's screen as plain text.
+    Capture {
+        /// Pane id or name.
+        pane: String,
+        /// Keep only the last N lines.
+        #[arg(long)]
+        lines: Option<usize>,
+        /// Include the scrollback history before the screen.
+        #[arg(long)]
+        scrollback: bool,
+    },
+    /// Print the changes in a pane's worktree.
+    Diff {
+        /// Pane id or name.
+        pane: String,
     },
     /// Report agent state from an agent's hook (see docs/agents.md).
     Hook {
@@ -117,7 +152,7 @@ fn main() -> ExitCode {
         }
     };
     match runtime.block_on(run(cli)) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("octo: {e:#}");
             ExitCode::FAILURE
@@ -125,7 +160,7 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<()> {
+async fn run(cli: Cli) -> Result<ExitCode> {
     let socket = paths::socket_path(&cli.session);
     let command = cli.command.unwrap_or(Cmd::Attach);
     // A broken config stops everything but the commands that must keep
@@ -134,7 +169,23 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Hook { .. } | Cmd::KillServer { .. } => config::Config::default(),
         _ => config::load(&paths::config_path())?,
     };
-    match command {
+    let result: Result<()> = match command {
+        Cmd::Wait {
+            pane,
+            until,
+            change,
+            timeout,
+        } => {
+            let until = parse_until(&until)?;
+            let timeout = timeout.as_deref().map(parse_timeout).transpose()?;
+            return wait(&socket, &pane, until, change, timeout).await;
+        }
+        Cmd::Capture {
+            pane,
+            lines,
+            scrollback,
+        } => capture(&socket, &pane, lines, scrollback).await,
+        Cmd::Diff { pane } => diff(&socket, &pane).await,
         Cmd::Attach => attach(&cli.session, &socket, cli.notify, config).await,
         Cmd::Server { daemon } => server(&cli.session, socket, daemon, config).await,
         Cmd::New {
@@ -154,7 +205,7 @@ async fn run(cli: Cli) -> Result<()> {
             };
             new_pane(&cli.session, &socket, req).await
         }
-        Cmd::Ls => list(&socket).await,
+        Cmd::Ls { json } => list(&socket, json).await,
         Cmd::Send {
             pane,
             text,
@@ -171,6 +222,140 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+    };
+    result.map(|()| ExitCode::SUCCESS)
+}
+
+/// The last `n` lines of `text`, or all of it when `n` is `None`.
+fn last_lines(text: &str, n: Option<usize>) -> String {
+    let Some(n) = n else {
+        return text.to_owned();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// Connects as a script client and resolves `target` to a pane.
+async fn control_pane(socket: &Path, target: &str) -> Result<(octo_client::Connection, PaneId)> {
+    let (conn, welcome) = match connect(socket, ClientKind::Control).await {
+        Err(ClientError::NotRunning) => bail!("no server running"),
+        other => other?,
+    };
+    let pane = find_pane(&welcome.panes, target)?;
+    Ok((conn, pane))
+}
+
+async fn capture(
+    socket: &Path,
+    target: &str,
+    lines: Option<usize>,
+    scrollback: bool,
+) -> Result<()> {
+    let (mut conn, pane) = control_pane(socket, target).await?;
+    match conn
+        .request(&ClientMsg::Capture { pane, scrollback })
+        .await?
+    {
+        ServerMsg::Captured { text, .. } => {
+            println!("{}", last_lines(&text, lines));
+            Ok(())
+        }
+        ServerMsg::Error { message } => bail!(message),
+        other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
+async fn diff(socket: &Path, target: &str) -> Result<()> {
+    let (mut conn, pane) = control_pane(socket, target).await?;
+    match conn.request(&ClientMsg::Diff { pane }).await? {
+        ServerMsg::Diff {
+            text, truncated, ..
+        } => {
+            print!("{text}");
+            if truncated {
+                eprintln!("octo: diff truncated");
+            }
+            Ok(())
+        }
+        ServerMsg::Error { message } => bail!(message),
+        other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
+/// Parses a comma-separated list of states for `octo wait --until`.
+fn parse_until(s: &str) -> Result<Vec<WaitFor>> {
+    let list = s
+        .split(',')
+        .map(|part| match part.trim().to_ascii_lowercase().as_str() {
+            "working" => Ok(WaitFor::Working),
+            "waiting" => Ok(WaitFor::Waiting),
+            "idle" => Ok(WaitFor::Idle),
+            "exited" => Ok(WaitFor::Exited),
+            other => bail!("unknown state {other:?}; use working, waiting, idle or exited"),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(list)
+}
+
+/// Parses `N`, `Ns`, `Nm` or `Nh` into a duration.
+fn parse_timeout(s: &str) -> Result<Duration> {
+    let s = s.trim();
+    let (digits, unit) = match s.char_indices().last() {
+        Some((i, c @ ('s' | 'm' | 'h'))) => (&s[..i], c),
+        _ => (s, 's'),
+    };
+    let n: u64 = digits
+        .parse()
+        .with_context(|| format!("invalid timeout {s:?}; use N, Ns, Nm or Nh"))?;
+    let mult = match unit {
+        'm' => 60,
+        'h' => 3600,
+        _ => 1,
+    };
+    n.checked_mul(mult)
+        .map(Duration::from_secs)
+        .with_context(|| format!("timeout {s:?} is too large"))
+}
+
+/// Blocks until the pane reaches one of `until`. Returns the exit code.
+async fn wait(
+    socket: &Path,
+    target: &str,
+    until: Vec<WaitFor>,
+    change: bool,
+    timeout: Option<Duration>,
+) -> Result<ExitCode> {
+    let (mut conn, welcome) = match connect(socket, ClientKind::Control).await {
+        Err(ClientError::NotRunning) => bail!("no server running"),
+        other => other?,
+    };
+    let pane = find_pane(&welcome.panes, target)?;
+    let msg = ClientMsg::Wait {
+        pane,
+        until: until.clone(),
+        change,
+    };
+    let reply = match timeout {
+        Some(t) => match tokio::time::timeout(t, conn.request(&msg)).await {
+            Ok(reply) => reply?,
+            Err(_) => {
+                eprintln!("octo: timed out waiting for {target}");
+                return Ok(ExitCode::from(2));
+            }
+        },
+        None => conn.request(&msg).await?,
+    };
+    match reply {
+        ServerMsg::Waited(info) => {
+            println!("{}: {}", info.name, info.state.label());
+            Ok(if until.iter().any(|w| w.matches(&info.state)) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(3)
+            })
+        }
+        ServerMsg::Error { message } => bail!(message),
+        other => bail!("unexpected reply: {other:?}"),
     }
 }
 
@@ -300,14 +485,18 @@ async fn new_pane(session: &str, socket: &Path, req: SpawnRequest) -> Result<()>
     }
 }
 
-async fn list(socket: &Path) -> Result<()> {
+async fn list(socket: &Path, json: bool) -> Result<()> {
     let (_, welcome) = match connect(socket, ClientKind::Control).await {
         Err(ClientError::NotRunning) => {
-            println!("no server running");
+            println!("{}", if json { "[]" } else { "no server running" });
             return Ok(());
         }
         other => other?,
     };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&welcome.panes)?);
+        return Ok(());
+    }
     println!("{:<4} {:<16} {:<9} COMMAND", "ID", "NAME", "STATE");
     for p in welcome.panes {
         println!(
@@ -451,6 +640,35 @@ mod tests {
         assert!(e.contains("no pane"), "{e}");
         let e = find_pane(&panes, "shell").unwrap_err().to_string();
         assert!(e.contains("several panes named"), "{e}");
+    }
+
+    #[test]
+    fn last_lines_keeps_the_tail() {
+        assert_eq!(last_lines("a\nb\nc", Some(2)), "b\nc");
+        assert_eq!(last_lines("a\nb", Some(5)), "a\nb");
+        assert_eq!(last_lines("a\nb", Some(0)), "");
+        assert_eq!(last_lines("a\nb", None), "a\nb");
+    }
+
+    #[test]
+    fn parse_until_lists_states() {
+        assert_eq!(
+            parse_until("waiting, IDLE").unwrap(),
+            vec![WaitFor::Waiting, WaitFor::Idle]
+        );
+        assert!(parse_until("waiting,nope").is_err());
+        assert!(parse_until("").is_err());
+    }
+
+    #[test]
+    fn parse_timeout_units() {
+        assert_eq!(parse_timeout("5").unwrap(), Duration::from_secs(5));
+        assert_eq!(parse_timeout("5s").unwrap(), Duration::from_secs(5));
+        assert_eq!(parse_timeout("2m").unwrap(), Duration::from_secs(120));
+        assert_eq!(parse_timeout("1h").unwrap(), Duration::from_secs(3600));
+        assert!(parse_timeout("").is_err());
+        assert!(parse_timeout("m").is_err());
+        assert!(parse_timeout("1d").is_err());
     }
 
     #[test]

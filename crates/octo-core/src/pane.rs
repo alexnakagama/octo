@@ -48,6 +48,10 @@ impl PaneState {
         }
     }
 
+    pub fn capture(&self, scrollback: bool) -> String {
+        self.emulator.text(scrollback)
+    }
+
     /// Re-evaluates the agent state; returns updated info if it changed.
     pub fn refresh(&mut self, now: Instant) -> Option<PaneInfo> {
         let state = self.tracker.evaluate(now)?;

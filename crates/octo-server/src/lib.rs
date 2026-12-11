@@ -3,6 +3,7 @@
 
 mod connection;
 mod notify;
+mod wait;
 
 pub use notify::Notifier;
 

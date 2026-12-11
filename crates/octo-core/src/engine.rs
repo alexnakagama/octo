@@ -146,6 +146,13 @@ impl Engine {
         Some(st.snapshot())
     }
 
+    /// The pane's screen as plain text, taken under the pane lock.
+    pub fn capture(&self, pane: PaneId, scrollback: bool) -> Option<String> {
+        let pane = self.pane(pane).ok()?;
+        let st = lock(&pane.state);
+        Some(st.capture(scrollback))
+    }
+
     pub fn spawn(&self, req: SpawnRequest) -> Result<PaneId, CoreError> {
         let config = &self.inner.config;
         let Resolved {
