@@ -1,3 +1,4 @@
+Status: done 2026-12-11
 # Waiting notifications
 **Goal:** When a pane you aren't looking at starts waiting for you, the attached TUI rings the terminal bell and sends a desktop notification through an escape sequence. Implements the "notifies you" promise in ADR 0003.   **ADR:** `docs/decisions/0003-agent-state.md` (settled; no new ADR needed)
 

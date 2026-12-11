@@ -46,3 +46,25 @@ notify = ["octo", "hook", "agent-turn-complete"]
 Anything that can run a command on an event can call `octo hook working|waiting|idle`.
 Without hooks, the heuristics apply: recent output means working; quiet after
 output, or a bell, means waiting.
+
+## Notifications
+
+When a pane you aren't looking at starts waiting, the attached UI rings the
+terminal bell, sends a desktop notification (`<pane name> is waiting`) and shows
+the same message in the status bar. The focused pane never notifies, even if the
+terminal window itself is in the background. Panes already waiting when you attach
+don't notify either. Each pane notifies at most once every 10 seconds, because the
+heuristics can flip between waiting and working.
+
+Pick the style with `--notify <style>` or `OCTO_NOTIFY`:
+
+| Style              | Sends                  | Use with                              |
+|--------------------|------------------------|---------------------------------------|
+| `osc777` (default) | bell + OSC 777         | VTE (Ptyxis, GNOME Terminal), foot, Ghostty, WezTerm |
+| `osc9`             | bell + OSC 9           | iTerm2, Windows Terminal              |
+| `bell`             | bell only              | anything else                         |
+| `off`              | nothing (status bar message only) |                            |
+
+Inside tmux, desktop notifications are swallowed and only the bell gets through.
+octo doesn't wrap its sequences for passthrough yet, so setting tmux's
+`allow-passthrough` doesn't change this.

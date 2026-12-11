@@ -4,10 +4,13 @@
 mod app;
 mod keys;
 mod mirror;
+mod notify;
 mod view;
 mod widget;
 
-use std::io;
+pub use notify::NotifyStyle;
+
+use std::io::{self, Write};
 use std::time::Duration;
 
 use octo_client::{Connection, Welcome};
@@ -33,6 +36,8 @@ const WHEEL_LINES: isize = 3;
 pub struct TuiOptions {
     /// Working directory for agents started from this client.
     pub cwd: Option<String>,
+    /// How to tell the user that a pane is waiting.
+    pub notify: NotifyStyle,
 }
 
 /// Why the TUI stopped.
@@ -139,6 +144,14 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
                 }
                 Action::SetMouseCapture(true) => execute!(io::stdout(), EnableMouseCapture)?,
                 Action::SetMouseCapture(false) => execute!(io::stdout(), DisableMouseCapture)?,
+                Action::Notify { title, body } => {
+                    let bytes = notify::encode(opts.notify, &title, &body);
+                    if !bytes.is_empty() {
+                        let mut out = io::stdout();
+                        out.write_all(&bytes)?;
+                        out.flush()?;
+                    }
+                }
                 Action::Detach => break 'main Exit::Detached,
             }
         }

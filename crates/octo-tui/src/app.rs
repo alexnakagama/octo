@@ -1,5 +1,6 @@
 //! Client state and input handling. No I/O: events in, [`Action`]s out.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use octo_client::Welcome;
@@ -11,6 +12,8 @@ use crate::mirror::PaneMirror;
 
 /// How long transient status messages stay visible.
 const FLASH_FOR: Duration = Duration::from_secs(4);
+/// Minimum gap between notifications for one pane; state heuristics can flap.
+const NOTIFY_COOLDOWN: Duration = Duration::from_secs(10);
 
 /// The prefix key: Ctrl-Space. Chosen because agent CLIs rarely bind it
 /// (Ctrl-B and Ctrl-O are used by Claude Code). TODO: make configurable.
@@ -23,6 +26,11 @@ pub fn is_prefix(key: &KeyEvent) -> bool {
 pub enum Action {
     Send(ClientMsg),
     SetMouseCapture(bool),
+    /// Tell the user, outside the UI, that something needs them.
+    Notify {
+        title: String,
+        body: String,
+    },
     Detach,
 }
 
@@ -57,6 +65,8 @@ pub struct App {
     pending_focus: Option<PaneId>,
     /// Actions raised by server messages, drained by [`App::take_actions`].
     queued: Vec<Action>,
+    /// When each pane last raised a notification.
+    notified: HashMap<PaneId, Instant>,
     cwd: Option<String>,
 }
 
@@ -86,6 +96,7 @@ impl App {
             pane_size: None,
             pending_focus: None,
             queued: Vec::new(),
+            notified: HashMap::new(),
             cwd,
         }
     }
@@ -147,6 +158,38 @@ impl App {
         std::mem::take(&mut self.queued)
     }
 
+    /// Applies a pane update, notifying if an unfocused pane started waiting.
+    fn update(&mut self, info: PaneInfo) {
+        let id = info.id;
+        let Some(e) = self.entry_mut(id) else {
+            return;
+        };
+        let started_waiting = !e.info.state.needs_attention() && info.state.needs_attention();
+        e.info = info;
+        if !started_waiting || self.focused == Some(id) {
+            return;
+        }
+        if self
+            .notified
+            .get(&id)
+            .is_some_and(|at| at.elapsed() < NOTIFY_COOLDOWN)
+        {
+            return;
+        }
+        let Some(body) = self
+            .entry_mut(id)
+            .map(|e| format!("{} is waiting", e.info.name))
+        else {
+            return;
+        };
+        self.notified.insert(id, Instant::now());
+        self.set_flash(body.clone());
+        self.queued.push(Action::Notify {
+            title: "octo".into(),
+            body,
+        });
+    }
+
     pub fn on_server(&mut self, msg: ServerMsg) {
         match msg {
             ServerMsg::Snapshot {
@@ -165,11 +208,7 @@ impl App {
                 }
             }
             ServerMsg::PaneAdded(info) => self.upsert(info),
-            ServerMsg::PaneUpdated(info) => {
-                if let Some(e) = self.entry_mut(info.id) {
-                    e.info = info;
-                }
-            }
+            ServerMsg::PaneUpdated(info) => self.update(info),
             ServerMsg::PaneRemoved { pane } => self.remove(pane),
             ServerMsg::Panes(list) => {
                 let keep: Vec<PaneId> = list.iter().map(|i| i.id).collect();
@@ -237,6 +276,7 @@ impl App {
             self.queued.extend(leave);
         }
         self.panes.remove(pos);
+        self.notified.remove(&id);
         if self.focused == Some(id) {
             let next = pos.min(self.panes.len().saturating_sub(1));
             self.focused = self.panes.get(next).map(|p| p.info.id);
@@ -563,6 +603,74 @@ mod tests {
         let ids: Vec<u32> = a.panes.iter().map(|p| p.info.id.0).collect();
         assert_eq!(ids, vec![3]);
         assert_eq!(a.focused, Some(PaneId(3)));
+    }
+
+    fn waiting_notification(id: u32) -> Action {
+        Action::Notify {
+            title: "octo".into(),
+            body: format!("p{id} is waiting"),
+        }
+    }
+
+    fn update(a: &mut App, id: u32, state: AgentState) -> Vec<Action> {
+        a.on_server(ServerMsg::PaneUpdated(info(id, state)));
+        a.take_actions()
+    }
+
+    #[test]
+    fn unfocused_pane_turning_waiting_notifies() {
+        let mut a = app(vec![
+            info(1, AgentState::Idle),
+            info(2, AgentState::Working),
+        ]);
+        assert_eq!(
+            update(&mut a, 2, AgentState::Waiting),
+            vec![waiting_notification(2)]
+        );
+        assert_eq!(a.flash(), Some("p2 is waiting"));
+    }
+
+    #[test]
+    fn focused_pane_does_not_notify() {
+        let mut a = app(vec![info(1, AgentState::Working)]);
+        assert!(update(&mut a, 1, AgentState::Waiting).is_empty());
+        assert!(a.flash().is_none());
+    }
+
+    #[test]
+    fn waiting_to_waiting_does_not_notify() {
+        let mut a = app(vec![
+            info(1, AgentState::Idle),
+            info(2, AgentState::Waiting),
+        ]);
+        assert!(update(&mut a, 2, AgentState::Waiting).is_empty());
+    }
+
+    #[test]
+    fn repeat_within_cooldown_is_suppressed() {
+        let mut a = app(vec![
+            info(1, AgentState::Idle),
+            info(2, AgentState::Working),
+        ]);
+        assert_eq!(update(&mut a, 2, AgentState::Waiting).len(), 1);
+        assert!(update(&mut a, 2, AgentState::Working).is_empty());
+        assert!(update(&mut a, 2, AgentState::Waiting).is_empty());
+    }
+
+    #[test]
+    fn attach_with_waiting_panes_does_not_notify() {
+        let mut a = app(vec![
+            info(1, AgentState::Idle),
+            info(2, AgentState::Waiting),
+        ]);
+        assert!(a.take_actions().is_empty());
+        a.on_server(ServerMsg::Panes(vec![
+            info(1, AgentState::Idle),
+            info(2, AgentState::Waiting),
+            info(3, AgentState::Waiting),
+        ]));
+        a.on_server(ServerMsg::PaneAdded(info(4, AgentState::Waiting)));
+        assert!(a.take_actions().is_empty());
     }
 
     #[test]

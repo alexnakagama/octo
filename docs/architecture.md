@@ -61,7 +61,9 @@ Clients ignore queries.
 **Agent state.** `AgentTracker` (pure, `agent.rs`) combines exit status > hook events
 (`octo hook`, using `OCTO_PANE_ID`/`OCTO_SOCKET` from the pane's environment) >
 heuristics (recent output means working; quiet after work, or a bell, means
-waiting). The daemon re-evaluates it 4× per second.
+waiting). The daemon re-evaluates it 4× per second. The client notifies you when
+an unfocused pane changes to waiting (bell and escape sequence, see
+[Notifications](agents.md#notifications)); the daemon plays no part in that.
 
 ## Threads and tasks
 
@@ -76,6 +78,8 @@ waiting). The daemon re-evaluates it 4× per second.
 - Scrollback is capped at 2000 rows per pane and isn't replayed by a snapshot taken
   while the pane is on the alternate screen
   ([ADR 0002](decisions/0002-screen-sync.md#scrollback)).
+- Nothing notifies while you're detached: notifications come from the attached
+  client.
 - One visible pane at a time (sidebar + focused pane); no tiled layouts.
 - Profiles are built in (`profile.rs`); a TOML config is planned.
 - Prefix key is fixed to Ctrl-Space.

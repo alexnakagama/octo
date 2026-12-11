@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use octo_client::{ClientError, connect, connect_or_start};
 use octo_protocol::{ClientKind, ClientMsg, ENV_PANE_ID, ServerMsg, SpawnRequest, paths};
+use octo_tui::NotifyStyle;
 
 #[derive(Parser)]
 #[command(
@@ -26,6 +27,10 @@ struct Cli {
         default_value = "default"
     )]
     session: String,
+
+    /// How the UI notifies you that a pane is waiting: off, bell, osc9 or osc777.
+    #[arg(long, global = true, env = "OCTO_NOTIFY", default_value = "osc777")]
+    notify: NotifyStyle,
 
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -96,7 +101,7 @@ fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<()> {
     let socket = paths::socket_path(&cli.session);
     match cli.command.unwrap_or(Cmd::Attach) {
-        Cmd::Attach => attach(&cli.session, &socket).await,
+        Cmd::Attach => attach(&cli.session, &socket, cli.notify).await,
         Cmd::Server { daemon } => server(&cli.session, socket, daemon).await,
         Cmd::New {
             profile,
@@ -130,13 +135,17 @@ fn start_daemon(session: &str) -> std::io::Result<()> {
         .map(drop)
 }
 
-async fn attach(session: &str, socket: &Path) -> Result<()> {
+async fn attach(session: &str, socket: &Path, notify: NotifyStyle) -> Result<()> {
     if std::env::var_os(ENV_PANE_ID).is_some() {
         bail!("already inside an octo pane; refusing to nest (unset {ENV_PANE_ID} to override)");
     }
     let (conn, welcome) =
         connect_or_start(socket, ClientKind::Attach, || start_daemon(session)).await?;
-    let exit = octo_tui::run(conn, welcome, octo_tui::TuiOptions { cwd: current_dir() }).await?;
+    let opts = octo_tui::TuiOptions {
+        cwd: current_dir(),
+        notify,
+    };
+    let exit = octo_tui::run(conn, welcome, opts).await?;
     match exit {
         octo_tui::Exit::Detached => println!("[detached from session `{session}`]"),
         octo_tui::Exit::ServerClosed => println!("[server for session `{session}` exited]"),
