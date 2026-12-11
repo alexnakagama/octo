@@ -4,7 +4,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 (client/server), [0002](decisions/0002-screen-sync.md) (screen sync),
 [0003](decisions/0003-agent-state.md) (agent state),
 [0004](decisions/0004-workspace-and-protocol.md) (crates and protocol),
-[0005](decisions/0005-worktree-per-agent.md) (worktree per agent).
+[0005](decisions/0005-worktree-per-agent.md) (worktree per agent),
+[0006](decisions/0006-review-and-merge.md) (review and merge).
 
 ## Processes
 
@@ -29,10 +30,10 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 | Crate           | Owns                                                        | Entry points |
 |-----------------|-------------------------------------------------------------|--------------|
 | `octo-protocol` | `ClientMsg`/`ServerMsg`, framing, `PROTOCOL_VERSION`, paths | `src/messages.rs`, `src/frame.rs` |
-| `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state, git worktrees | `src/engine.rs`, `src/pane.rs`, `src/worktree.rs` |
-| `octo-server`   | Socket listener, one task per connection, resync            | `src/lib.rs` (`run`), `src/connection.rs` |
+| `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state, git worktrees (diff, merge, discard) | `src/engine.rs`, `src/pane.rs`, `src/worktree.rs` |
+| `octo-server`   | Socket listener, one task per connection, resync, periodic tasks | `src/lib.rs` (`run`), `src/connection.rs` |
 | `octo-client`   | Connect + handshake, autostart, typed send/recv             | `src/lib.rs` |
-| `octo-tui`      | `App` state (pure), layout/drawing, key encoding, mirrors   | `src/app.rs`, `src/view.rs`, `src/lib.rs` (`run`) |
+| `octo-tui`      | `App` state (pure), layout/drawing, diff view, key encoding, mirrors | `src/app.rs`, `src/view.rs`, `src/lib.rs` (`run`) |
 | `octo`          | CLI: attach, server, new, ls, hook, kill-server             | `src/main.rs`, `src/hook.rs` |
 
 ## Data flow
@@ -66,11 +67,17 @@ waiting). The daemon re-evaluates it 4× per second. The client notifies you whe
 an unfocused pane changes to waiting (bell and escape sequence, see
 [Notifications](agents.md#notifications)); the daemon plays no part in that.
 
+**Worktree review.** Every 2 s the daemon measures each worktree's changes and sends
+`PaneUpdated` if they differ. The client asks for a full diff with `Diff`; `Merge`
+and `Discard` answer with a `Notice` or an `Error`
+([ADR 0006](decisions/0006-review-and-merge.md)).
+
 ## Threads and tasks
 
 - Per pane: one reader thread and one writer thread (PTY I/O is blocking).
 - Daemon: tokio runtime; one task per connection, plus a reader task per attached
-  connection (frame reads aren't cancel-safe); one tick task.
+  connection (frame reads aren't cancel-safe); one tick task; one task that
+  measures worktree changes on a blocking thread.
 - Client: one input thread (crossterm `read`), one server-reader task, and the main
   `select!` loop.
 
@@ -86,3 +93,7 @@ an unfocused pane changes to waiting (bell and escape sequence, see
 - Prefix key is fixed to Ctrl-Space.
 - `kill-server` leaves the panes' git worktrees and branches on disk; only closing a
   pane cleans up ([ADR 0005](decisions/0005-worktree-per-agent.md)).
+- Diff, merge and discard run git synchronously, stalling the client that asked.
+- Merging is squash-only, into the branch the worktree started from. Conflicts have to
+  be resolved with git by hand ([ADR 0006](decisions/0006-review-and-merge.md)).
+- The diff view is a snapshot; reopen it to see newer changes.

@@ -1,3 +1,4 @@
+Status: done 2026-12-11
 # Review and merge agent worktrees
 **Goal:** See what each worktree agent changed (sidebar stats and a diff view) and squash-merge or discard its work from the TUI.
 **ADR:** builds on `docs/decisions/0005-worktree-per-agent.md`; new ADR 0006 records merge/discard.

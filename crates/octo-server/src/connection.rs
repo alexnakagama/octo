@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use octo_core::{Engine, EngineEvent, Snapshot};
+use octo_core::{CoreError, Engine, EngineEvent, Snapshot};
 use octo_protocol::{
     ClientKind, ClientMsg, FrameError, PROTOCOL_VERSION, PaneId, ServerMsg, read_msg, write_msg,
 };
@@ -111,6 +111,20 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
         }
         ClientMsg::Hook { pane, event } => engine.hook(pane, event).map_err(|e| e.to_string()),
         ClientMsg::ListPanes => return ServerMsg::Panes(engine.panes()),
+        ClientMsg::Diff { pane } => {
+            return match engine.diff(pane) {
+                Ok((text, truncated)) => ServerMsg::Diff {
+                    pane,
+                    text,
+                    truncated,
+                },
+                Err(e) => ServerMsg::Error {
+                    message: e.to_string(),
+                },
+            };
+        }
+        ClientMsg::Merge { pane } => return notice(engine.merge(pane)),
+        ClientMsg::Discard { pane } => return notice(engine.discard(pane)),
         ClientMsg::Shutdown => {
             shutdown.notify_one();
             Ok(())
@@ -119,6 +133,15 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
     match result {
         Ok(()) => ServerMsg::Ok,
         Err(message) => ServerMsg::Error { message },
+    }
+}
+
+fn notice(result: Result<String, CoreError>) -> ServerMsg {
+    match result {
+        Ok(message) => ServerMsg::Notice { message },
+        Err(e) => ServerMsg::Error {
+            message: e.to_string(),
+        },
     }
 }
 

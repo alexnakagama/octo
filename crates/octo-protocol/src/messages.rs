@@ -81,6 +81,17 @@ pub enum HookEvent {
     Idle,
 }
 
+/// Size of a worktree's changes against the commit its branch started at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffStat {
+    /// Changed files, including untracked ones.
+    pub files: u32,
+    /// Lines added to tracked files.
+    pub insertions: u32,
+    /// Lines removed from tracked files.
+    pub deletions: u32,
+}
+
 /// Public description of a pane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneInfo {
@@ -94,6 +105,8 @@ pub struct PaneInfo {
     pub title: Option<String>,
     /// Git branch of the pane's own worktree, if it was spawned with one.
     pub branch: Option<String>,
+    /// What the worktree has changed, once the server has measured it.
+    pub changes: Option<DiffStat>,
 }
 
 /// Request to start a new pane.
@@ -156,6 +169,18 @@ pub enum ClientMsg {
         event: HookEvent,
     },
     ListPanes,
+    /// Ask for the changes in a pane's worktree.
+    Diff {
+        pane: PaneId,
+    },
+    /// Squash-merge a pane's worktree into its base branch and close the pane.
+    Merge {
+        pane: PaneId,
+    },
+    /// Close the pane and delete its worktree and branch, with any changes.
+    Discard {
+        pane: PaneId,
+    },
     /// Stop the daemon and every pane.
     Shutdown,
 }
@@ -199,5 +224,12 @@ pub enum ServerMsg {
     /// Success reply that carries something the user should be told.
     Notice {
         message: String,
+    },
+    /// Reply to [`ClientMsg::Diff`].
+    Diff {
+        pane: PaneId,
+        text: String,
+        /// The diff was too large and `text` holds only its beginning.
+        truncated: bool,
     },
 }

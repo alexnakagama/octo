@@ -7,7 +7,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
-use crate::app::{App, Mode};
+use crate::app::{App, DiffView, Mode, Pending};
 use crate::widget::TermView;
 
 const SIDEBAR_WIDTH: u16 = 30;
@@ -97,11 +97,20 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
             let label = p.info.state.label();
             let name_width = width.saturating_sub(6 + label.len());
             let name = truncate(&p.info.name, name_width);
-            let pad = name_width.saturating_sub(name.chars().count());
+            let mut pad = name_width.saturating_sub(name.chars().count());
+            let stats = p
+                .info
+                .changes
+                .filter(|c| c.insertions > 0 || c.deletions > 0)
+                .map(|c| format!(" +{} −{}", c.insertions, c.deletions))
+                .filter(|s| s.chars().count() <= pad)
+                .unwrap_or_default();
+            pad -= stats.chars().count();
             let mut lines = vec![Line::from(vec![
                 Span::raw(format!(" {} ", i + 1)).dark_gray(),
                 Span::styled(format!("{glyph} "), Style::default().fg(color)),
                 Span::raw(name),
+                Span::raw(stats).dark_gray(),
                 Span::raw(" ".repeat(pad + 1)),
                 Span::styled(label, Style::default().fg(color)),
             ])];
@@ -162,6 +171,11 @@ fn draw_pane(f: &mut Frame, app: &App, areas: &Areas) {
         areas.header,
     );
 
+    if let Some(diff) = &app.diff {
+        draw_diff(f, diff, areas.term);
+        return;
+    }
+
     let screen = entry.mirror.screen();
     f.render_widget(TermView::new(screen), areas.term);
     if app.mode == Mode::Normal && !screen.hide_cursor() && !entry.info.state.is_exited() {
@@ -172,32 +186,99 @@ fn draw_pane(f: &mut Frame, app: &App, areas: &Areas) {
     }
 }
 
+fn draw_diff(f: &mut Frame, diff: &DiffView, area: Rect) {
+    if diff.lines.is_empty() {
+        f.render_widget(Paragraph::new("no changes").dark_gray(), area);
+        return;
+    }
+    let lines: Vec<Line> = diff
+        .lines
+        .iter()
+        .skip(diff.offset)
+        .take(usize::from(area.height))
+        .map(|line| {
+            let style = match line.as_bytes().first() {
+                Some(b'+') => Style::default().fg(Color::Green),
+                Some(b'-') => Style::default().fg(Color::Red),
+                _ if line.starts_with("@@") => Style::default().fg(Color::Cyan),
+                _ => Style::default(),
+            };
+            // File contents may hold tabs or escapes; never send them raw.
+            let text: String = line
+                .replace('\t', "    ")
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            Line::styled(text, style)
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+/// The question the status line asks before a merge or discard.
+fn confirm_prompt(app: &App, pending: Pending) -> String {
+    let info = app
+        .panes
+        .iter()
+        .map(|p| &p.info)
+        .find(|i| i.id == pending.pane());
+    let branch = info
+        .and_then(|i| i.branch.as_deref())
+        .unwrap_or("this worktree");
+    let warning = match info {
+        Some(i) if i.state == AgentState::Working => "agent is working: ",
+        _ => "",
+    };
+    match pending {
+        Pending::Merge(_) => format!("{warning}merge {branch} into its base branch? y/n"),
+        Pending::Discard(_) => {
+            format!("{warning}discard {branch} (deletes uncommitted work)? y/n")
+        }
+    }
+}
+
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let key = |k: &'static str| Span::styled(k, Style::default().fg(Color::Cyan).bold());
     let mut spans: Vec<Span> = match app.mode {
-        Mode::Prefix => vec![
-            Span::styled(
-                " PREFIX ",
-                Style::default().bg(Color::Cyan).fg(Color::Black).bold(),
-            ),
-            Span::raw(" "),
-            key("c"),
-            Span::raw(" new  "),
-            key("n/p"),
-            Span::raw(" next/prev  "),
-            key("1-9"),
-            Span::raw(" focus  "),
-            key("a"),
-            Span::raw(" next waiting  "),
-            key("x"),
-            Span::raw(" close  "),
-            key("s"),
-            Span::raw(" sidebar  "),
-            key("["),
-            Span::raw(" scroll  "),
-            key("d"),
-            Span::raw(" detach"),
-        ],
+        Mode::Prefix => {
+            let mut spans = vec![
+                Span::styled(
+                    " PREFIX ",
+                    Style::default().bg(Color::Cyan).fg(Color::Black).bold(),
+                ),
+                Span::raw(" "),
+                key("c"),
+                Span::raw(" new  "),
+            ];
+            // First among the hints, so a narrow terminal doesn't cut them off.
+            if app.focused_entry().is_some_and(|e| e.info.branch.is_some()) {
+                spans.extend([
+                    key("v"),
+                    Span::raw(" diff  "),
+                    key("m"),
+                    Span::raw(" merge  "),
+                    key("X"),
+                    Span::raw(" discard  "),
+                ]);
+            }
+            spans.extend([
+                key("n/p"),
+                Span::raw(" next/prev  "),
+                key("1-9"),
+                Span::raw(" focus  "),
+                key("a"),
+                Span::raw(" next waiting  "),
+                key("x"),
+                Span::raw(" close  "),
+                key("s"),
+                Span::raw(" sidebar  "),
+                key("["),
+                Span::raw(" scroll  "),
+                key("d"),
+                Span::raw(" detach"),
+            ]);
+            spans
+        }
         Mode::Spawn { .. } => vec![
             Span::raw(" "),
             key("↑/↓"),
@@ -227,6 +308,34 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 Span::raw(" exit"),
             ]
         }
+        Mode::Diff => {
+            let truncated = app.diff.as_ref().is_some_and(|d| d.truncated);
+            vec![
+                Span::styled(
+                    if truncated {
+                        " DIFF (truncated) "
+                    } else {
+                        " DIFF "
+                    },
+                    Style::default().bg(Color::Yellow).fg(Color::Black).bold(),
+                ),
+                Span::raw(" "),
+                key("↑↓"),
+                Span::raw(" "),
+                key("PgUp/PgDn"),
+                Span::raw(" "),
+                key("g/G"),
+                Span::raw("  "),
+                key("m"),
+                Span::raw(" merge  "),
+                key("q"),
+                Span::raw(" exit"),
+            ]
+        }
+        Mode::Confirm(pending) => vec![Span::styled(
+            format!(" {} ", confirm_prompt(app, pending)),
+            Style::default().bg(Color::Yellow).fg(Color::Black).bold(),
+        )],
         Mode::Normal => vec![
             Span::raw(" "),
             key("Ctrl-Space"),
@@ -296,9 +405,10 @@ fn draw_spawn_menu(f: &mut Frame, app: &App, selected: usize, worktree: bool) {
 #[cfg(test)]
 mod tests {
     use octo_client::Welcome;
-    use octo_protocol::{PaneId, PaneInfo};
+    use octo_protocol::{DiffStat, PaneId, PaneInfo, ServerMsg};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::*;
 
@@ -325,6 +435,7 @@ mod tests {
                     state: AgentState::Waiting,
                     title: None,
                     branch: None,
+                    changes: None,
                 }],
                 profiles: vec!["claude".into()],
             },
@@ -342,5 +453,92 @@ mod tests {
         assert!(text.contains("claude"));
         assert!(text.contains("waiting"));
         assert!(text.contains("1 waiting"));
+    }
+
+    /// An app with one pane that has a worktree.
+    fn worktree_app(state: AgentState, insertions: u32) -> App {
+        App::new(
+            Welcome {
+                server_version: "t".into(),
+                panes: vec![PaneInfo {
+                    id: PaneId(1),
+                    name: "claude".into(),
+                    command: vec!["claude".into()],
+                    cwd: None,
+                    state,
+                    title: None,
+                    branch: Some("octo/x".into()),
+                    changes: Some(DiffStat {
+                        files: 1,
+                        insertions,
+                        deletions: 3,
+                    }),
+                }],
+                profiles: vec!["claude".into()],
+            },
+            None,
+        )
+    }
+
+    fn render(app: &App) -> String {
+        let mut term = Terminal::new(TestBackend::new(110, 10)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        term.backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    fn command(app: &mut App, c: char) {
+        app.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn sidebar_shows_change_stats_only_when_they_fit() {
+        assert!(render(&worktree_app(AgentState::Idle, 12)).contains("+12 −3"));
+        let huge = render(&worktree_app(AgentState::Idle, 4_000_000_000));
+        assert!(!huge.contains("+4000000000"));
+        assert!(huge.contains("claude"));
+    }
+
+    #[test]
+    fn draws_the_diff_view() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.on_server(ServerMsg::Diff {
+            pane: PaneId(1),
+            text: "@@ -1 +1 @@\n-old\n+\tnew\n".into(),
+            truncated: true,
+        });
+        let text = render(&app);
+        assert!(text.contains("@@ -1 +1 @@"));
+        assert!(text.contains("-old"));
+        assert!(text.contains("+    new"));
+        assert!(text.contains("DIFF (truncated)"));
+    }
+
+    #[test]
+    fn status_line_asks_before_merging_or_discarding() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        command(&mut app, 'm');
+        let text = render(&app);
+        assert!(text.contains("merge octo/x into its base branch? y/n"));
+        assert!(!text.contains("agent is working"));
+
+        let mut app = worktree_app(AgentState::Working, 1);
+        command(&mut app, 'X');
+        assert!(
+            render(&app)
+                .contains("agent is working: discard octo/x (deletes uncommitted work)? y/n")
+        );
+    }
+
+    #[test]
+    fn prefix_hints_include_review_keys() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        assert!(render(&app).contains("v diff  m merge  X discard"));
     }
 }

@@ -15,6 +15,9 @@ use crate::sync::lock;
 use crate::term::Emulator;
 use crate::worktree::{self, Cleanup, Worktree};
 
+/// Largest diff handed out, well under the protocol's frame limit.
+const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     /// Exported to panes as `OCTO_SOCKET` so `octo hook` can reach the daemon.
@@ -86,6 +89,8 @@ struct Inner {
     next_id: AtomicU32,
     size: Mutex<Size>,
     events: broadcast::Sender<EngineEvent>,
+    /// Held while merging: two merges into one checkout would undo each other.
+    merging: Mutex<()>,
 }
 
 impl Engine {
@@ -98,6 +103,7 @@ impl Engine {
                 next_id: AtomicU32::new(1),
                 size: Mutex::new(Size::DEFAULT),
                 events,
+                merging: Mutex::new(()),
             }),
         }
     }
@@ -222,6 +228,7 @@ impl Engine {
             state: octo_protocol::AgentState::Starting,
             title: None,
             branch: worktree.as_ref().map(|wt| wt.branch.clone()),
+            changes: None,
         };
         let state = PaneState {
             emulator: Emulator::new(size),
@@ -307,6 +314,76 @@ impl Engine {
         })
     }
 
+    /// The changes in a pane's worktree, and whether they were truncated.
+    pub fn diff(&self, pane: PaneId) -> Result<(String, bool), CoreError> {
+        let pane = self.pane(pane)?;
+        worktree::diff(worktree_of(&pane)?, MAX_DIFF_BYTES)
+            .map_err(|e| CoreError::Worktree(e.to_string()))
+    }
+
+    /// Squash-merges a pane's worktree into its base branch, then closes the
+    /// pane. If the merge fails the pane keeps running. Returns a notice.
+    pub fn merge(&self, pane: PaneId) -> Result<String, CoreError> {
+        let _merging = lock(&self.inner.merging);
+        let target = self.pane(pane)?;
+        let wt = worktree_of(&target)?;
+        let name = lock(&target.state).info.name.clone();
+        let message = format!("{name} ({})", wt.branch);
+        let merged =
+            worktree::squash_merge(wt, &message).map_err(|e| CoreError::Worktree(e.to_string()))?;
+        // The merge is done, so a pane closed meanwhile is not an error.
+        let _ = self.remove(pane);
+        let base = wt.base_branch.as_deref().unwrap_or_default();
+        let done = format!("merged {} into {base}", wt.branch);
+        Ok(match worktree::cleanup_merged(wt, &merged) {
+            Cleanup::Removed => done,
+            Cleanup::RemovedKeptBranch => format!("{done}; kept the branch"),
+            Cleanup::KeptDirty => format!(
+                "{done}; kept worktree {} (uncommitted changes)",
+                wt.path.display()
+            ),
+        })
+    }
+
+    /// Closes a pane and deletes its worktree and branch, **including any work
+    /// in them**. Returns a notice.
+    pub fn discard(&self, pane: PaneId) -> Result<String, CoreError> {
+        let target = self.pane(pane)?;
+        let wt = worktree_of(&target)?;
+        self.remove(pane)?;
+        worktree::discard(wt).map_err(|e| CoreError::Worktree(e.to_string()))?;
+        Ok(format!("discarded {}", wt.branch))
+    }
+
+    /// Re-measures every worktree's changes. Runs git, so it blocks.
+    pub fn refresh_changes(&self) {
+        for pane in self.pane_list() {
+            let Some(wt) = &pane.worktree else {
+                continue;
+            };
+            let stat = match worktree::diff_stat(wt) {
+                Ok(stat) => stat,
+                Err(e) => {
+                    tracing::debug!(pane = %pane.id, "no diff stat: {e}");
+                    continue;
+                }
+            };
+            // Holding the map keeps this update ahead of any `PaneRemoved`.
+            let panes = lock(&self.inner.panes);
+            if !panes.contains_key(&pane.id) {
+                continue;
+            }
+            let mut st = lock(&pane.state);
+            if st.info.changes != Some(stat) {
+                st.info.changes = Some(stat);
+                let _ = self
+                    .inner
+                    .events
+                    .send(EngineEvent::PaneUpdated(st.info.clone()));
+            }
+        }
+    }
+
     /// Kills and removes a pane, leaving any worktree on disk.
     fn remove(&self, pane: PaneId) -> Result<Arc<Pane>, CoreError> {
         let removed = lock(&self.inner.panes)
@@ -358,6 +435,12 @@ impl Engine {
     fn pane_list(&self) -> Vec<Arc<Pane>> {
         lock(&self.inner.panes).values().cloned().collect()
     }
+}
+
+fn worktree_of(pane: &Pane) -> Result<&Worktree, CoreError> {
+    pane.worktree
+        .as_ref()
+        .ok_or_else(|| CoreError::Worktree("pane has no worktree".to_string()))
 }
 
 #[cfg(test)]
@@ -579,6 +662,82 @@ mod tests {
         assert!(matches!(result, Err(CoreError::Worktree(_))));
         assert!(engine.panes().is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn refresh_changes_reports_each_change_once() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
+        let path = PathBuf::from(engine.panes()[0].cwd.clone().ok_or("no cwd")?);
+        engine.refresh_changes();
+        std::fs::write(path.join("new.txt"), "work")?;
+        let mut rx = engine.subscribe();
+
+        engine.refresh_changes();
+        engine.refresh_changes();
+
+        // Nothing ticks the engine here, so only the stat can cause updates.
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(EngineEvent::PaneUpdated(info)) if info.changes.map(|c| c.files) == Some(1)
+        ));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(engine.panes()[0].changes.map(|c| c.files), Some(1));
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn merge_commits_the_work_and_closes_the_pane() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
+        let path = PathBuf::from(engine.panes()[0].cwd.clone().ok_or("no cwd")?);
+
+        // A refused merge leaves the pane alone.
+        assert!(matches!(engine.merge(id), Err(CoreError::Worktree(_))));
+        assert_eq!(engine.panes().len(), 1);
+
+        std::fs::write(path.join("new.txt"), "work")?;
+        assert!(engine.diff(id)?.0.contains("untracked: new.txt"));
+        let notice = engine.merge(id)?;
+
+        assert!(notice.starts_with("merged octo/test into "), "{notice}");
+        assert!(engine.panes().is_empty());
+        assert!(repo.path().join("new.txt").exists());
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn discard_deletes_the_work_and_closes_the_pane() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
+        let path = PathBuf::from(engine.panes()[0].cwd.clone().ok_or("no cwd")?);
+        std::fs::write(path.join("new.txt"), "work")?;
+
+        assert_eq!(engine.discard(id)?, "discarded octo/test");
+
+        assert!(engine.panes().is_empty());
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn review_needs_a_worktree() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        for result in [
+            engine.diff(id).map(drop),
+            engine.merge(id).map(drop),
+            engine.discard(id).map(drop),
+        ] {
+            assert!(matches!(result, Err(CoreError::Worktree(m)) if m == "pane has no worktree"));
+        }
+        assert_eq!(engine.panes().len(), 1);
+        engine.shutdown();
     }
 
     #[test]

@@ -6,6 +6,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use octo_protocol::DiffStat;
+
 /// Directory, relative to the repository's toplevel, that holds the worktrees.
 const WORKTREE_DIR: &str = ".octo/worktrees";
 const BRANCH_PREFIX: &str = "octo/";
@@ -19,6 +21,8 @@ pub(crate) struct Worktree {
     pub branch: String,
     /// Commit the branch started at.
     pub base: String,
+    /// Branch that was checked out in `repo` then; `None` on a detached HEAD.
+    pub base_branch: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +32,9 @@ pub(crate) enum WorktreeError {
     Git(String),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+    /// A merge was not attempted, or was undone; holds the reason.
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// Creates a worktree on a new branch at `HEAD` of the repository containing
@@ -36,6 +43,7 @@ pub(crate) enum WorktreeError {
 pub(crate) fn create(cwd: &Path, name: &str) -> Result<Worktree, WorktreeError> {
     let repo = PathBuf::from(git(cwd, ["rev-parse", "--show-toplevel"])?);
     let base = git(&repo, ["rev-parse", "--verify", "HEAD"])?;
+    let base_branch = current_branch(&repo);
     let (path, branch) = unused_slot(&repo, &slugify(name));
     // Before `worktree add`, so a failure here leaves nothing behind.
     exclude_octo_dir(&repo)?;
@@ -55,7 +63,78 @@ pub(crate) fn create(cwd: &Path, name: &str) -> Result<Worktree, WorktreeError> 
         path,
         branch,
         base,
+        base_branch,
     })
+}
+
+/// The branch checked out in `dir`, or `None` on a detached HEAD.
+fn current_branch(dir: &Path) -> Option<String> {
+    git(dir, ["symbolic-ref", "--short", "-q", "HEAD"]).ok()
+}
+
+/// Counts what changed in the worktree since `base`, committed or not.
+pub(crate) fn diff_stat(wt: &Worktree) -> Result<DiffStat, WorktreeError> {
+    // `--no-optional-locks`: this runs periodically, so it must not take the
+    // index lock from under the agent's own git commands.
+    let numstat = git(
+        &wt.path,
+        ["--no-optional-locks", "diff", "--numstat", &wt.base, "--"],
+    )?;
+    let mut stat = DiffStat {
+        files: 0,
+        insertions: 0,
+        deletions: 0,
+    };
+    for line in numstat.lines() {
+        let mut fields = line.split('\t');
+        // Binary files report `-`, which counts as no lines.
+        let mut count = || fields.next().and_then(|f| f.parse().ok()).unwrap_or(0);
+        stat.insertions = stat.insertions.saturating_add(count());
+        stat.deletions = stat.deletions.saturating_add(count());
+        stat.files = stat.files.saturating_add(1);
+    }
+    for _ in untracked(wt)?.lines() {
+        stat.files = stat.files.saturating_add(1);
+    }
+    Ok(stat)
+}
+
+/// The patch against `base`, followed by the names of untracked files, cut to
+/// at most `max` bytes. The flag says whether anything was cut.
+pub(crate) fn diff(wt: &Worktree, max: usize) -> Result<(String, bool), WorktreeError> {
+    let mut text = git(
+        &wt.path,
+        [
+            "--no-optional-locks",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            &wt.base,
+            "--",
+        ],
+    )?;
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    for path in untracked(wt)?.lines() {
+        text.push_str("untracked: ");
+        text.push_str(path);
+        text.push('\n');
+    }
+    if text.len() <= max {
+        return Ok((text, false));
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    Ok((text, true))
+}
+
+/// Untracked, non-ignored files, one per line.
+fn untracked(wt: &Worktree) -> Result<String, WorktreeError> {
+    git(&wt.path, ["ls-files", "--others", "--exclude-standard"])
 }
 
 /// What [`cleanup`] did with a worktree.
@@ -71,17 +150,7 @@ pub(crate) enum Cleanup {
 
 /// Removes the worktree and its branch, as far as nothing would be lost.
 pub(crate) fn cleanup(wt: &Worktree) -> Cleanup {
-    // Never `--force`: git refuses to remove modified or untracked files. A
-    // user config that hides untracked files would defeat that check.
-    let remove = [
-        OsStr::new("-c"),
-        OsStr::new("status.showUntrackedFiles=normal"),
-        OsStr::new("worktree"),
-        OsStr::new("remove"),
-        wt.path.as_os_str(),
-    ];
-    if let Err(e) = git(&wt.repo, remove) {
-        tracing::warn!(path = %wt.path.display(), "keeping worktree: {e}");
+    if !remove_if_clean(wt) {
         return Cleanup::KeptDirty;
     }
     // If git can't tell, keep the branch.
@@ -96,6 +165,119 @@ pub(crate) fn cleanup(wt: &Worktree) -> Cleanup {
             Cleanup::RemovedKeptBranch
         }
     }
+}
+
+/// Removes the worktree directory unless that would lose uncommitted work.
+fn remove_if_clean(wt: &Worktree) -> bool {
+    // Never `--force`: git refuses to remove modified or untracked files. A
+    // user config that hides untracked files would defeat that check.
+    let remove = [
+        OsStr::new("-c"),
+        OsStr::new("status.showUntrackedFiles=normal"),
+        OsStr::new("worktree"),
+        OsStr::new("remove"),
+        wt.path.as_os_str(),
+    ];
+    match git(&wt.repo, remove) {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!(path = %wt.path.display(), "keeping worktree: {e}");
+            false
+        }
+    }
+}
+
+/// Commits whatever is uncommitted in the worktree, then squashes its branch
+/// into the base branch as one commit in the main checkout. Returns the branch
+/// commit that was merged, for [`cleanup_merged`].
+///
+/// On any error the main checkout is left as it was.
+pub(crate) fn squash_merge(wt: &Worktree, message: &str) -> Result<String, WorktreeError> {
+    let refuse = |reason: String| Err(WorktreeError::Refused(reason));
+    let Some(base_branch) = &wt.base_branch else {
+        return refuse("the worktree started on a detached HEAD".to_string());
+    };
+    if current_branch(&wt.repo).as_ref() != Some(base_branch) {
+        return refuse(format!("{} is not on {base_branch}", wt.repo.display()));
+    }
+    // A merge with nothing left to commit looks clean, but `reset --merge`
+    // below would abort it.
+    if git(&wt.repo, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok() {
+        return refuse(format!("{} has a merge in progress", wt.repo.display()));
+    }
+    if !is_clean(&wt.repo)? {
+        return refuse(format!("{} has local changes", wt.repo.display()));
+    }
+    if current_branch(&wt.path).as_ref() != Some(&wt.branch) {
+        return refuse(format!("the worktree is not on {}", wt.branch));
+    }
+
+    if !is_clean(&wt.path)? {
+        git(&wt.path, ["add", "--all"])?;
+        git(&wt.path, ["commit", "--quiet", "-m", message])?;
+    }
+    let reference = format!("refs/heads/{}", wt.branch);
+    let tip = git(&wt.repo, ["rev-parse", "--verify", &reference])?;
+    let range = format!("{}..{tip}", wt.base);
+    if git(&wt.repo, ["rev-list", "--count", &range])? == "0" {
+        return refuse("nothing to merge".to_string());
+    }
+
+    let merged = git(&wt.repo, ["-c", "merge.ff=true", "merge", "--squash", &tip]).and_then(|_| {
+        // The branch's commits may add up to nothing the base doesn't have.
+        if git(&wt.repo, ["diff", "--cached", "--quiet"]).is_ok() {
+            return Err(WorktreeError::Refused("nothing to merge".to_string()));
+        }
+        git(&wt.repo, ["commit", "--quiet", "-m", message])
+    });
+    if let Err(e) = merged {
+        if let Err(reset) = git(&wt.repo, ["reset", "--merge"]) {
+            return refuse(format!(
+                "{e}\n{} needs manual repair: {reset}",
+                wt.repo.display()
+            ));
+        }
+        return Err(e);
+    }
+    Ok(tip)
+}
+
+/// No staged, modified or untracked files, whatever the user's config hides.
+fn is_clean(dir: &Path) -> Result<bool, WorktreeError> {
+    Ok(git(dir, ["status", "--porcelain", "--untracked-files=normal"])?.is_empty())
+}
+
+/// Removes a worktree whose branch was squash-merged at commit `merged`. Keeps
+/// anything the agent added since.
+pub(crate) fn cleanup_merged(wt: &Worktree, merged: &str) -> Cleanup {
+    if !remove_if_clean(wt) {
+        return Cleanup::KeptDirty;
+    }
+    // Deletes the branch only if it still points at `merged`.
+    let reference = format!("refs/heads/{}", wt.branch);
+    match git(&wt.repo, ["update-ref", "-d", &reference, merged]) {
+        Ok(_) => Cleanup::Removed,
+        Err(e) => {
+            tracing::warn!(branch = %wt.branch, "keeping branch: {e}");
+            Cleanup::RemovedKeptBranch
+        }
+    }
+}
+
+/// Deletes the worktree and its branch, **including any work in them**. Only
+/// for when the user has explicitly asked for that.
+pub(crate) fn discard(wt: &Worktree) -> Result<(), WorktreeError> {
+    git(
+        &wt.repo,
+        [
+            OsStr::new("worktree"),
+            OsStr::new("remove"),
+            OsStr::new("--force"),
+            wt.path.as_os_str(),
+        ],
+    )?;
+    git(&wt.repo, ["branch", "-D", &wt.branch])?;
+    Ok(())
 }
 
 /// Runs git in `dir` and returns its trimmed stdout.
@@ -113,9 +295,13 @@ where
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     } else {
-        Err(WorktreeError::Git(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ))
+        // Some failures, merge conflicts among them, are reported on stdout.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = match stderr.trim() {
+            "" => String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            s => s.to_string(),
+        };
+        Err(WorktreeError::Git(message))
     }
 }
 
@@ -213,6 +399,10 @@ pub(crate) mod tests {
     pub(crate) fn repo() -> Result<TempDir, Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         run(dir.path(), &["init", "--quiet"])?;
+        // For the commits made by the code under test.
+        run(dir.path(), &["config", "user.name", "test"])?;
+        run(dir.path(), &["config", "user.email", "test@example.com"])?;
+        run(dir.path(), &["config", "commit.gpgsign", "false"])?;
         run(
             dir.path(),
             &["commit", "--quiet", "--allow-empty", "-m", "init"],
@@ -232,8 +422,69 @@ pub(crate) mod tests {
         assert_eq!(wt.path, wt.repo.join(".octo/worktrees/claude"));
         assert_eq!(wt.branch, "octo/claude");
         assert_eq!(wt.base, run(&wt.repo, &["rev-parse", "HEAD"])?);
+        assert_eq!(
+            wt.base_branch,
+            Some(run(&wt.repo, &["branch", "--show-current"])?)
+        );
         assert_eq!(run(&wt.path, &["branch", "--show-current"])?, "octo/claude");
         assert_eq!(run(&wt.repo, &["status", "--porcelain"])?, "");
+        Ok(())
+    }
+
+    #[test]
+    fn create_records_no_base_branch_on_a_detached_head() -> TestResult {
+        let dir = repo()?;
+        run(dir.path(), &["checkout", "--quiet", "--detach"])?;
+        assert_eq!(create(dir.path(), "claude")?.base_branch, None);
+        Ok(())
+    }
+
+    /// A worktree with a committed change, an uncommitted one and a new file.
+    fn changed_worktree(repo: &Path) -> Result<Worktree, Box<dyn std::error::Error>> {
+        std::fs::write(repo.join("a.txt"), "one\ntwo\n")?;
+        run(repo, &["add", "a.txt"])?;
+        run(repo, &["commit", "--quiet", "-m", "add a"])?;
+        let wt = create(repo, "claude")?;
+        std::fs::write(wt.path.join("bin"), [0u8, 1, 2])?;
+        run(&wt.path, &["add", "bin"])?;
+        run(&wt.path, &["commit", "--quiet", "-m", "binary"])?;
+        std::fs::write(wt.path.join("a.txt"), "one\nTWO\nthree\n")?;
+        std::fs::write(wt.path.join("new.txt"), "hello\n")?;
+        Ok(wt)
+    }
+
+    #[test]
+    fn diff_stat_counts_committed_uncommitted_and_untracked_changes() -> TestResult {
+        let dir = repo()?;
+        let wt = changed_worktree(dir.path())?;
+
+        assert_eq!(
+            diff_stat(&wt)?,
+            DiffStat {
+                files: 3,
+                insertions: 2,
+                deletions: 1
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn diff_shows_the_patch_and_untracked_names_and_can_be_cut() -> TestResult {
+        let dir = repo()?;
+        let wt = changed_worktree(dir.path())?;
+
+        let (text, truncated) = diff(&wt, 1 << 20)?;
+        assert!(!truncated);
+        assert!(text.contains("+three"));
+        assert!(text.ends_with("untracked: new.txt\n"));
+
+        std::fs::write(wt.path.join("a.txt"), "é".repeat(100))?;
+        let full = diff(&wt, 1 << 20)?.0;
+        let inside_a_char = full.find('é').ok_or("no é")? + 1;
+        let (cut, truncated) = diff(&wt, inside_a_char)?;
+        assert!(truncated);
+        assert_eq!(cut, full[..inside_a_char - 1]);
         Ok(())
     }
 
@@ -318,6 +569,117 @@ pub(crate) mod tests {
 
         assert!(!wt.path.exists());
         assert!(branches(&wt.repo)?.contains("octo/claude"));
+        Ok(())
+    }
+
+    fn commit_file(dir: &Path, name: &str, content: &str) -> TestResult {
+        std::fs::write(dir.join(name), content)?;
+        run(dir, &["add", name])?;
+        run(dir, &["commit", "--quiet", "-m", name])?;
+        Ok(())
+    }
+
+    fn commit_count(repo: &Path) -> Result<String, Box<dyn std::error::Error>> {
+        run(repo, &["rev-list", "--count", "HEAD"])
+    }
+
+    #[test]
+    fn squash_merge_lands_all_work_as_one_commit() -> TestResult {
+        let dir = repo()?;
+        let wt = create(dir.path(), "claude")?;
+        commit_file(&wt.path, "a.txt", "a")?;
+        commit_file(&wt.path, "b.txt", "b")?;
+        std::fs::write(wt.path.join("c.txt"), "uncommitted")?;
+
+        let tip = squash_merge(&wt, "claude (octo/claude)")?;
+
+        assert_eq!(commit_count(&wt.repo)?, "2");
+        assert_eq!(
+            run(&wt.repo, &["log", "-1", "--format=%s"])?,
+            "claude (octo/claude)"
+        );
+        for file in ["a.txt", "b.txt", "c.txt"] {
+            assert!(wt.repo.join(file).exists(), "{file}");
+        }
+        assert_eq!(cleanup_merged(&wt, &tip), Cleanup::Removed);
+        assert!(!wt.path.exists());
+        assert_eq!(branches(&wt.repo)?, "");
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_merged_keeps_a_commit_made_after_the_merge() -> TestResult {
+        let dir = repo()?;
+        let wt = create(dir.path(), "claude")?;
+        commit_file(&wt.path, "a.txt", "a")?;
+        let tip = squash_merge(&wt, "merge")?;
+        commit_file(&wt.path, "late.txt", "late")?;
+
+        assert_eq!(cleanup_merged(&wt, &tip), Cleanup::RemovedKeptBranch);
+
+        assert!(branches(&wt.repo)?.contains("octo/claude"));
+        Ok(())
+    }
+
+    #[test]
+    fn squash_merge_refuses_without_touching_anything() -> TestResult {
+        let dir = repo()?;
+        let wt = create(dir.path(), "claude")?;
+        let refusal = |wt: &Worktree| match squash_merge(wt, "merge") {
+            Err(WorktreeError::Refused(reason)) => Ok(reason),
+            other => Err(format!("not refused: {other:?}")),
+        };
+
+        assert_eq!(refusal(&wt)?, "nothing to merge");
+
+        std::fs::write(wt.path.join("work.txt"), "work")?;
+        std::fs::write(wt.repo.join("local.txt"), "mine")?;
+        assert!(refusal(&wt)?.ends_with("has local changes"));
+        std::fs::remove_file(wt.repo.join("local.txt"))?;
+
+        run(&wt.repo, &["checkout", "--quiet", "-b", "other"])?;
+        assert!(refusal(&wt)?.contains("is not on"));
+
+        let detached = Worktree {
+            base_branch: None,
+            ..wt.clone()
+        };
+        assert!(refusal(&detached)?.contains("detached HEAD"));
+
+        // The agent's work was never committed.
+        assert_eq!(run(&wt.path, &["status", "--porcelain"])?, "?? work.txt");
+        assert_eq!(commit_count(&wt.repo)?, "1");
+        Ok(())
+    }
+
+    #[test]
+    fn squash_merge_conflict_leaves_the_main_checkout_clean() -> TestResult {
+        let dir = repo()?;
+        let wt = create(dir.path(), "claude")?;
+        commit_file(&wt.path, "a.txt", "theirs\n")?;
+        commit_file(dir.path(), "a.txt", "ours\n")?;
+
+        let err = squash_merge(&wt, "merge").err().ok_or("merged")?;
+
+        assert!(err.to_string().contains("CONFLICT"), "{err}");
+        assert_eq!(run(&wt.repo, &["status", "--porcelain"])?, "");
+        assert_eq!(std::fs::read_to_string(wt.repo.join("a.txt"))?, "ours\n");
+        assert_eq!(commit_count(&wt.repo)?, "2");
+        assert!(wt.path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn discard_removes_a_dirty_worktree_and_its_branch() -> TestResult {
+        let dir = repo()?;
+        let wt = create(dir.path(), "claude")?;
+        commit_file(&wt.path, "a.txt", "a")?;
+        std::fs::write(wt.path.join("notes.txt"), "work")?;
+
+        discard(&wt)?;
+
+        assert!(!wt.path.exists());
+        assert_eq!(branches(&wt.repo)?, "");
         Ok(())
     }
 }

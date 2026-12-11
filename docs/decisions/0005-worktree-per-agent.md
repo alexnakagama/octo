@@ -1,6 +1,6 @@
 # ADR 0005: Git worktree per agent
 
-Status: Accepted
+Status: amended by [0006](0006-review-and-merge.md) (discarding a worktree uses `--force`)
 Date: 2026-12-11
 
 ## Context

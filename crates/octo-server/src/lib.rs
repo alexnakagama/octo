@@ -12,9 +12,13 @@ use octo_core::{Engine, EngineConfig};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
+use tokio::time::MissedTickBehavior;
 
 /// How often time-based agent state is re-evaluated.
 const TICK: Duration = Duration::from_millis(250);
+
+/// How often the changes in agent worktrees are re-measured.
+const CHANGES_TICK: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -62,6 +66,23 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
         })
     };
 
+    let changes = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(CHANGES_TICK);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let engine = engine.clone();
+                // Awaited, so a slow repository never has two refreshes running.
+                if let Err(e) = tokio::task::spawn_blocking(move || engine.refresh_changes()).await
+                {
+                    tracing::warn!("refreshing worktree changes failed: {e}");
+                }
+            }
+        })
+    };
+
     let mut sigterm = signal(SignalKind::terminate()).map_err(io_err(&path))?;
     let mut sigint = signal(SignalKind::interrupt()).map_err(io_err(&path))?;
 
@@ -87,6 +108,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
 
     tracing::info!("server shutting down");
     ticker.abort();
+    changes.abort();
     engine.shutdown();
     let _ = std::fs::remove_file(&path);
     Ok(())

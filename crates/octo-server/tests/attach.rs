@@ -220,6 +220,72 @@ async fn worktree_pane_reports_branch_and_closes_cleanly() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn worktree_changes_are_reported_reviewed_and_merged() {
+    let (_dir, socket) = start_server().await;
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    // The daemon commits with the repository's own configuration.
+    git(repo.path(), &["config", "user.name", "octo"]);
+    git(repo.path(), &["config", "user.email", "octo@localhost"]);
+    git(repo.path(), &["config", "commit.gpgsign", "false"]);
+    git(
+        repo.path(),
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+    );
+
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+    let spawn = ClientMsg::Spawn(SpawnRequest {
+        command: vec![
+            "sh".into(),
+            "-c".into(),
+            "echo work > new.txt; sleep 30".into(),
+        ],
+        cwd: Some(repo.path().to_str().unwrap().to_owned()),
+        worktree: true,
+        ..SpawnRequest::profile("test")
+    });
+    attach.send(&spawn).await.unwrap();
+    let msgs = recv_until(
+        &mut attach,
+        |m| matches!(m, ServerMsg::PaneUpdated(i) if i.changes.is_some_and(|c| c.files == 1)),
+    )
+    .await;
+    let Some(ServerMsg::PaneUpdated(info)) = msgs.last() else {
+        unreachable!()
+    };
+    let pane = info.id;
+
+    attach.send(&ClientMsg::Diff { pane }).await.unwrap();
+    let msgs = recv_until(&mut attach, |m| matches!(m, ServerMsg::Diff { .. })).await;
+    let Some(ServerMsg::Diff { text, .. }) = msgs.last() else {
+        unreachable!()
+    };
+    assert!(text.contains("new.txt"), "diff: {text}");
+
+    attach.send(&ClientMsg::Merge { pane }).await.unwrap();
+    // The reply and the event can arrive in either order.
+    let (mut noticed, mut removed) = (false, false);
+    recv_until(&mut attach, |m| {
+        noticed |= matches!(m, ServerMsg::Notice { message } if message.starts_with("merged "));
+        removed |= matches!(m, ServerMsg::PaneRemoved { pane: p } if *p == pane);
+        noticed && removed
+    })
+    .await;
+
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("new.txt")).unwrap(),
+        "work\n"
+    );
+    let log = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["rev-list", "--count", "HEAD"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "2");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rejects_protocol_mismatch_and_shuts_down() {
     let (_dir, socket) = start_server().await;
 

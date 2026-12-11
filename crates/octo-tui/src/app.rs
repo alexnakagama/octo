@@ -47,6 +47,36 @@ pub enum Mode {
     },
     /// Looking through the focused pane's history; keys aren't forwarded.
     Scroll,
+    /// Reading what the focused pane's agent changed, held in [`App::diff`].
+    Diff,
+    /// Waiting for a `y` before doing something that can't be undone.
+    Confirm(Pending),
+}
+
+/// An action awaiting confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pending {
+    Merge(PaneId),
+    Discard(PaneId),
+}
+
+impl Pending {
+    pub fn pane(self) -> PaneId {
+        match self {
+            Pending::Merge(pane) | Pending::Discard(pane) => pane,
+        }
+    }
+}
+
+/// The changes in a pane's worktree, as last fetched from the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffView {
+    pub pane: PaneId,
+    pub lines: Vec<String>,
+    /// Index of the first visible line.
+    pub offset: usize,
+    /// The server cut the diff short.
+    pub truncated: bool,
 }
 
 pub struct PaneEntry {
@@ -58,6 +88,8 @@ pub struct App {
     pub panes: Vec<PaneEntry>,
     pub focused: Option<PaneId>,
     pub mode: Mode,
+    /// Set while [`Mode::Diff`] is open, or a merge is confirmed from it.
+    pub diff: Option<DiffView>,
     pub profiles: Vec<String>,
     pub show_sidebar: bool,
     pub frame: usize,
@@ -94,6 +126,7 @@ impl App {
             focused: panes.first().map(|p| p.info.id),
             panes,
             mode,
+            diff: None,
             profiles: welcome.profiles,
             show_sidebar: true,
             frame: 0,
@@ -238,8 +271,41 @@ impl App {
                 }
             }
             ServerMsg::Error { message } | ServerMsg::Notice { message } => self.set_flash(message),
+            ServerMsg::Diff {
+                pane,
+                text,
+                truncated,
+            } => self.open_diff(pane, &text, truncated),
             ServerMsg::Welcome { .. } | ServerMsg::Ok => {}
         }
+    }
+
+    /// Shows a diff we asked for, unless the user has since moved on.
+    fn open_diff(&mut self, pane: PaneId, text: &str, truncated: bool) {
+        if self.mode != Mode::Normal || self.focused != Some(pane) {
+            return;
+        }
+        self.diff = Some(DiffView {
+            pane,
+            lines: text.lines().map(str::to_owned).collect(),
+            offset: 0,
+            truncated,
+        });
+        self.mode = Mode::Diff;
+    }
+
+    /// The pane the diff view or the confirmation prompt is about.
+    fn reviewed_pane(&self) -> Option<PaneId> {
+        match self.mode {
+            Mode::Diff => self.diff.as_ref().map(|d| d.pane),
+            Mode::Confirm(pending) => Some(pending.pane()),
+            _ => None,
+        }
+    }
+
+    fn leave_review(&mut self) {
+        self.mode = Mode::Normal;
+        self.diff = None;
     }
 
     fn upsert(&mut self, info: PaneInfo) {
@@ -263,8 +329,12 @@ impl App {
         }
     }
 
-    /// Moves focus because the server said so, which ends scroll mode.
+    /// Moves focus because the server said so, which ends scroll mode and any
+    /// review of another pane.
     fn focus_new(&mut self, id: PaneId) {
+        if self.reviewed_pane().is_some_and(|pane| pane != id) {
+            self.leave_review();
+        }
         if self.mode == Mode::Scroll && self.focused != Some(id) {
             let leave = self.leave_scroll();
             self.queued.extend(leave);
@@ -279,6 +349,9 @@ impl App {
         if self.mode == Mode::Scroll && self.focused == Some(id) {
             let leave = self.leave_scroll();
             self.queued.extend(leave);
+        }
+        if self.reviewed_pane() == Some(id) {
+            self.leave_review();
         }
         self.panes.remove(pos);
         self.notified.remove(&id);
@@ -338,6 +411,8 @@ impl App {
             }
             Mode::Spawn { selected, worktree } => self.on_key_spawn(key, selected, worktree),
             Mode::Scroll => self.on_key_scroll(key),
+            Mode::Diff => self.on_key_diff(key),
+            Mode::Confirm(pending) => self.on_key_confirm(key, pending),
         }
     }
 
@@ -389,6 +464,55 @@ impl App {
             _ => {}
         }
         Vec::new()
+    }
+
+    fn on_key_diff(&mut self, key: KeyEvent) -> Vec<Action> {
+        let page = self.pane_size.unwrap_or(Size::DEFAULT).rows.max(1);
+        let page = usize::from(page);
+        let Some(diff) = self.diff.as_mut() else {
+            self.leave_review();
+            return Vec::new();
+        };
+        let last = diff.lines.len().saturating_sub(page);
+        let offset = diff.offset;
+        diff.offset = match key.code {
+            KeyCode::Up | KeyCode::Char('k') => offset.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => offset + 1,
+            KeyCode::PageUp => offset.saturating_sub(page),
+            KeyCode::PageDown => offset + page,
+            KeyCode::Char('g') => 0,
+            KeyCode::Char('G') => last,
+            _ => offset,
+        }
+        .min(last);
+        match key.code {
+            KeyCode::Char('m') => self.mode = Mode::Confirm(Pending::Merge(diff.pane)),
+            KeyCode::Esc | KeyCode::Char('q') => self.leave_review(),
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn on_key_confirm(&mut self, key: KeyEvent, pending: Pending) -> Vec<Action> {
+        self.leave_review();
+        if key.code != KeyCode::Char('y') {
+            return Vec::new();
+        }
+        let msg = match pending {
+            Pending::Merge(pane) => ClientMsg::Merge { pane },
+            Pending::Discard(pane) => ClientMsg::Discard { pane },
+        };
+        vec![Action::Send(msg)]
+    }
+
+    /// The focused pane, if it has a worktree to review; says so otherwise.
+    fn focused_worktree(&mut self) -> Option<PaneId> {
+        let entry = self.focused_entry()?;
+        let pane = entry.info.branch.is_some().then_some(entry.info.id);
+        if pane.is_none() {
+            self.set_flash("this agent has no worktree");
+        }
+        pane
     }
 
     fn on_key_normal(&mut self, key: KeyEvent) -> Vec<Action> {
@@ -459,6 +583,21 @@ impl App {
                     return vec![Action::Send(ClientMsg::Close { pane })];
                 }
             }
+            KeyCode::Char('v') => {
+                if let Some(pane) = self.focused_worktree() {
+                    return vec![Action::Send(ClientMsg::Diff { pane })];
+                }
+            }
+            KeyCode::Char('m') => {
+                if let Some(pane) = self.focused_worktree() {
+                    self.mode = Mode::Confirm(Pending::Merge(pane));
+                }
+            }
+            KeyCode::Char('X') => {
+                if let Some(pane) = self.focused_worktree() {
+                    self.mode = Mode::Confirm(Pending::Discard(pane));
+                }
+            }
             KeyCode::Char('d') => return vec![Action::Detach],
             _ => {}
         }
@@ -522,6 +661,7 @@ mod tests {
             state,
             title: None,
             branch: None,
+            changes: None,
         }
     }
 
@@ -813,5 +953,139 @@ mod tests {
         assert_eq!(a.mode, Mode::Normal);
         assert_eq!(a.take_actions(), vec![Action::SetMouseCapture(false)]);
         assert_eq!(a.panes[0].mirror.scroll_offset(), 0);
+    }
+
+    /// Panes 1 (with a worktree) and 2 (without), 3 rows tall.
+    fn with_worktree() -> App {
+        let mut first = info(1, AgentState::Idle);
+        first.branch = Some("octo/p1".into());
+        let mut a = app(vec![first, info(2, AgentState::Idle)]);
+        a.set_pane_size(Size { rows: 3, cols: 40 });
+        a
+    }
+
+    fn command(a: &mut App, c: char) -> Vec<Action> {
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char(c)))
+    }
+
+    fn diff_reply(pane: u32) -> ServerMsg {
+        ServerMsg::Diff {
+            pane: PaneId(pane),
+            text: "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n".into(),
+            truncated: false,
+        }
+    }
+
+    fn reviewing() -> App {
+        let mut a = with_worktree();
+        assert_eq!(
+            command(&mut a, 'v'),
+            vec![Action::Send(ClientMsg::Diff { pane: PaneId(1) })]
+        );
+        assert_eq!(a.mode, Mode::Normal);
+        a.on_server(diff_reply(1));
+        assert_eq!(a.mode, Mode::Diff);
+        a
+    }
+
+    #[test]
+    fn diff_view_scrolls_within_bounds_and_closes() {
+        let mut a = reviewing();
+        for (code, expected) in [
+            (KeyCode::Up, 0),
+            (KeyCode::Char('j'), 1),
+            (KeyCode::Down, 2),
+            (KeyCode::Char('k'), 1),
+            (KeyCode::PageDown, 4),
+            (KeyCode::PageUp, 1),
+            (KeyCode::Char('G'), 7),
+            (KeyCode::PageDown, 7),
+            (KeyCode::Char('g'), 0),
+            (KeyCode::Char('x'), 0),
+        ] {
+            assert!(a.on_key(press(code)).is_empty(), "{code:?}");
+            assert_eq!(
+                a.diff.as_ref().map(|d| d.offset),
+                Some(expected),
+                "{code:?}"
+            );
+        }
+        assert!(a.on_paste("text".into()).is_empty());
+        a.on_key(press(KeyCode::Char('q')));
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.diff, None);
+    }
+
+    #[test]
+    fn diff_for_an_unfocused_pane_is_ignored() {
+        let mut a = with_worktree();
+        a.on_server(diff_reply(2));
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.diff, None);
+    }
+
+    #[test]
+    fn merge_and_discard_need_a_y() {
+        let pane = PaneId(1);
+        for (c, msg) in [
+            ('m', ClientMsg::Merge { pane }),
+            ('X', ClientMsg::Discard { pane }),
+        ] {
+            let mut a = with_worktree();
+            assert!(command(&mut a, c).is_empty());
+            assert!(matches!(a.mode, Mode::Confirm(_)));
+            assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+            assert_eq!(a.mode, Mode::Normal);
+
+            command(&mut a, c);
+            assert_eq!(a.on_key(press(KeyCode::Char('y'))), vec![Action::Send(msg)]);
+            assert_eq!(a.mode, Mode::Normal);
+        }
+    }
+
+    #[test]
+    fn merge_can_be_confirmed_from_the_diff_view() {
+        let mut a = reviewing();
+        a.on_key(press(KeyCode::Char('m')));
+        assert_eq!(a.mode, Mode::Confirm(Pending::Merge(PaneId(1))));
+        assert_eq!(
+            a.on_key(press(KeyCode::Char('y'))),
+            vec![Action::Send(ClientMsg::Merge { pane: PaneId(1) })]
+        );
+        assert_eq!(a.diff, None);
+    }
+
+    #[test]
+    fn review_commands_need_a_worktree() {
+        for c in ['v', 'm', 'X'] {
+            let mut a = with_worktree();
+            command(&mut a, 'n');
+            assert!(command(&mut a, c).is_empty(), "{c}");
+            assert_eq!(a.mode, Mode::Normal);
+            assert_eq!(a.flash(), Some("this agent has no worktree"));
+        }
+    }
+
+    #[test]
+    fn removing_the_reviewed_pane_returns_to_normal() {
+        let mut confirming = with_worktree();
+        command(&mut confirming, 'X');
+        for mut a in [reviewing(), confirming] {
+            let mode = a.mode;
+            a.on_server(ServerMsg::PaneRemoved { pane: PaneId(2) });
+            assert_eq!(a.mode, mode);
+            a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
+            assert_eq!(a.mode, Mode::Normal);
+            assert_eq!(a.diff, None);
+        }
+    }
+
+    #[test]
+    fn focusing_a_spawned_pane_closes_the_diff() {
+        let mut a = reviewing();
+        a.on_server(ServerMsg::Spawned { pane: PaneId(2) });
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.diff, None);
     }
 }
