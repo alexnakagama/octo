@@ -30,7 +30,7 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 
 - `octo` (no arguments) connects to the session's daemon, starting it if needed
   (`octo server --daemon`, which calls `setsid` so closing the terminal doesn't
-  take it down), then runs the TUI. Detaching (Ctrl-Space d) leaves agents running.
+  take it down), then runs the TUI. Detaching (Ctrl-B d) leaves agents running.
 - Socket: `$XDG_RUNTIME_DIR/octo/<session>.sock` (fallback `/tmp/octo-<uid>/`),
   directory 0700, socket 0600. The daemon log is next to it: `<session>.log`.
 - Saved panes: `$XDG_STATE_HOME/octo/<session>.panes.json` (fallback
@@ -88,8 +88,8 @@ second. The client notifies you when an unfocused pane changes to waiting (bell 
 escape sequence, see [Notifications](agents.md#notifications)). While no client is
 attached, the daemon does it instead (`notify.rs`), by running a desktop notifier or
 `OCTO_NOTIFY_CMD` ([ADR 0007](decisions/0007-daemon-notifications.md)). Every state
-change stamps `PaneInfo.state_since` (Unix ms); `Ctrl-Space a` jumps to the
-longest-waiting pane, `Ctrl-Space o` lists all panes by wait, and `octo ls` shows the
+change stamps `PaneInfo.state_since` (Unix ms); `Ctrl-B a` jumps to the
+longest-waiting pane, `Ctrl-B o` lists all panes by wait, and `octo ls` shows the
 age ([ADR 0013](decisions/0013-attention-queue.md)). Hooks also carry an
 `Activity` (`PaneInfo.activity`): one line such as `Edit src/pane.rs` or a permission
 prompt, built by `octo hook` from the payload. A hook replaces it, a state change

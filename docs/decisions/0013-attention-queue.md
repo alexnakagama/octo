@@ -5,7 +5,7 @@ Date: 2026-12-11
 
 ## Context
 
-With many agents, "which one has waited longest?" had no answer: `Ctrl-Space a`
+With many agents, "which one has waited longest?" had no answer: `Ctrl-B a`
 went to the next waiting pane after the focused one, and nothing showed how long a
 pane had been in its state.
 
@@ -20,10 +20,10 @@ pane had been in its state.
   `Starting`. `PROTOCOL_VERSION` 7 → 8.
 - It is not saved in the panes file: a restored pane starts counting when the
   daemon restarts.
-- `Ctrl-Space a` now goes to the longest-waiting pane: waiting panes sorted by
+- `Ctrl-B a` now goes to the longest-waiting pane: waiting panes sorted by
   `(state_since, id)`; if the focused pane is in the list, the one after it
   (wrapping), otherwise the first. `n` is unchanged (next pane).
-- `Ctrl-Space o` opens `Mode::Overview`, a centred list: waiting panes oldest first,
+- `Ctrl-B o` opens `Mode::Overview`, a centred list: waiting panes oldest first,
   then the others by id. Columns: id, name, state, age, `+a -d`, last non-blank line
   of the client's mirror. j/k/Up/Down move, Enter focuses and closes, Esc/q/o close.
 - `octo_tui::age_label` formats ages (`42s`, `5m`, `3h`, `2d`; `-` when unknown; a

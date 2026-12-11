@@ -1,8 +1,8 @@
 Status: done 2026-12-11
 # Attention queue
 **Goal:** With many agents, show how long each has been in its state and let you jump
-to the one that has waited longest: a `state_since` field, `Ctrl-Space a` ordered by
-wait time, an overview list (`Ctrl-Space o`), and an age column in `octo ls`.
+to the one that has waited longest: a `state_since` field, `Ctrl-B a` ordered by
+wait time, an overview list (`Ctrl-B o`), and an age column in `octo ls`.
 **ADR:** [0013](../../decisions/0013-attention-queue.md)
 
 ## Decisions
@@ -14,7 +14,7 @@ wait time, an overview list (`Ctrl-Space o`), and an age column in `octo ls`.
   `tracker.evaluate` returns `Some`. Every state change (tick, hook, input, exit) goes
   through it. `start_pane` sets it to "now" for `Starting`.
 - `PROTOCOL_VERSION` 7 → 8 (new field; postcard isn't self-describing).
-- Re-point `Ctrl-Space a` instead of adding `n`: `n` already means next pane
+- Re-point `Ctrl-B a` instead of adding `n`: `n` already means next pane
   (app.rs:692), and `a` already means next waiting (app.rs:708). The new order: waiting
   panes sorted by `state_since` ascending (ties by id). If the focused pane is in that
   list, go to the one after it (wrapping); otherwise go to the first.

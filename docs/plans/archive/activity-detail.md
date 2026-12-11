@@ -15,7 +15,7 @@ Status: done 2026-12-11
   - Every other event sends `None`.
 - Lifetime: a hook call **replaces** the activity, so `None` clears it. Any state change in `PaneState::refresh` clears it first, and `Engine::hook` applies the new value after the refresh. So when a user answers a prompt (Waiting→Idle) or the pane exits, the activity goes away, and `PostToolUse` drops back to plain "working".
 - The engine sends `PaneUpdated` when the activity changes, even if the state stays the same.
-- Attention order: `waiting_by_age` sorts by `(kind != Permission, state_since, id)`. This changes both `Ctrl-Space o` and `Ctrl-Space a`.
+- Attention order: `waiting_by_age` sorts by `(kind != Permission, state_since, id)`. This changes both `Ctrl-B o` and `Ctrl-B a`.
 - Notifications: the body is `"{name}: {activity.text}"` when there is an activity, and stays `"{name} is waiting"` otherwise.
 - TUI: the tile header shows the text after the state label, dimmed, or in the waiting color for Permission. A row in the overview shows the activity in place of the mirror's last line when there is one.
 - `octo ls`: a `DOING` column, 30 chars wide, before `COMMAND`. `--json` picks up the new field automatically.

@@ -32,7 +32,7 @@ for `session_id`. Builds on [0003](0003-agent-state.md) (agent state),
   Answering a prompt, exiting, or `PostToolUse` therefore drops back to plain state.
   The engine sends `PaneUpdated` when only the activity changed.
 - **Attention order:** `waiting_by_age` sorts by `(kind != Permission, state_since,
-  id)`, so permission prompts come first for `Ctrl-Space o` and `Ctrl-Space a`.
+  id)`, so permission prompts come first for `Ctrl-B o` and `Ctrl-B a`.
 - **Shown in:** the daemon notification body (`"<name>: <text>"`, also
   `OCTO_NOTIFY_BODY`; `"<name> is waiting"` without activity), the tile header (after
   the state label, waiting color for Permission), the overview row (instead of the

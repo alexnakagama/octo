@@ -31,8 +31,8 @@ from the payload Claude Code pipes to the hook:
 | anything else                                      | none (clears it)                            |
 
 Text is cut to 80 chars. A state change also clears it. It shows in the tile header,
-the overview (`Ctrl-Space o`), `octo ls` (`DOING` column and `--json`) and
-notifications. Panes with a permission prompt come first in `Ctrl-Space a` and `o`.
+the overview (`Ctrl-B o`), `octo ls` (`DOING` column and `--json`) and
+notifications. Panes with a permission prompt come first in `Ctrl-B a` and `o`.
 Agents without hooks show none.
 
 **Secrets:** tool input such as a Bash command is shown as is, so it also ends up in
@@ -213,7 +213,7 @@ octo reads `$XDG_CONFIG_HOME/octo/config.toml` (fallback
 `~/.config/octo/config.toml`). Without the file, everything keeps its default.
 
 ```toml
-prefix = "C-a"              # C-<char> or C-Space (default)
+prefix = "C-a"              # C-<char> or C-Space (default: C-b)
 notify_cmd = "notify-send"  # same values as OCTO_NOTIFY_CMD
 agent_hooks = true          # false is the same as OCTO_AGENT_HOOKS=off
 layout = "tiled"            # "tiled" (default) or "zoomed": start with one pane

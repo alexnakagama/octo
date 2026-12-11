@@ -24,9 +24,9 @@ const NOTIFY_COOLDOWN: Duration = Duration::from_secs(10);
 /// Lines scrolled per wheel notch.
 const WHEEL_LINES: isize = 3;
 
-/// The key that starts an octo command. The default is Ctrl-Space, chosen
-/// because agent CLIs rarely bind it (Ctrl-B and Ctrl-O are used by Claude
-/// Code).
+/// The key that starts an octo command. The default is Ctrl-B, as in tmux.
+/// Agent CLIs may bind it too (Claude Code uses it to background a task), so
+/// it can be changed with `prefix` in the config file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prefix {
     code: KeyCode,
@@ -36,7 +36,7 @@ pub struct Prefix {
 impl Default for Prefix {
     fn default() -> Self {
         Prefix {
-            code: KeyCode::Char(' '),
+            code: KeyCode::Char('b'),
             modifiers: KeyModifiers::CONTROL,
         }
     }
@@ -1475,7 +1475,7 @@ mod tests {
     }
 
     fn prefix() -> KeyEvent {
-        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL)
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)
     }
 
     #[test]
@@ -1631,13 +1631,22 @@ mod tests {
     }
 
     #[test]
-    fn default_prefix_is_ctrl_space() {
+    fn default_prefix_is_ctrl_b() {
         let p = Prefix::default();
-        assert_eq!(Prefix::parse("C-Space"), Ok(p));
+        assert_eq!(Prefix::parse("C-b"), Ok(p));
+        assert!(p.matches(&ctrl('b')));
+        assert!(!p.matches(&press(KeyCode::Char('b'))));
+        assert!(!p.matches(&ctrl('a')));
+        assert_eq!(p.to_string(), "Ctrl-B");
+    }
+
+    #[test]
+    fn parses_ctrl_space() {
+        let p = Prefix::parse("C-Space").unwrap();
         assert!(p.matches(&ctrl(' ')));
         assert!(p.matches(&ctrl('@')));
         assert!(!p.matches(&press(KeyCode::Char(' '))));
-        assert!(!p.matches(&ctrl('a')));
+        assert!(!p.matches(&ctrl('b')));
         assert_eq!(p.to_string(), "Ctrl-Space");
     }
 

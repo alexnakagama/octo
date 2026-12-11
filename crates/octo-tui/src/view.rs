@@ -930,7 +930,7 @@ mod tests {
     }
 
     fn command(app: &mut App, c: char) {
-        app.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
         app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     }
 
@@ -1049,7 +1049,7 @@ mod tests {
     #[test]
     fn prefix_hints_include_review_keys() {
         let mut app = worktree_app(AgentState::Idle, 1);
-        app.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
         assert!(render(&app).contains("v diff  m merge  X discard"));
     }
 
@@ -1234,7 +1234,7 @@ mod tests {
     #[test]
     fn hit_in_overview_only_tests_the_overlay() {
         let mut app = many(2);
-        app.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
         app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::Overview { .. }));
         let screen = Rect::new(0, 0, 120, 20);

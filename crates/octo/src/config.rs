@@ -159,7 +159,7 @@ mod tests {
     #[test]
     fn empty_file_gives_the_defaults() {
         let config = parse("").unwrap();
-        assert_eq!(config.prefix.to_string(), "Ctrl-Space");
+        assert_eq!(config.prefix.to_string(), "Ctrl-B");
         assert_eq!(config.layout, LayoutOpts::default());
         assert!(!config.layout.zoomed);
         assert_eq!(config.layout.max_tiles, 4);

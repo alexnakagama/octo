@@ -93,7 +93,7 @@ gains nothing.
 
 **Client.** The scroll position lives in the client's mirror and is kept (clamped)
 when a snapshot rebuilds it. The server knows nothing about it. In scroll mode
-(Ctrl-Space `[`) no input reaches the pane, and the mouse is captured only then, so
+(Ctrl-B `[`) no input reaches the pane, and the mouse is captured only then, so
 terminal text selection works the rest of the time. For the same reason the wheel
 can't start scroll mode. Scroll mode ends on `q`/Esc, and also when the focused pane
 is removed or focus moves to a newly spawned pane.
