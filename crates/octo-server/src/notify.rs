@@ -48,7 +48,10 @@ impl Notifier {
 
 /// The process that announces that `info` is waiting, if any.
 pub(crate) fn command(notifier: &Notifier, info: &PaneInfo) -> Option<Command> {
-    let body = format!("{} is waiting", info.name);
+    let body = match &info.activity {
+        Some(activity) => format!("{}: {}", info.name, activity.text),
+        None => format!("{} is waiting", info.name),
+    };
     match notifier {
         Notifier::Off => None,
         Notifier::Desktop => Some(desktop(&body)),
@@ -169,6 +172,7 @@ mod tests {
             changes: None,
             restored: false,
             state_since: 0,
+            activity: None,
         }
     }
 
@@ -188,6 +192,23 @@ mod tests {
         assert_eq!(env["OCTO_NOTIFY_TITLE"], "octo");
         assert_eq!(env["OCTO_NOTIFY_BODY"], "claude is waiting");
         assert!(command(&Notifier::Off, &pane(AgentState::Waiting)).is_none());
+    }
+
+    #[test]
+    fn body_carries_the_activity() {
+        let mut info = pane(AgentState::Waiting);
+        info.activity = Some(octo_protocol::Activity {
+            kind: octo_protocol::ActivityKind::Permission,
+            text: "Allow Bash: ls".to_owned(),
+        });
+        let notifier = Notifier::Command("true".to_owned());
+        let cmd = command(&notifier, &info).unwrap();
+        let body = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| *k == "OCTO_NOTIFY_BODY")
+            .and_then(|(_, v)| v?.to_str().map(str::to_owned));
+        assert_eq!(body.as_deref(), Some("claude: Allow Bash: ls"));
     }
 
     #[test]

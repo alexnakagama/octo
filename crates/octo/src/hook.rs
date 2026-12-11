@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use octo_client::connect;
-use octo_protocol::{ClientKind, ClientMsg, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId};
+use octo_protocol::{
+    Activity, ActivityKind, ClientKind, ClientMsg, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -41,6 +43,80 @@ fn session_id(payload: &str) -> Option<String> {
     (!id.is_empty()).then(|| id.to_owned())
 }
 
+/// Longest activity text we send, in chars.
+const ACTIVITY_MAX: usize = 80;
+
+/// Cuts `s` to `max` chars (ending in `…` if cut) and turns newlines into spaces.
+fn clip(s: &str, max: usize) -> String {
+    let flat: String = s
+        .trim()
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let mut out: String = flat.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// One line about what the agent is doing, from the raw event name and the
+/// hook payload. Events that say nothing about activity give `None`.
+fn activity(event: &str, payload: Option<&str>) -> Option<Activity> {
+    let norm: String = event
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let value: Option<serde_json::Value> = payload.and_then(|p| serde_json::from_str(p).ok());
+    let str_field = |key: &str| value.as_ref()?.get(key)?.as_str();
+    let make = |kind, text: &str| Activity {
+        kind,
+        text: clip(text, ACTIVITY_MAX),
+    };
+    match norm.as_str() {
+        "pretooluse" => {
+            let name = str_field("tool_name")?;
+            let input = |key: &str| {
+                value
+                    .as_ref()?
+                    .get("tool_input")?
+                    .get(key)?
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+            };
+            let text = match name {
+                "Edit" | "Write" | "Read" => match input("file_path") {
+                    Some(path) => format!("{name} {path}"),
+                    None => name.to_owned(),
+                },
+                "Bash" => match input("command") {
+                    Some(cmd) => format!("Bash: {cmd}"),
+                    None => name.to_owned(),
+                },
+                _ => name.to_owned(),
+            };
+            Some(make(ActivityKind::Tool, &text))
+        }
+        "notification" => {
+            let message = str_field("message").unwrap_or("Needs your attention");
+            let permission = match str_field("notification_type") {
+                Some(kind) => kind == "permission_prompt",
+                None => message.to_lowercase().contains("permission"),
+            };
+            let kind = if permission {
+                ActivityKind::Permission
+            } else {
+                ActivityKind::TurnDone
+            };
+            Some(make(kind, message))
+        }
+        "stop" | "agentturncomplete" => Some(make(ActivityKind::TurnDone, "Turn finished")),
+        _ => None,
+    }
+}
+
 /// What was piped to us, if anything arrives in time.
 async fn read_payload() -> Option<String> {
     if std::io::stdin().is_terminal() {
@@ -61,9 +137,9 @@ async fn read_payload() -> Option<String> {
     tokio::time::timeout(PAYLOAD_TIMEOUT, rx).await.ok()?.ok()?
 }
 
-pub async fn run(event: &str) {
-    let Some(event) = parse_event(event) else {
-        eprintln!("octo hook: unknown event `{event}`");
+pub async fn run(raw_event: &str) {
+    let Some(event) = parse_event(raw_event) else {
+        eprintln!("octo hook: unknown event `{raw_event}`");
         return;
     };
     let (Some(pane), Some(socket)) = (
@@ -74,13 +150,16 @@ pub async fn run(event: &str) {
     ) else {
         return; // Not running inside octo.
     };
-    let session = read_payload().await.as_deref().and_then(session_id);
+    let payload = read_payload().await;
+    let session = payload.as_deref().and_then(session_id);
+    let activity = activity(raw_event, payload.as_deref());
     let send = async {
         let (mut conn, _) = connect(&socket, ClientKind::Control).await.ok()?;
         let hook = ClientMsg::Hook {
             pane,
             event,
             session,
+            activity,
         };
         conn.request(&hook).await.ok()
     };
@@ -104,6 +183,77 @@ mod tests {
         ] {
             assert_eq!(session_id(payload), None, "{payload}");
         }
+    }
+
+    fn tool(text: &str) -> Option<Activity> {
+        Some(Activity {
+            kind: ActivityKind::Tool,
+            text: text.into(),
+        })
+    }
+
+    fn turn_done(text: &str) -> Option<Activity> {
+        Some(Activity {
+            kind: ActivityKind::TurnDone,
+            text: text.into(),
+        })
+    }
+
+    #[test]
+    fn pre_tool_use_builds_a_tool_activity() {
+        let edit = r#"{"tool_name":"Edit","tool_input":{"file_path":"src/pane.rs"}}"#;
+        assert_eq!(activity("PreToolUse", Some(edit)), tool("Edit src/pane.rs"));
+        let bash = r#"{"tool_name":"Bash","tool_input":{"command":"cargo test\n--all"}}"#;
+        assert_eq!(
+            activity("pre-tool-use", Some(bash)),
+            tool("Bash: cargo test --all")
+        );
+        let other = r#"{"tool_name":"Grep","tool_input":{"pattern":"x"}}"#;
+        assert_eq!(activity("PreToolUse", Some(other)), tool("Grep"));
+        assert_eq!(activity("PreToolUse", None), None);
+    }
+
+    #[test]
+    fn notifications_split_permission_from_the_rest() {
+        let perm = r#"{"notification_type":"permission_prompt","message":"Claude needs your permission to use Bash"}"#;
+        assert_eq!(
+            activity("Notification", Some(perm)),
+            Some(Activity {
+                kind: ActivityKind::Permission,
+                text: "Claude needs your permission to use Bash".into()
+            })
+        );
+        let untyped = r#"{"message":"Claude needs your permission to use Edit"}"#;
+        assert_eq!(
+            activity("Notification", Some(untyped)).map(|a| a.kind),
+            Some(ActivityKind::Permission)
+        );
+        let idle =
+            r#"{"notification_type":"idle_prompt","message":"Claude is waiting for your input"}"#;
+        assert_eq!(
+            activity("Notification", Some(idle)),
+            turn_done("Claude is waiting for your input")
+        );
+    }
+
+    #[test]
+    fn turn_end_and_other_events() {
+        assert_eq!(activity("Stop", None), turn_done("Turn finished"));
+        assert_eq!(
+            activity("agent-turn-complete", None),
+            turn_done("Turn finished")
+        );
+        assert_eq!(activity("working", None), None);
+        assert_eq!(activity("PostToolUse", Some("{}")), None);
+    }
+
+    #[test]
+    fn clip_cuts_on_a_char_boundary() {
+        let long = "é".repeat(200);
+        let out = clip(&long, 80);
+        assert_eq!(out.chars().count(), 80);
+        assert!(out.ends_with('…'));
+        assert_eq!(clip("a\nb", 80), "a b");
     }
 
     #[test]

@@ -88,6 +88,24 @@ pub enum HookEvent {
     Idle,
 }
 
+/// What kind of thing an agent is doing or waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActivityKind {
+    /// A tool call is running.
+    Tool,
+    /// The agent needs the user's permission.
+    Permission,
+    /// The agent finished its turn.
+    TurnDone,
+}
+
+/// One line describing what an agent is doing, taken from its hook payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Activity {
+    pub kind: ActivityKind,
+    pub text: String,
+}
+
 /// Size of a worktree's changes against the commit its branch started at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffStat {
@@ -146,6 +164,8 @@ pub struct PaneInfo {
     pub restored: bool,
     /// When `state` last changed, in Unix epoch milliseconds (see [`now_ms`](crate::now_ms)).
     pub state_since: u64,
+    /// What the agent is doing right now, as last reported by its hooks.
+    pub activity: Option<Activity>,
 }
 
 /// Request to start a new pane.
@@ -241,6 +261,8 @@ pub enum ClientMsg {
         event: HookEvent,
         /// The agent's own conversation id, used to resume it after a restart.
         session: Option<String>,
+        /// What the agent is doing; replaces the previous activity (`None` clears it).
+        activity: Option<Activity>,
     },
     ListPanes,
     /// Ask for the changes in a pane's worktree.

@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use octo_protocol::{
-    AgentState, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId, PaneInfo, PaneSize, Size, SpawnRequest,
-    WorkspaceId, WorkspaceInfo,
+    Activity, AgentState, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId, PaneInfo, PaneSize, Size,
+    SpawnRequest, WorkspaceId, WorkspaceInfo,
 };
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::broadcast;
@@ -20,6 +20,9 @@ use crate::term::Emulator;
 use crate::worktree::{self, Cleanup, Worktree};
 
 /// Largest diff handed out, well under the protocol's frame limit.
+/// Longest activity text kept, in chars.
+const MAX_ACTIVITY_CHARS: usize = 80;
+
 const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
 
 /// A resumed agent that fails sooner than this is started again from scratch.
@@ -521,6 +524,7 @@ impl Engine {
             changes: None,
             restored: restoring.is_some(),
             state_since: octo_protocol::now_ms(),
+            activity: None,
         };
         let state = PaneState {
             emulator: Emulator::new(size),
@@ -694,12 +698,14 @@ impl Engine {
     }
 
     /// A state report from the agent's hooks. `session` is its conversation
-    /// id, if the report carried one.
+    /// id, if the report carried one. `activity` replaces the current one, so
+    /// `None` clears it; a state change clears it first.
     pub fn hook(
         &self,
         pane: PaneId,
         event: HookEvent,
         session: Option<String>,
+        activity: Option<Activity>,
     ) -> Result<(), CoreError> {
         let pane = self.pane(pane)?;
         let mut st = lock(&pane.state);
@@ -707,6 +713,14 @@ impl Engine {
         let mut changed = st.refresh(Instant::now());
         if session.is_some() && st.agent_session != session {
             st.agent_session = session;
+            changed = Some(st.info.clone());
+        }
+        let activity = activity.map(|a| Activity {
+            text: a.text.chars().take(MAX_ACTIVITY_CHARS).collect(),
+            ..a
+        });
+        if st.info.activity != activity {
+            st.info.activity = activity;
             changed = Some(st.info.clone());
         }
         drop(st);
@@ -847,6 +861,7 @@ fn worktree_of(pane: &Pane) -> Result<&Worktree, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use octo_protocol::ActivityKind;
 
     fn sh(script: &str) -> SpawnRequest {
         SpawnRequest {
@@ -1214,7 +1229,7 @@ mod tests {
     fn hooks_drive_state() {
         let engine = Engine::new(EngineConfig::default());
         let id = engine.spawn(sh("sleep 5")).unwrap();
-        engine.hook(id, HookEvent::Waiting, None).unwrap();
+        engine.hook(id, HookEvent::Waiting, None, None).unwrap();
         assert_eq!(engine.panes()[0].state, AgentState::Waiting);
         engine.shutdown();
     }
@@ -1226,10 +1241,55 @@ mod tests {
         let started = engine.panes()[0].state_since;
         assert!(started > 0);
         std::thread::sleep(std::time::Duration::from_millis(5));
-        engine.hook(id, HookEvent::Waiting, None).unwrap();
+        engine.hook(id, HookEvent::Waiting, None, None).unwrap();
         let info = &engine.panes()[0];
         assert_eq!(info.state, AgentState::Waiting);
         assert!(info.state_since > started);
+        engine.shutdown();
+    }
+
+    fn act(kind: ActivityKind, text: &str) -> Option<Activity> {
+        Some(Activity {
+            kind,
+            text: text.into(),
+        })
+    }
+
+    #[test]
+    fn hook_activity_is_published_and_replaced() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        engine.hook(id, HookEvent::Working, None, None).unwrap();
+        let mut rx = engine.subscribe();
+
+        let tool = act(ActivityKind::Tool, "Edit src/pane.rs");
+        engine
+            .hook(id, HookEvent::Working, None, tool.clone())
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(EngineEvent::PaneUpdated(i)) if i.activity == tool));
+        engine.hook(id, HookEvent::Working, None, None).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(EngineEvent::PaneUpdated(i)) if i.activity.is_none()));
+        // The engine cuts long text again.
+        let long = "x".repeat(200);
+        engine
+            .hook(id, HookEvent::Working, None, act(ActivityKind::Tool, &long))
+            .unwrap();
+        let text = engine.panes()[0].activity.clone().unwrap().text;
+        assert_eq!(text.chars().count(), MAX_ACTIVITY_CHARS);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn state_change_clears_activity() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        let perm = act(ActivityKind::Permission, "needs permission");
+        engine
+            .hook(id, HookEvent::Waiting, None, perm.clone())
+            .unwrap();
+        assert_eq!(engine.panes()[0].activity, perm);
+        engine.hook(id, HookEvent::Idle, None, None).unwrap();
+        assert_eq!(engine.panes()[0].activity, None);
         engine.shutdown();
     }
 
@@ -1238,11 +1298,11 @@ mod tests {
         let engine = Engine::new(EngineConfig::default());
         let id = engine.spawn(sh("sleep 5")).unwrap();
         let session = || lock(&engine.pane(id).unwrap().state).agent_session.clone();
-        engine.hook(id, HookEvent::Waiting, None).unwrap();
+        engine.hook(id, HookEvent::Waiting, None, None).unwrap();
         let mut rx = engine.subscribe();
         let report = |session: Option<&str>| {
             let session = session.map(str::to_owned);
-            engine.hook(id, HookEvent::Waiting, session).unwrap();
+            engine.hook(id, HookEvent::Waiting, session, None).unwrap();
         };
 
         report(Some("abc"));
@@ -1440,7 +1500,7 @@ mod tests {
         let repo = crate::worktree::tests::repo()?;
         let engine = Engine::new(EngineConfig::default());
         let id = engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
-        engine.hook(id, HookEvent::Idle, Some("abc".into()))?;
+        engine.hook(id, HookEvent::Idle, Some("abc".into()), None)?;
         let before = engine.panes().remove(0);
         assert!(!before.restored);
         let (_, saved) = engine.saved();

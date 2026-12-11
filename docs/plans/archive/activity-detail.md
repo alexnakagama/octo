@@ -1,3 +1,5 @@
+Status: done 2026-12-11
+
 # Activity detail
 **Goal:** Show one line about what each agent is doing or waiting for ("Edit src/pane.rs", "Bash: cargo test", "Claude needs your permission to use Bash"), taken from hook payloads. Permission prompts go first in the attention order.
 **ADR:** none yet. Write `docs/decisions/0016-activity-detail.md` at the end. This builds on 0003 (agent state), 0007 (notifications) and 0013 (attention queue).

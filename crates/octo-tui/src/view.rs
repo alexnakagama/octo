@@ -385,6 +385,22 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
         let code = code.map_or("signal".to_owned(), |c| c.to_string());
         spans.push(Span::raw(format!(" ({code})")).dark_gray());
     }
+    if let Some(activity) = &entry.info.activity {
+        let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+        let room = usize::from(header.width).saturating_sub(used + 3);
+        if room > 0 {
+            let color = if activity.kind == octo_protocol::ActivityKind::Permission {
+                Color::Magenta
+            } else {
+                Color::DarkGray
+            };
+            spans.push(Span::raw(" · ").dark_gray());
+            spans.push(Span::styled(
+                truncate(&activity.text, room),
+                Style::default().fg(color),
+            ));
+        }
+    }
     if let Some(place) = entry.info.branch.as_ref().or(entry.info.cwd.as_ref()) {
         spans.push(Span::raw(" · ").dark_gray());
         spans.push(Span::raw(place.clone()).dark_gray());
@@ -707,7 +723,10 @@ fn draw_overview(f: &mut Frame, app: &App, selected: usize) {
                 stats,
             );
             let rest = inner_width.saturating_sub(head.chars().count());
-            let last = p.mirror.last_line().unwrap_or_default();
+            let last = match &p.info.activity {
+                Some(activity) => activity.text.clone(),
+                None => p.mirror.last_line().unwrap_or_default(),
+            };
             ListItem::new(Line::from(vec![
                 Span::styled(head, Style::default().fg(color)),
                 Span::raw(truncate(&last, rest)).dark_gray(),
@@ -769,6 +788,7 @@ mod tests {
                     changes: None,
                     restored: false,
                     state_since: 0,
+                    activity: None,
                 }],
                 profiles: vec!["claude".into()],
             },
@@ -817,6 +837,7 @@ mod tests {
                     }),
                     restored: false,
                     state_since: 0,
+                    activity: None,
                 }],
                 profiles: vec!["claude".into()],
             },
@@ -879,6 +900,51 @@ mod tests {
         assert!(text.contains("7s"));
     }
 
+    fn set_activity(app: &mut App, kind: octo_protocol::ActivityKind, text: &str) {
+        let mut info = app.panes[0].info.clone();
+        info.activity = Some(octo_protocol::Activity {
+            kind,
+            text: text.into(),
+        });
+        app.on_server(ServerMsg::PaneUpdated(info));
+    }
+
+    #[test]
+    fn header_shows_activity() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        assert!(!render(&app).contains("Edit src/main.rs"));
+        set_activity(
+            &mut app,
+            octo_protocol::ActivityKind::Tool,
+            "Edit src/main.rs",
+        );
+        assert!(render(&app).contains("working · Edit src/main.rs"));
+    }
+
+    #[test]
+    fn overview_prefers_activity_over_last_line() {
+        let mut app = worktree_app(AgentState::Waiting, 1);
+        app.on_server(ServerMsg::Output {
+            pane: PaneId(1),
+            seq: 1,
+            data: b"all tests green".to_vec(),
+        });
+        set_activity(
+            &mut app,
+            octo_protocol::ActivityKind::Permission,
+            "Allow Bash: ls",
+        );
+        command(&mut app, 'o');
+        let mut term = Terminal::new(TestBackend::new(110, 10)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        // The pane behind the overlay still shows the output; the overview row must not.
+        let row = (0..10)
+            .map(|y| row_text(&term, y))
+            .find(|r| r.contains("Allow Bash: ls"))
+            .expect("overview row with the activity");
+        assert!(!row.contains("all tests green"));
+    }
+
     #[test]
     fn draws_the_diff_view() {
         let mut app = worktree_app(AgentState::Idle, 1);
@@ -932,6 +998,7 @@ mod tests {
                 changes: None,
                 restored: false,
                 state_since: 0,
+                activity: None,
             })
             .collect();
         App::new(

@@ -17,6 +17,27 @@ Events octo understands (case and separators don't matter):
 Once a pane receives any hook event, hooks take over from the heuristics for that
 pane.
 
+## Activity detail
+
+Along with the state, `octo hook` sends one line about what the agent is doing, built
+from the payload Claude Code pipes to the hook:
+
+| Event                                              | Activity                                    |
+|----------------------------------------------------|---------------------------------------------|
+| `PreToolUse`                                       | `Edit\|Write\|Read <file>`, `Bash: <cmd>`, else the tool name |
+| `Notification` (`permission_prompt`, or a message mentioning "permission") | the message, as a permission prompt |
+| other `Notification`                               | the message                                 |
+| `Stop`, `agent-turn-complete`                      | `Turn finished`                             |
+| anything else                                      | none (clears it)                            |
+
+Text is cut to 80 chars. A state change also clears it. It shows in the tile header,
+the overview (`Ctrl-Space o`), `octo ls` (`DOING` column and `--json`) and
+notifications. Panes with a permission prompt come first in `Ctrl-Space a` and `o`.
+Agents without hooks show none.
+
+**Secrets:** tool input such as a Bash command is shown as is, so it also ends up in
+desktop notifications, `OCTO_NOTIFY_BODY` and `octo ls`.
+
 ## Claude Code
 
 Nothing to set up. When octo starts a pane from the `claude` profile, it passes
@@ -124,7 +145,7 @@ octo ls --json | jq '.[] | select(.state == "Waiting") | .name'
 ## Notifications
 
 When a pane you aren't looking at starts waiting, the attached UI rings the
-terminal bell, sends a desktop notification (`<pane name> is waiting`) and shows
+terminal bell, sends a desktop notification (`<pane name> is waiting`, or `<pane name>: <activity>` when the agent reported one) and shows
 the same message in the status bar. The focused pane never notifies, even if the
 terminal window itself is in the background. Panes already waiting when you attach
 don't notify either. Each pane notifies at most once every 10 seconds, because the
@@ -168,7 +189,7 @@ Your command gets these environment variables:
 | `OCTO_NOTIFY_NAME`  | pane name                 |
 | `OCTO_NOTIFY_STATE` | `waiting`                 |
 | `OCTO_NOTIFY_TITLE` | `octo`                    |
-| `OCTO_NOTIFY_BODY`  | `<pane name> is waiting`  |
+| `OCTO_NOTIFY_BODY`  | `<pane name> is waiting`, or `<pane name>: <activity>` |
 
 For example:
 

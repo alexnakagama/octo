@@ -711,16 +711,24 @@ impl App {
         self.focused = Some(ids[next]);
     }
 
-    /// Panes that need attention, longest-waiting first (ties by id).
+    /// Panes that need attention: permission prompts first, then longest-waiting
+    /// first (ties by id).
     fn waiting_by_age(&self) -> Vec<PaneId> {
         let mut v: Vec<_> = self
             .panes
             .iter()
             .filter(|p| p.info.state.needs_attention())
-            .map(|p| (p.info.state_since, p.info.id))
+            .map(|p| {
+                let permission = p
+                    .info
+                    .activity
+                    .as_ref()
+                    .is_some_and(|a| a.kind == octo_protocol::ActivityKind::Permission);
+                (!permission, p.info.state_since, p.info.id)
+            })
             .collect();
         v.sort();
-        v.into_iter().map(|(_, id)| id).collect()
+        v.into_iter().map(|(_, _, id)| id).collect()
     }
 
     /// Focuses the longest-waiting pane; from a waiting pane, the next one in that order.
@@ -1262,6 +1270,7 @@ mod tests {
             changes: None,
             restored: false,
             state_since: 0,
+            activity: None,
         }
     }
 
@@ -1607,6 +1616,31 @@ mod tests {
         }
         let ids = [3, 4, 2, 3].map(|n| Some(PaneId(n)));
         assert_eq!(seen, ids);
+    }
+
+    #[test]
+    fn permission_prompts_come_first() {
+        let waiting = |id, since, kind: Option<octo_protocol::ActivityKind>| {
+            let mut i = info(id, AgentState::Waiting);
+            i.state_since = since;
+            i.activity = kind.map(|kind| octo_protocol::Activity {
+                kind,
+                text: String::new(),
+            });
+            i
+        };
+        use octo_protocol::ActivityKind::{Permission, TurnDone};
+        let mut a = app(vec![
+            waiting(1, 100, Some(TurnDone)),
+            waiting(2, 300, Some(Permission)),
+            waiting(3, 200, Some(Permission)),
+            info(4, AgentState::Idle),
+        ]);
+        let ids = |v: [u32; 4]| v.map(PaneId).to_vec();
+        assert_eq!(a.overview_order(), ids([3, 2, 1, 4]));
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('a')));
+        assert_eq!(a.focused, Some(PaneId(3)));
     }
 
     #[test]

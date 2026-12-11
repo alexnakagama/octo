@@ -9,8 +9,8 @@ use std::time::Duration;
 use octo_client::{ClientError, Connection, connect};
 use octo_core::profile;
 use octo_protocol::{
-    AgentState, ClientKind, ClientMsg, HookEvent, PROTOCOL_VERSION, PaneId, ServerMsg, Size,
-    SpawnRequest, WaitFor, WorkspaceId,
+    Activity, ActivityKind, AgentState, ClientKind, ClientMsg, HookEvent, PROTOCOL_VERSION, PaneId,
+    ServerMsg, Size, SpawnRequest, WaitFor, WorkspaceId,
 };
 use octo_server::{Notifier, ServerConfig, run};
 
@@ -206,6 +206,7 @@ async fn hooks_and_close_update_attached_clients() {
         pane,
         event: HookEvent::Waiting,
         session: None,
+        activity: None,
     };
     assert_eq!(ctl.request(&hook).await.unwrap(), ServerMsg::Ok);
     recv_until(
@@ -248,6 +249,7 @@ async fn spawn_waiting_pane(ctl: &mut Connection) {
         pane,
         event: HookEvent::Waiting,
         session: None,
+        activity: None,
     };
     assert_eq!(ctl.request(&hook).await.unwrap(), ServerMsg::Ok);
 }
@@ -469,12 +471,49 @@ async fn restore_brings_panes_back_after_a_restart() {
 }
 
 async fn hook(ctl: &mut Connection, pane: PaneId, event: HookEvent) {
+    hook_with(ctl, pane, event, None).await;
+}
+
+async fn hook_with(
+    ctl: &mut Connection,
+    pane: PaneId,
+    event: HookEvent,
+    activity: Option<Activity>,
+) {
     let msg = ClientMsg::Hook {
         pane,
         event,
         session: None,
+        activity,
     };
     assert_eq!(ctl.request(&msg).await.unwrap(), ServerMsg::Ok);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn activity_reaches_attached_clients() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let pane = spawn_pane(&mut ctl, "sleep 5").await;
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+
+    let perm = Activity {
+        kind: ActivityKind::Permission,
+        text: "Claude needs your permission to use Bash".into(),
+    };
+    hook_with(&mut ctl, pane, HookEvent::Waiting, Some(perm.clone())).await;
+    recv_until(
+        &mut attach,
+        |m| matches!(m, ServerMsg::PaneUpdated(i) if i.activity.as_ref() == Some(&perm)),
+    )
+    .await;
+
+    // Answering the prompt changes the state, which clears the activity.
+    hook(&mut ctl, pane, HookEvent::Working).await;
+    recv_until(
+        &mut attach,
+        |m| matches!(m, ServerMsg::PaneUpdated(i) if i.activity.is_none()),
+    )
+    .await;
 }
 
 async fn spawn_pane(ctl: &mut Connection, script: &str) -> PaneId {

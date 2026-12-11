@@ -57,6 +57,7 @@ impl PaneState {
         let state = self.tracker.evaluate(now)?;
         self.info.state = state;
         self.info.state_since = octo_protocol::now_ms();
+        self.info.activity = None;
         Some(self.info.clone())
     }
 }

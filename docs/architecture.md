@@ -13,7 +13,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0011](decisions/0011-tiled-layouts.md) (tiled layouts),
 [0012](decisions/0012-scripting.md) (scripting: `wait`, `capture`),
 [0013](decisions/0013-attention-queue.md) (attention queue),
-[0015](decisions/0015-workspaces.md) (workspaces).
+[0015](decisions/0015-workspaces.md) (workspaces),
+[0016](decisions/0016-activity-detail.md) (activity detail).
 
 ## Processes
 
@@ -89,7 +90,11 @@ attached, the daemon does it instead (`notify.rs`), by running a desktop notifie
 `OCTO_NOTIFY_CMD` ([ADR 0007](decisions/0007-daemon-notifications.md)). Every state
 change stamps `PaneInfo.state_since` (Unix ms); `Ctrl-Space a` jumps to the
 longest-waiting pane, `Ctrl-Space o` lists all panes by wait, and `octo ls` shows the
-age ([ADR 0013](decisions/0013-attention-queue.md)).
+age ([ADR 0013](decisions/0013-attention-queue.md)). Hooks also carry an
+`Activity` (`PaneInfo.activity`): one line such as `Edit src/pane.rs` or a permission
+prompt, built by `octo hook` from the payload. A hook replaces it, a state change
+clears it, and permission prompts sort first in the attention order
+([ADR 0016](decisions/0016-activity-detail.md)).
 
 **Workspaces.** The engine keeps named workspaces next to the panes; each pane belongs
 to one, and a session always has at least one. Clients show one at a time but get

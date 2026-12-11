@@ -546,8 +546,8 @@ async fn list(socket: &Path, json: bool) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:<4} {:<16} {:<12} {:<9} {:<5} COMMAND",
-        "ID", "NAME", "WORKSPACE", "STATE", "FOR"
+        "{:<4} {:<16} {:<12} {:<9} {:<5} {:<30} COMMAND",
+        "ID", "NAME", "WORKSPACE", "STATE", "FOR", "DOING"
     );
     let workspace_name = |id| {
         welcome
@@ -558,17 +558,33 @@ async fn list(socket: &Path, json: bool) -> Result<()> {
     };
     let now = octo_protocol::now_ms();
     for p in &welcome.panes {
-        println!(
-            "{:<4} {:<16} {:<12} {:<9} {:<5} {}",
-            p.id,
-            p.name,
-            workspace_name(p.workspace),
-            p.state.label(),
-            octo_tui::age_label(p.state_since, now),
-            p.command.join(" ")
-        );
+        println!("{}", ls_row(p, &workspace_name(p.workspace), now));
     }
     Ok(())
+}
+
+/// One `octo ls` row. `DOING` is the pane's activity, cut to its column.
+fn ls_row(p: &PaneInfo, workspace: &str, now: u64) -> String {
+    const DOING: usize = 30;
+    let doing = match &p.activity {
+        Some(a) if a.text.chars().count() > DOING => {
+            let mut s: String = a.text.chars().take(DOING - 1).collect();
+            s.push('…');
+            s
+        }
+        Some(a) => a.text.clone(),
+        None => "-".to_owned(),
+    };
+    format!(
+        "{:<4} {:<16} {:<12} {:<9} {:<5} {:<30} {}",
+        p.id,
+        p.name,
+        workspace,
+        p.state.label(),
+        octo_tui::age_label(p.state_since, now),
+        doing,
+        p.command.join(" ")
+    )
 }
 
 async fn workspace(session: &str, socket: &Path, cmd: WorkspaceCmd) -> Result<()> {
@@ -753,7 +769,23 @@ mod tests {
             changes: None,
             restored: false,
             state_since: 0,
+            activity: None,
         }
+    }
+
+    #[test]
+    fn ls_row_shows_the_activity_or_a_dash() {
+        let mut p = pane(1, "claude");
+        assert!(ls_row(&p, "main", 0).contains(" - "));
+        p.activity = Some(octo_protocol::Activity {
+            kind: octo_protocol::ActivityKind::Tool,
+            text: "Edit src/main.rs".to_owned(),
+        });
+        assert!(ls_row(&p, "main", 0).contains("Edit src/main.rs"));
+        p.activity.as_mut().unwrap().text = "x".repeat(50);
+        let row = ls_row(&p, "main", 0);
+        assert!(row.contains(&format!("{}…", "x".repeat(29))));
+        assert!(!row.contains(&"x".repeat(30)));
     }
 
     #[test]
