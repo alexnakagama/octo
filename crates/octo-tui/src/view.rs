@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
 use crate::age::age_label;
-use crate::app::{App, DiffView, Mode, Pending};
+use crate::app::{App, DiffView, Mode, Pending, WORKSPACE_MENU};
 use crate::grid;
 use crate::widget::TermView;
 
@@ -94,6 +94,10 @@ pub enum Target {
     OverviewRow(usize),
     /// Outside the overview list, while it is open.
     OverviewOutside,
+    /// An entry of the workspace menu, indexing [`WORKSPACE_MENU`].
+    MenuItem(usize),
+    /// Outside the workspace menu, while it is open.
+    MenuOutside,
 }
 
 /// What `draw` put at (`col`, `row`) on a `screen`-sized frame, from the same
@@ -109,6 +113,18 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
         return inner
             .contains(pos)
             .then(|| Target::OverviewRow(usize::from(row - inner.y)));
+    }
+    if let Mode::WorkspaceMenu { workspace, .. } = app.mode {
+        let Some(area) = menu_area(app, screen, workspace) else {
+            return Some(Target::MenuOutside);
+        };
+        if !area.contains(pos) {
+            return Some(Target::MenuOutside);
+        }
+        let inner = Block::bordered().inner(area);
+        return inner
+            .contains(pos)
+            .then(|| Target::MenuItem(usize::from(row - inner.y)));
     }
     let areas = layout(screen, app.show_sidebar, app.show_bar());
     if let Some(bar) = areas.bar
@@ -188,6 +204,47 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Mode::Overview { selected } = app.mode {
         draw_overview(f, app, selected);
     }
+    if let Mode::WorkspaceMenu {
+        workspace,
+        selected,
+    } = app.mode
+    {
+        draw_workspace_menu(f, app, workspace, selected);
+    }
+}
+
+/// The workspace menu, hanging below `workspace`'s bar entry. `None` when the
+/// entry isn't on screen.
+fn menu_area(app: &App, screen: Rect, workspace: WorkspaceId) -> Option<Rect> {
+    let bar = layout(screen, app.show_sidebar, app.show_bar()).bar?;
+    let (_, entry) = bar_entries(app, bar)
+        .into_iter()
+        .find(|(id, _)| *id == workspace)?;
+    let width = WORKSPACE_MENU
+        .iter()
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(0) as u16
+        + 4;
+    let height = WORKSPACE_MENU.len() as u16 + 2;
+    let x = entry.x.min(screen.right().saturating_sub(width));
+    Some(Rect::new(x, bar.y + 1, width, height).intersection(screen))
+}
+
+fn draw_workspace_menu(f: &mut Frame, app: &App, workspace: WorkspaceId, selected: usize) {
+    let Some(area) = menu_area(app, f.area(), workspace) else {
+        return;
+    };
+    let items: Vec<ListItem> = WORKSPACE_MENU
+        .iter()
+        .map(|s| ListItem::new(format!(" {s}")))
+        .collect();
+    let list = List::new(items)
+        .block(Block::bordered().border_style(Style::default().fg(Color::Cyan)))
+        .highlight_style(Style::default().bg(Color::Cyan).fg(Color::Black).bold());
+    let mut state = ListState::default().with_selected(Some(selected));
+    f.render_widget(Clear, area);
+    f.render_stateful_widget(list, area, &mut state);
 }
 
 /// The text of a workspace's bar entry: `N:name`, plus `●k` when `k` of its
@@ -609,6 +666,19 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             format!(" {} ", confirm_prompt(app, pending)),
             Style::default().bg(Color::Yellow).fg(Color::Black).bold(),
         )],
+        Mode::WorkspaceMenu { .. } => vec![
+            Span::raw(" "),
+            key("↑/↓"),
+            Span::raw(" choose  "),
+            key("enter"),
+            Span::raw(" pick  "),
+            key("r"),
+            Span::raw(" rename  "),
+            key("c"),
+            Span::raw(" close  "),
+            key("esc"),
+            Span::raw(" cancel"),
+        ],
         Mode::Prompt(_) => vec![Span::styled(
             format!(" name: {}▏", app.input),
             Style::default().bg(Color::Cyan).fg(Color::Black).bold(),
@@ -1101,6 +1171,32 @@ mod tests {
         };
         app.on_mouse(ev, target);
         assert_eq!(app.current, WorkspaceId(2));
+    }
+
+    #[test]
+    fn workspace_menu_hangs_below_its_entry() {
+        let mut app = with_bar();
+        let screen = Rect::new(0, 0, 120, 20);
+        let target = hit(&app, screen, 2, 0);
+        let ev = ratatui::crossterm::event::MouseEvent {
+            kind: ratatui::crossterm::event::MouseEventKind::Down(
+                ratatui::crossterm::event::MouseButton::Left,
+            ),
+            column: 2,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.on_mouse(ev, target);
+        assert!(matches!(app.mode, Mode::WorkspaceMenu { .. }));
+        // Border on row 1, entries on rows 2 and 3.
+        assert_eq!(hit(&app, screen, 2, 2), Some(Target::MenuItem(0)));
+        assert_eq!(hit(&app, screen, 2, 3), Some(Target::MenuItem(1)));
+        assert_eq!(hit(&app, screen, 2, 1), None);
+        assert_eq!(hit(&app, screen, 60, 10), Some(Target::MenuOutside));
+        let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        assert!(row_text(&term, 2).contains("Rename"));
+        assert!(row_text(&term, 3).contains("Close"));
     }
 
     #[test]
