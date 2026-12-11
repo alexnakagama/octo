@@ -19,6 +19,7 @@ use crate::agent::AgentTracker;
 use crate::engine::{EngineEvent, Snapshot};
 use crate::sync::lock;
 use crate::term::Emulator;
+use crate::worktree::Worktree;
 
 /// Max queued input chunks per pane before input is dropped.
 pub(crate) const INPUT_QUEUE: usize = 1024;
@@ -53,6 +54,8 @@ pub(crate) struct Pane {
     pub id: PaneId,
     pub state: Mutex<PaneState>,
     pub closed: AtomicBool,
+    /// Set if the pane runs in a worktree created for it.
+    pub worktree: Option<Worktree>,
     input: SyncSender<Vec<u8>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
@@ -64,6 +67,7 @@ pub(crate) struct PaneParts {
     pub child: Box<dyn Child + Send + Sync>,
     pub reader: Box<dyn Read + Send>,
     pub writer: Box<dyn Write + Send>,
+    pub worktree: Option<Worktree>,
 }
 
 impl Pane {
@@ -78,6 +82,7 @@ impl Pane {
             id,
             state: Mutex::new(parts.state),
             closed: AtomicBool::new(false),
+            worktree: parts.worktree,
             input,
             killer: Mutex::new(parts.child.clone_killer()),
             master: Mutex::new(parts.master),

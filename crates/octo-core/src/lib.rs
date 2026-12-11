@@ -9,5 +9,6 @@ mod pane;
 pub mod profile;
 mod sync;
 pub mod term;
+mod worktree;
 
 pub use engine::{CoreError, Engine, EngineConfig, EngineEvent, Snapshot};

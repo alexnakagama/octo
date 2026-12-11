@@ -74,8 +74,8 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
     draw_pane(f, app, &areas);
     draw_status(f, app, areas.status);
-    if let Mode::Spawn { selected } = app.mode {
-        draw_spawn_menu(f, app, selected);
+    if let Mode::Spawn { selected, worktree } = app.mode {
+        draw_spawn_menu(f, app, selected, worktree);
     }
 }
 
@@ -153,9 +153,9 @@ fn draw_pane(f: &mut Frame, app: &App, areas: &Areas) {
         let code = code.map_or("signal".to_owned(), |c| c.to_string());
         spans.push(Span::raw(format!(" ({code})")).dark_gray());
     }
-    if let Some(cwd) = &entry.info.cwd {
+    if let Some(place) = entry.info.branch.as_ref().or(entry.info.cwd.as_ref()) {
         spans.push(Span::raw(" · ").dark_gray());
-        spans.push(Span::raw(cwd.clone()).dark_gray());
+        spans.push(Span::raw(place.clone()).dark_gray());
     }
     f.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Indexed(235))),
@@ -252,7 +252,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn draw_spawn_menu(f: &mut Frame, app: &App, selected: usize) {
+fn draw_spawn_menu(f: &mut Frame, app: &App, selected: usize, worktree: bool) {
     let height = u16::try_from(app.profiles.len())
         .unwrap_or(u16::MAX)
         .saturating_add(2);
@@ -281,6 +281,10 @@ fn draw_spawn_menu(f: &mut Frame, app: &App, selected: usize) {
         .block(
             Block::bordered()
                 .title(" start an agent ")
+                .title_bottom(format!(
+                    " [w] worktree: {} ",
+                    if worktree { "on" } else { "off" }
+                ))
                 .border_style(Style::default().fg(Color::Cyan)),
         )
         .highlight_style(Style::default().bg(Color::Cyan).fg(Color::Black).bold());
@@ -320,6 +324,7 @@ mod tests {
                     cwd: None,
                     state: AgentState::Waiting,
                     title: None,
+                    branch: None,
                 }],
                 profiles: vec!["claude".into()],
             },

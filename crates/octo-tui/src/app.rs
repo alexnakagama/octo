@@ -42,6 +42,8 @@ pub enum Mode {
     /// Choosing an agent profile to start.
     Spawn {
         selected: usize,
+        /// Give the agent its own git worktree.
+        worktree: bool,
     },
     /// Looking through the focused pane's history; keys aren't forwarded.
     Scroll,
@@ -81,7 +83,10 @@ impl App {
             })
             .collect();
         let mode = if panes.is_empty() && !welcome.profiles.is_empty() {
-            Mode::Spawn { selected: 0 }
+            Mode::Spawn {
+                selected: 0,
+                worktree: false,
+            }
         } else {
             Mode::Normal
         };
@@ -232,7 +237,7 @@ impl App {
                     self.pending_focus = Some(pane);
                 }
             }
-            ServerMsg::Error { message } => self.set_flash(message),
+            ServerMsg::Error { message } | ServerMsg::Notice { message } => self.set_flash(message),
             ServerMsg::Welcome { .. } | ServerMsg::Ok => {}
         }
     }
@@ -331,7 +336,7 @@ impl App {
                 self.mode = Mode::Normal;
                 self.on_key_prefix(key)
             }
-            Mode::Spawn { selected } => self.on_key_spawn(key, selected),
+            Mode::Spawn { selected, worktree } => self.on_key_spawn(key, selected, worktree),
             Mode::Scroll => self.on_key_scroll(key),
         }
     }
@@ -423,7 +428,10 @@ impl App {
                 if self.profiles.is_empty() {
                     self.set_flash("the server offers no agent profiles");
                 } else {
-                    self.mode = Mode::Spawn { selected: 0 };
+                    self.mode = Mode::Spawn {
+                        selected: 0,
+                        worktree: false,
+                    };
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('j') | KeyCode::Right | KeyCode::Down => {
@@ -457,7 +465,7 @@ impl App {
         Vec::new()
     }
 
-    fn on_key_spawn(&mut self, key: KeyEvent, selected: usize) -> Vec<Action> {
+    fn on_key_spawn(&mut self, key: KeyEvent, selected: usize, worktree: bool) -> Vec<Action> {
         let len = self.profiles.len();
         let choose = |app: &mut App, i: usize| {
             app.mode = Mode::Normal;
@@ -466,6 +474,7 @@ impl App {
             };
             let req = SpawnRequest {
                 cwd: app.cwd.clone(),
+                worktree,
                 ..SpawnRequest::profile(profile.clone())
             };
             vec![Action::Send(ClientMsg::Spawn(req))]
@@ -474,11 +483,19 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.mode = Mode::Spawn {
                     selected: (selected + len - 1) % len.max(1),
+                    worktree,
                 };
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 self.mode = Mode::Spawn {
                     selected: (selected + 1) % len.max(1),
+                    worktree,
+                };
+            }
+            KeyCode::Char('w') => {
+                self.mode = Mode::Spawn {
+                    selected,
+                    worktree: !worktree,
                 };
             }
             KeyCode::Enter => return choose(self, selected),
@@ -504,6 +521,7 @@ mod tests {
             cwd: None,
             state,
             title: None,
+            branch: None,
         }
     }
 
@@ -529,7 +547,13 @@ mod tests {
     #[test]
     fn empty_session_opens_spawn_menu_and_spawns_in_cwd() {
         let mut a = app(vec![]);
-        assert_eq!(a.mode, Mode::Spawn { selected: 0 });
+        assert_eq!(
+            a.mode,
+            Mode::Spawn {
+                selected: 0,
+                worktree: false
+            }
+        );
         a.on_key(press(KeyCode::Down));
         let actions = a.on_key(press(KeyCode::Enter));
         let [Action::Send(ClientMsg::Spawn(req))] = actions.as_slice() else {
@@ -537,7 +561,29 @@ mod tests {
         };
         assert_eq!(req.profile, "shell");
         assert_eq!(req.cwd.as_deref(), Some("/repo"));
+        assert!(!req.worktree);
         assert_eq!(a.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn spawn_menu_toggles_worktree() {
+        let mut a = app(vec![]);
+        a.on_key(press(KeyCode::Char('w')));
+        a.on_key(press(KeyCode::Down));
+        let actions = a.on_key(press(KeyCode::Enter));
+        let [Action::Send(ClientMsg::Spawn(req))] = actions.as_slice() else {
+            panic!("expected spawn, got {actions:?}")
+        };
+        assert!(req.worktree);
+    }
+
+    #[test]
+    fn notice_is_flashed() {
+        let mut a = app(vec![]);
+        a.on_server(ServerMsg::Notice {
+            message: "kept branch octo/x".into(),
+        });
+        assert_eq!(a.flash(), Some("kept branch octo/x"));
     }
 
     #[test]

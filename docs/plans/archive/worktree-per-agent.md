@@ -1,3 +1,4 @@
+Status: done 2026-12-11
 # Git worktree per agent
 **Goal:** Opt-in per spawn: create a git worktree + branch for the agent and run it there, so parallel agents on one repo don't clash. Clean up on close if nothing would be lost.
 **ADR:** none yet (task 9 writes `docs/decisions/0005-worktree-per-agent.md`)

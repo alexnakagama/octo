@@ -75,7 +75,8 @@ async fn attach_receives_spawned_pane_output() {
         .unwrap();
     let mut text = String::new();
     let msgs = recv_until(&mut attach, |m| {
-        if let ServerMsg::Output { data, .. } = m {
+        // Early output may already be part of the first snapshot.
+        if let ServerMsg::Output { data, .. } | ServerMsg::Snapshot { data, .. } = m {
             text.push_str(&String::from_utf8_lossy(data));
         }
         text.contains("hi-from-octo")
@@ -172,6 +173,50 @@ async fn hooks_and_close_update_attached_clients() {
         ctl.request(&missing).await.unwrap(),
         ServerMsg::Error { .. }
     ));
+}
+
+fn git(repo: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", "user.name=octo", "-c", "user.email=octo@localhost"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?} failed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worktree_pane_reports_branch_and_closes_cleanly() {
+    let (_dir, socket) = start_server().await;
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    git(
+        repo.path(),
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+    );
+
+    let mut ctl = control(&socket).await;
+    let spawn = ClientMsg::Spawn(SpawnRequest {
+        command: vec!["sh".into(), "-c".into(), "sleep 5".into()],
+        cwd: Some(repo.path().to_str().unwrap().to_owned()),
+        worktree: true,
+        ..SpawnRequest::profile("test")
+    });
+    let ServerMsg::Spawned { pane } = ctl.request(&spawn).await.unwrap() else {
+        panic!("expected Spawned")
+    };
+    let ServerMsg::Panes(panes) = ctl.request(&ClientMsg::ListPanes).await.unwrap() else {
+        panic!("expected Panes")
+    };
+    let branch = panes[0].branch.as_deref().unwrap();
+    assert!(branch.starts_with("octo/"), "branch: {branch}");
+
+    assert_eq!(
+        ctl.request(&ClientMsg::Close { pane }).await.unwrap(),
+        ServerMsg::Ok
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

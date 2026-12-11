@@ -3,7 +3,8 @@
 Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 (client/server), [0002](decisions/0002-screen-sync.md) (screen sync),
 [0003](decisions/0003-agent-state.md) (agent state),
-[0004](decisions/0004-workspace-and-protocol.md) (crates and protocol).
+[0004](decisions/0004-workspace-and-protocol.md) (crates and protocol),
+[0005](decisions/0005-worktree-per-agent.md) (worktree per agent).
 
 ## Processes
 
@@ -28,7 +29,7 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 | Crate           | Owns                                                        | Entry points |
 |-----------------|-------------------------------------------------------------|--------------|
 | `octo-protocol` | `ClientMsg`/`ServerMsg`, framing, `PROTOCOL_VERSION`, paths | `src/messages.rs`, `src/frame.rs` |
-| `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state          | `src/engine.rs`, `src/pane.rs` |
+| `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state, git worktrees | `src/engine.rs`, `src/pane.rs`, `src/worktree.rs` |
 | `octo-server`   | Socket listener, one task per connection, resync            | `src/lib.rs` (`run`), `src/connection.rs` |
 | `octo-client`   | Connect + handshake, autostart, typed send/recv             | `src/lib.rs` |
 | `octo-tui`      | `App` state (pure), layout/drawing, key encoding, mirrors   | `src/app.rs`, `src/view.rs`, `src/lib.rs` (`run`) |
@@ -83,4 +84,5 @@ an unfocused pane changes to waiting (bell and escape sequence, see
 - One visible pane at a time (sidebar + focused pane); no tiled layouts.
 - Profiles are built in (`profile.rs`); a TOML config is planned.
 - Prefix key is fixed to Ctrl-Space.
-- Git worktree per agent: not started (ADR follow-up).
+- `kill-server` leaves the panes' git worktrees and branches on disk; only closing a
+  pane cleans up ([ADR 0005](decisions/0005-worktree-per-agent.md)).

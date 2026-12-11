@@ -54,6 +54,9 @@ enum Cmd {
         /// Display name for the pane.
         #[arg(long)]
         name: Option<String>,
+        /// Run the agent in its own git worktree and branch.
+        #[arg(long)]
+        worktree: bool,
         /// Command to run instead of the profile's.
         #[arg(last = true)]
         command: Vec<String>,
@@ -106,8 +109,18 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::New {
             profile,
             name,
+            worktree,
             command,
-        } => new_pane(&cli.session, &socket, profile, name, command).await,
+        } => {
+            let req = SpawnRequest {
+                command,
+                name,
+                cwd: current_dir(),
+                worktree,
+                ..SpawnRequest::profile(profile)
+            };
+            new_pane(&cli.session, &socket, req).await
+        }
         Cmd::Ls => list(&socket).await,
         Cmd::Hook { event, .. } => {
             hook::run(&event).await;
@@ -181,21 +194,9 @@ async fn server(session: &str, socket: PathBuf, daemon: bool) -> Result<()> {
     Ok(())
 }
 
-async fn new_pane(
-    session: &str,
-    socket: &Path,
-    profile: String,
-    name: Option<String>,
-    command: Vec<String>,
-) -> Result<()> {
+async fn new_pane(session: &str, socket: &Path, req: SpawnRequest) -> Result<()> {
     let (mut conn, _) =
         connect_or_start(socket, ClientKind::Control, || start_daemon(session)).await?;
-    let req = SpawnRequest {
-        command,
-        name,
-        cwd: current_dir(),
-        ..SpawnRequest::profile(profile)
-    };
     match conn.request(&ClientMsg::Spawn(req)).await? {
         ServerMsg::Spawned { pane } => {
             println!("{pane}");

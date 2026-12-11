@@ -13,6 +13,7 @@ use crate::pane::{Pane, PaneParts, PaneState};
 use crate::profile;
 use crate::sync::lock;
 use crate::term::Emulator;
+use crate::worktree::{self, Cleanup, Worktree};
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -65,6 +66,8 @@ pub enum CoreError {
     EmptyCommand,
     #[error("no such pane: {0}")]
     NoSuchPane(PaneId),
+    #[error("worktree error: {0}")]
+    Worktree(String),
     #[error("pty error: {0}")]
     Pty(String),
     #[error("i/o error: {0}")]
@@ -129,7 +132,45 @@ impl Engine {
         } else {
             req.command.clone()
         };
+        if command.is_empty() {
+            return Err(CoreError::EmptyCommand);
+        }
+        let name = req.name.clone().unwrap_or_else(|| req.profile.clone());
+
+        let worktree = if req.worktree {
+            let cwd = match &req.cwd {
+                Some(cwd) => PathBuf::from(cwd),
+                None => std::env::current_dir()?,
+            };
+            let wt =
+                worktree::create(&cwd, &name).map_err(|e| CoreError::Worktree(e.to_string()))?;
+            Some(wt)
+        } else {
+            None
+        };
+
+        let result = self.start_pane(&req, command, name, worktree.clone());
+        if result.is_err()
+            && let Some(wt) = &worktree
+        {
+            worktree::cleanup(wt);
+        }
+        result
+    }
+
+    /// Starts `command` on a new PTY, inside `worktree` if there is one.
+    fn start_pane(
+        &self,
+        req: &SpawnRequest,
+        command: Vec<String>,
+        name: String,
+        worktree: Option<Worktree>,
+    ) -> Result<PaneId, CoreError> {
         let (program, args) = command.split_first().ok_or(CoreError::EmptyCommand)?;
+        let cwd = match &worktree {
+            Some(wt) => Some(wt.path.to_string_lossy().into_owned()),
+            None => req.cwd.clone(),
+        };
 
         let id = PaneId(self.inner.next_id.fetch_add(1, Ordering::SeqCst));
         let size = *lock(&self.inner.size);
@@ -145,7 +186,7 @@ impl Engine {
 
         let mut cmd = CommandBuilder::new(program);
         cmd.args(args);
-        if let Some(cwd) = &req.cwd {
+        if let Some(cwd) = &cwd {
             cmd.cwd(cwd);
         }
         cmd.env("TERM", "xterm-256color");
@@ -175,11 +216,12 @@ impl Engine {
 
         let info = PaneInfo {
             id,
-            name: req.name.clone().unwrap_or_else(|| req.profile.clone()),
+            name,
             command: command.clone(),
-            cwd: req.cwd.clone(),
+            cwd,
             state: octo_protocol::AgentState::Starting,
             title: None,
+            branch: worktree.as_ref().map(|wt| wt.branch.clone()),
         };
         let state = PaneState {
             emulator: Emulator::new(size),
@@ -199,6 +241,7 @@ impl Engine {
                 child,
                 reader,
                 writer,
+                worktree,
             },
             self.inner.events.clone(),
         )?;
@@ -247,15 +290,32 @@ impl Engine {
         *lock(&self.inner.size)
     }
 
-    /// Kills the pane's process (if running) and removes the pane.
-    pub fn close(&self, pane: PaneId) -> Result<(), CoreError> {
+    /// Kills the pane's process (if running), removes the pane and cleans up
+    /// its worktree. Returns a notice for the user if something was kept.
+    pub fn close(&self, pane: PaneId) -> Result<Option<String>, CoreError> {
+        let removed = self.remove(pane)?;
+        let Some(wt) = &removed.worktree else {
+            return Ok(None);
+        };
+        Ok(match worktree::cleanup(wt) {
+            Cleanup::Removed => None,
+            Cleanup::RemovedKeptBranch => Some(format!("kept branch {} (has commits)", wt.branch)),
+            Cleanup::KeptDirty => Some(format!(
+                "kept worktree {} (uncommitted changes)",
+                wt.path.display()
+            )),
+        })
+    }
+
+    /// Kills and removes a pane, leaving any worktree on disk.
+    fn remove(&self, pane: PaneId) -> Result<Arc<Pane>, CoreError> {
         let removed = lock(&self.inner.panes)
             .remove(&pane)
             .ok_or(CoreError::NoSuchPane(pane))?;
         removed.kill();
         let _ = self.inner.events.send(EngineEvent::PaneRemoved(pane));
         tracing::info!(%pane, "closed");
-        Ok(())
+        Ok(removed)
     }
 
     pub fn hook(&self, pane: PaneId, event: HookEvent) -> Result<(), CoreError> {
@@ -280,11 +340,11 @@ impl Engine {
         }
     }
 
-    /// Closes every pane.
+    /// Closes every pane. Worktrees are left in place.
     pub fn shutdown(&self) {
         let ids: Vec<PaneId> = lock(&self.inner.panes).keys().copied().collect();
         for id in ids {
-            let _ = self.close(id);
+            let _ = self.remove(id);
         }
     }
 
@@ -416,6 +476,109 @@ mod tests {
         engine.hook(id, HookEvent::Waiting).unwrap();
         assert_eq!(engine.panes()[0].state, AgentState::Waiting);
         engine.shutdown();
+    }
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn in_worktree(repo: &std::path::Path, script: &str) -> SpawnRequest {
+        SpawnRequest {
+            cwd: Some(repo.to_string_lossy().into_owned()),
+            worktree: true,
+            ..sh(script)
+        }
+    }
+
+    #[test]
+    fn worktree_pane_runs_in_its_own_checkout_and_is_removed_on_close() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+
+        let id = engine.spawn(in_worktree(repo.path(), "pwd; sleep 5"))?;
+
+        let info = engine.panes().remove(0);
+        assert_eq!(info.branch.as_deref(), Some("octo/test"));
+        let cwd = PathBuf::from(info.cwd.ok_or("no cwd")?);
+        assert!(cwd.ends_with(".octo/worktrees/test"));
+        let mut text = String::new();
+        wait_for(&mut rx, |ev| {
+            if let EngineEvent::Output { data, .. } = ev {
+                text.push_str(&String::from_utf8_lossy(data));
+            }
+            text.contains(".octo/worktrees/test")
+        });
+
+        assert_eq!(engine.close(id)?, None);
+        assert!(!cwd.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn close_reports_what_it_kept() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let engine = Engine::new(EngineConfig::default());
+
+        let dirty = engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
+        let path = engine.panes()[0].cwd.clone().ok_or("no cwd")?;
+        std::fs::write(PathBuf::from(&path).join("notes.txt"), "work")?;
+        assert_eq!(
+            engine.close(dirty)?,
+            Some(format!("kept worktree {path} (uncommitted changes)"))
+        );
+
+        let committed = engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
+        let path = engine.panes()[0].cwd.clone().ok_or("no cwd")?;
+        crate::worktree::tests::run(
+            path.as_ref(),
+            &["commit", "--quiet", "--allow-empty", "-m", "work"],
+        )?;
+        assert_eq!(
+            engine.close(committed)?,
+            Some("kept branch octo/test-2 (has commits)".to_string())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_leaves_worktrees_in_place() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
+
+        engine.shutdown();
+
+        assert!(engine.panes().is_empty());
+        assert!(repo.path().join(".octo/worktrees/test").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_spawn_removes_the_worktree() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        let req = SpawnRequest {
+            command: vec!["/nonexistent/program".into()],
+            ..in_worktree(repo.path(), "")
+        };
+
+        assert!(matches!(engine.spawn(req), Err(CoreError::Pty(_))));
+
+        assert!(!repo.path().join(".octo/worktrees/test").exists());
+        let branches = crate::worktree::tests::run(repo.path(), &["branch", "--list", "octo/*"])?;
+        assert_eq!(branches, "");
+        Ok(())
+    }
+
+    #[test]
+    fn worktree_outside_a_repository_is_an_error() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::new(EngineConfig::default());
+
+        let result = engine.spawn(in_worktree(dir.path(), "sleep 5"));
+
+        assert!(matches!(result, Err(CoreError::Worktree(_))));
+        assert!(engine.panes().is_empty());
+        Ok(())
     }
 
     #[test]

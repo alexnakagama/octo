@@ -100,7 +100,15 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
             engine.resize(size);
             Ok(())
         }
-        ClientMsg::Close { pane } => engine.close(pane).map_err(|e| e.to_string()),
+        ClientMsg::Close { pane } => {
+            return match engine.close(pane) {
+                Ok(Some(message)) => ServerMsg::Notice { message },
+                Ok(None) => ServerMsg::Ok,
+                Err(e) => ServerMsg::Error {
+                    message: e.to_string(),
+                },
+            };
+        }
         ClientMsg::Hook { pane, event } => engine.hook(pane, event).map_err(|e| e.to_string()),
         ClientMsg::ListPanes => return ServerMsg::Panes(engine.panes()),
         ClientMsg::Shutdown => {

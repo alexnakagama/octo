@@ -92,6 +92,8 @@ pub struct PaneInfo {
     pub state: AgentState,
     /// Last window title the program set (OSC 0/2), if any.
     pub title: Option<String>,
+    /// Git branch of the pane's own worktree, if it was spawned with one.
+    pub branch: Option<String>,
 }
 
 /// Request to start a new pane.
@@ -106,6 +108,8 @@ pub struct SpawnRequest {
     pub cwd: Option<String>,
     /// Extra environment variables for the process.
     pub env: Vec<(String, String)>,
+    /// Run the pane in a new git worktree of the repository containing `cwd`.
+    pub worktree: bool,
 }
 
 impl SpawnRequest {
@@ -116,6 +120,7 @@ impl SpawnRequest {
             name: None,
             cwd: None,
             env: Vec::new(),
+            worktree: false,
         }
     }
 }
@@ -190,5 +195,9 @@ pub enum ServerMsg {
     PaneUpdated(PaneInfo),
     PaneRemoved {
         pane: PaneId,
+    },
+    /// Success reply that carries something the user should be told.
+    Notice {
+        message: String,
     },
 }
