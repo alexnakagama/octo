@@ -23,6 +23,8 @@ const CHANGES_TICK: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub socket_path: PathBuf,
+    /// octo executable used by injected agent hooks; None disables them.
+    pub agent_hooks: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -51,6 +53,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
 
     let engine = Engine::new(EngineConfig {
         socket_path: Some(path.clone()),
+        agent_hooks: config.agent_hooks,
         ..EngineConfig::default()
     });
     let shutdown = Arc::new(Notify::new());

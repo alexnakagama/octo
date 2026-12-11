@@ -1,7 +1,8 @@
 # Agent setup
 
 octo detects agent state with heuristics out of the box (ADR 0003). For exact
-state, let the agent report it with `octo hook <event>`. Every octo pane sets
+state, the agent reports it with `octo hook <event>`. octo sets this up itself for
+Claude Code; other agents need a line of config. Every octo pane sets
 `OCTO_PANE_ID` and `OCTO_SOCKET`. Outside octo the hook does nothing and exits 0,
 so it's safe to configure globally.
 
@@ -18,14 +19,33 @@ pane.
 
 ## Claude Code
 
-In `~/.claude/settings.json` (TODO(verify) against the current Claude Code hooks
-documentation):
+Nothing to set up. When octo starts a pane from the `claude` profile, it passes
+the hooks on the command line (`claude --settings '<json>'`) for `SessionStart`,
+`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Notification` and `Stop`. They
+call the same `octo` executable the daemon runs from. Your settings files aren't
+touched, and your own hooks keep working. If you already added `octo hook` to them,
+you can leave it: reporting an event twice does no harm.
+
+To turn this off, set `OCTO_AGENT_HOOKS=off` (or `0`, `false`). The daemon reads
+it when it starts, so a running daemon has to be restarted, which ends its panes.
+
+If your Claude Code settings have `disableAllHooks`, or managed settings have
+`allowManagedHooksOnly`, the injected hooks are ignored and the pane falls back to
+the heuristics.
+
+### Manual setup
+
+A pane with a custom command (`octo new -- claude …`) runs it unchanged, so it
+only reports its state if you add the hooks yourself, in
+`~/.claude/settings.json`:
 
 ```json
 {
   "hooks": {
+    "SessionStart":     [{ "hooks": [{ "type": "command", "command": "octo hook SessionStart" }] }],
     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "octo hook UserPromptSubmit" }] }],
     "PreToolUse":       [{ "hooks": [{ "type": "command", "command": "octo hook PreToolUse" }] }],
+    "PostToolUse":      [{ "hooks": [{ "type": "command", "command": "octo hook PostToolUse" }] }],
     "Notification":     [{ "hooks": [{ "type": "command", "command": "octo hook Notification" }] }],
     "Stop":             [{ "hooks": [{ "type": "command", "command": "octo hook Stop" }] }]
   }

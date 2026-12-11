@@ -192,9 +192,28 @@ async fn server(session: &str, socket: PathBuf, daemon: bool) -> Result<()> {
     }
     octo_server::run(octo_server::ServerConfig {
         socket_path: socket,
+        agent_hooks: agent_hooks_exe(),
     })
     .await?;
     Ok(())
+}
+
+/// The executable that injected agent hooks call, unless `OCTO_AGENT_HOOKS`
+/// turns them off.
+fn agent_hooks_exe() -> Option<PathBuf> {
+    let value = std::env::var("OCTO_AGENT_HOOKS").ok();
+    if !hooks_enabled(value.as_deref()) {
+        return None;
+    }
+    std::env::current_exe().ok()
+}
+
+fn hooks_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        ["off", "0", "false"]
+            .iter()
+            .any(|off| v.eq_ignore_ascii_case(off))
+    })
 }
 
 async fn new_pane(session: &str, socket: &Path, req: SpawnRequest) -> Result<()> {
@@ -268,4 +287,19 @@ async fn terminate_server(socket: &Path) -> Result<()> {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hooks_enabled_unless_explicitly_off() {
+        for value in [None, Some(""), Some("on"), Some("1")] {
+            assert!(hooks_enabled(value), "{value:?}");
+        }
+        for value in ["off", "0", "false", "OFF", "False"] {
+            assert!(!hooks_enabled(Some(value)), "{value}");
+        }
+    }
 }

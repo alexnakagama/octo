@@ -18,6 +18,7 @@ async fn start_server() -> (tempfile::TempDir, PathBuf) {
     let socket = dir.path().join("test.sock");
     let config = ServerConfig {
         socket_path: socket.clone(),
+        agent_hooks: None,
     };
     tokio::spawn(run(config));
     for _ in 0..200 {

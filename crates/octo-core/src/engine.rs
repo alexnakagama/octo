@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -26,6 +26,8 @@ pub struct EngineConfig {
     /// get `Lagged` and must resync from snapshots.
     pub event_capacity: usize,
     pub heuristics: Heuristics,
+    /// octo executable used by injected agent hooks; None disables them.
+    pub agent_hooks: Option<PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -34,6 +36,7 @@ impl Default for EngineConfig {
             socket_path: None,
             event_capacity: 4096,
             heuristics: Heuristics::default(),
+            agent_hooks: None,
         }
     }
 }
@@ -131,16 +134,7 @@ impl Engine {
     }
 
     pub fn spawn(&self, req: SpawnRequest) -> Result<PaneId, CoreError> {
-        let command = if req.command.is_empty() {
-            profile::resolve(&req.profile)
-                .ok_or_else(|| CoreError::UnknownProfile(req.profile.clone()))?
-                .command
-        } else {
-            req.command.clone()
-        };
-        if command.is_empty() {
-            return Err(CoreError::EmptyCommand);
-        }
+        let command = resolve_command(&req, self.inner.config.agent_hooks.as_deref())?;
         let name = req.name.clone().unwrap_or_else(|| req.profile.clone());
 
         let worktree = if req.worktree {
@@ -437,6 +431,29 @@ impl Engine {
     }
 }
 
+/// The command a spawn request runs: its own if it has one, otherwise the
+/// profile's, with state hooks added when `agent_hooks` is set.
+fn resolve_command(
+    req: &SpawnRequest,
+    agent_hooks: Option<&Path>,
+) -> Result<Vec<String>, CoreError> {
+    let command = if req.command.is_empty() {
+        let profile = profile::resolve(&req.profile)
+            .ok_or_else(|| CoreError::UnknownProfile(req.profile.clone()))?;
+        let mut command = profile.command;
+        if let Some(octo) = agent_hooks {
+            command.extend(profile::hook_args(profile.hooks, octo));
+        }
+        command
+    } else {
+        req.command.clone()
+    };
+    if command.is_empty() {
+        return Err(CoreError::EmptyCommand);
+    }
+    Ok(command)
+}
+
 fn worktree_of(pane: &Pane) -> Result<&Worktree, CoreError> {
     pane.worktree
         .as_ref()
@@ -456,6 +473,31 @@ mod tests {
             command: vec!["sh".into(), "-c".into(), script.into()],
             ..SpawnRequest::profile("test")
         }
+    }
+
+    #[test]
+    fn resolve_command_adds_hooks_to_the_claude_profile() {
+        let req = SpawnRequest::profile("claude");
+        let command = resolve_command(&req, Some(Path::new("/usr/bin/octo"))).unwrap();
+        assert_eq!(command.len(), 3);
+        assert_eq!(command[..2], ["claude", "--settings"]);
+        assert!(command[2].contains("'/usr/bin/octo' hook Stop"));
+    }
+
+    #[test]
+    fn resolve_command_without_hooks_is_the_profile_command() {
+        let req = SpawnRequest::profile("claude");
+        assert_eq!(resolve_command(&req, None).unwrap(), ["claude"]);
+    }
+
+    #[test]
+    fn resolve_command_leaves_a_custom_command_alone() {
+        let req = SpawnRequest {
+            command: vec!["claude".into(), "--resume".into()],
+            ..SpawnRequest::profile("claude")
+        };
+        let command = resolve_command(&req, Some(Path::new("/usr/bin/octo"))).unwrap();
+        assert_eq!(command, req.command);
     }
 
     /// Collects events until `pred` matches or the timeout passes.

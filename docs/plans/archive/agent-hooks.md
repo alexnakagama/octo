@@ -1,3 +1,4 @@
+Status: done 2026-12-11
 # Automatic agent hooks
 **Goal:** octo adds Claude Code's state hooks to every `claude` pane it launches, so panes report their exact state without the user editing `~/.claude/settings.json`.
 **ADR:** builds on `docs/decisions/0003-agent-state.md` (hooks > heuristics)

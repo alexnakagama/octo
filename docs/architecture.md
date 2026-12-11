@@ -65,9 +65,12 @@ Clients ignore queries.
 **Agent state.** `AgentTracker` (pure, `agent.rs`) combines exit status > hook events
 (`octo hook`, using `OCTO_PANE_ID`/`OCTO_SOCKET` from the pane's environment) >
 heuristics (recent output means working; quiet after work, or a bell, means
-waiting). The daemon re-evaluates it 4× per second. The client notifies you when
-an unfocused pane changes to waiting (bell and escape sequence, see
-[Notifications](agents.md#notifications)); the daemon plays no part in that.
+waiting). For panes started from the `claude` profile, the engine adds the hooks to
+the command line (`profile::hook_args`, unless `OCTO_AGENT_HOOKS` is off; see
+[Agent setup](agents.md#claude-code)). The daemon re-evaluates the state 4× per
+second. The client notifies you when an unfocused pane changes to waiting (bell and
+escape sequence, see [Notifications](agents.md#notifications)); the daemon plays no
+part in that.
 
 **Worktree review.** Every 2 s the daemon measures each worktree's changes and sends
 `PaneUpdated` if they differ. The client asks for a full diff with `Diff`; `Merge`
