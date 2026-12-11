@@ -1,0 +1,194 @@
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// Identifies a pane for the lifetime of a daemon. Never reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PaneId(pub u32);
+
+impl fmt::Display for PaneId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::str::FromStr for PaneId {
+    type Err = std::num::ParseIntError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.parse().map(PaneId)
+    }
+}
+
+/// Terminal size in character cells. Both fields are at least 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Size {
+    pub rows: u16,
+    pub cols: u16,
+}
+
+impl Size {
+    pub const DEFAULT: Size = Size { rows: 24, cols: 80 };
+
+    /// Returns a size with both dimensions clamped to at least 1.
+    pub fn clamped(rows: u16, cols: u16) -> Size {
+        Size {
+            rows: rows.max(1),
+            cols: cols.max(1),
+        }
+    }
+}
+
+/// What an agent in a pane is doing (ADR 0003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentState {
+    /// Spawned, no output yet.
+    Starting,
+    /// Producing output or reported busy by a hook.
+    Working,
+    /// Stopped after doing work, or asked for input: needs the user.
+    Waiting,
+    /// Nothing happening since the user last interacted.
+    Idle,
+    /// The process exited. `code` is `None` if it was killed by a signal.
+    Exited { code: Option<u32> },
+}
+
+impl AgentState {
+    pub fn is_exited(self) -> bool {
+        matches!(self, AgentState::Exited { .. })
+    }
+
+    pub fn needs_attention(self) -> bool {
+        matches!(self, AgentState::Waiting)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentState::Starting => "starting",
+            AgentState::Working => "working",
+            AgentState::Waiting => "waiting",
+            AgentState::Idle => "idle",
+            AgentState::Exited { .. } => "exited",
+        }
+    }
+}
+
+/// A state report sent by an agent's own hook system via `octo hook`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HookEvent {
+    Working,
+    Waiting,
+    Idle,
+}
+
+/// Public description of a pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneInfo {
+    pub id: PaneId,
+    /// Display name, e.g. the agent profile name.
+    pub name: String,
+    pub command: Vec<String>,
+    pub cwd: Option<String>,
+    pub state: AgentState,
+    /// Last window title the program set (OSC 0/2), if any.
+    pub title: Option<String>,
+}
+
+/// Request to start a new pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnRequest {
+    /// Agent profile name (e.g. `claude`, `codex`, `shell`).
+    pub profile: String,
+    /// Overrides the profile's command when non-empty.
+    pub command: Vec<String>,
+    /// Display name; defaults to the profile name.
+    pub name: Option<String>,
+    pub cwd: Option<String>,
+    /// Extra environment variables for the process.
+    pub env: Vec<(String, String)>,
+}
+
+impl SpawnRequest {
+    pub fn profile(profile: impl Into<String>) -> Self {
+        SpawnRequest {
+            profile: profile.into(),
+            command: Vec::new(),
+            name: None,
+            cwd: None,
+            env: Vec::new(),
+        }
+    }
+}
+
+/// How a client intends to use its connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientKind {
+    /// Interactive frontend: receives snapshots, output and pane updates.
+    Attach,
+    /// Request/response only (CLI commands, hooks).
+    Control,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientMsg {
+    Hello {
+        protocol_version: u32,
+        kind: ClientKind,
+    },
+    Spawn(SpawnRequest),
+    Input {
+        pane: PaneId,
+        data: Vec<u8>,
+    },
+    /// Resize every pane to this size (last client to resize wins).
+    Resize(Size),
+    /// Kill the pane's process (if running) and remove the pane.
+    Close {
+        pane: PaneId,
+    },
+    Hook {
+        pane: PaneId,
+        event: HookEvent,
+    },
+    ListPanes,
+    /// Stop the daemon and every pane.
+    Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerMsg {
+    Welcome {
+        server_version: String,
+        panes: Vec<PaneInfo>,
+        /// Agent profile names the server can spawn, in menu order.
+        profiles: Vec<String>,
+    },
+    Error {
+        message: String,
+    },
+    /// Generic success reply for control requests.
+    Ok,
+    Spawned {
+        pane: PaneId,
+    },
+    Panes(Vec<PaneInfo>),
+    /// Full screen state at `seq`. The client resets its mirror to `size`
+    /// and feeds `data` into it; later `Output` with `seq` greater applies.
+    Snapshot {
+        pane: PaneId,
+        seq: u64,
+        size: Size,
+        data: Vec<u8>,
+    },
+    /// Raw PTY output, in order.
+    Output {
+        pane: PaneId,
+        seq: u64,
+        data: Vec<u8>,
+    },
+    PaneAdded(PaneInfo),
+    PaneUpdated(PaneInfo),
+    PaneRemoved {
+        pane: PaneId,
+    },
+}

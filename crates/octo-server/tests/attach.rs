@@ -1,0 +1,177 @@
+//! End-to-end: a real daemon on a temp socket, real clients, real PTYs.
+
+#![allow(clippy::unwrap_used)] // test helpers outside #[test] fns
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use octo_client::{ClientError, Connection, connect};
+use octo_protocol::{
+    AgentState, ClientKind, ClientMsg, HookEvent, PROTOCOL_VERSION, PaneId, ServerMsg, SpawnRequest,
+};
+use octo_server::{ServerConfig, run};
+
+async fn start_server() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("test.sock");
+    let config = ServerConfig {
+        socket_path: socket.clone(),
+    };
+    tokio::spawn(run(config));
+    for _ in 0..200 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    (dir, socket)
+}
+
+fn sh(script: &str) -> ClientMsg {
+    ClientMsg::Spawn(SpawnRequest {
+        command: vec!["sh".into(), "-c".into(), script.into()],
+        cwd: Some("/".into()),
+        ..SpawnRequest::profile("test")
+    })
+}
+
+/// Reads messages until `pred` matches, with a timeout.
+async fn recv_until(
+    conn: &mut Connection,
+    mut pred: impl FnMut(&ServerMsg) -> bool,
+) -> Vec<ServerMsg> {
+    let mut seen = Vec::new();
+    let res = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let msg = conn.recv().await.unwrap();
+            let done = pred(&msg);
+            seen.push(msg);
+            if done {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(res.is_ok(), "timed out; saw {seen:?}");
+    seen
+}
+
+async fn control(socket: &Path) -> Connection {
+    connect(socket, ClientKind::Control).await.unwrap().0
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attach_receives_spawned_pane_output() {
+    let (_dir, socket) = start_server().await;
+    let (mut attach, welcome) = connect(&socket, ClientKind::Attach).await.unwrap();
+    assert!(welcome.panes.is_empty());
+    assert!(welcome.profiles.contains(&"claude".to_owned()));
+
+    attach
+        .send(&sh("echo hi-from-octo; sleep 5"))
+        .await
+        .unwrap();
+    let mut text = String::new();
+    let msgs = recv_until(&mut attach, |m| {
+        if let ServerMsg::Output { data, .. } = m {
+            text.push_str(&String::from_utf8_lossy(data));
+        }
+        text.contains("hi-from-octo")
+    })
+    .await;
+    assert!(msgs.iter().any(|m| matches!(m, ServerMsg::Spawned { .. })));
+    assert!(msgs.iter().any(|m| matches!(m, ServerMsg::PaneAdded(_))));
+    assert!(msgs.iter().any(|m| matches!(m, ServerMsg::Snapshot { .. })));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn late_attach_gets_snapshot_of_existing_pane() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let ServerMsg::Spawned { pane } = ctl
+        .request(&sh("echo early-output; sleep 5"))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Spawned")
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let (mut attach, welcome) = connect(&socket, ClientKind::Attach).await.unwrap();
+    assert_eq!(welcome.panes.len(), 1);
+    let msgs = recv_until(&mut attach, |m| matches!(m, ServerMsg::Snapshot { .. })).await;
+    let Some(ServerMsg::Snapshot { pane: p, data, .. }) = msgs.last() else {
+        unreachable!()
+    };
+    assert_eq!(*p, pane);
+    assert!(String::from_utf8_lossy(data).contains("early-output"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hooks_and_close_update_attached_clients() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let ServerMsg::Spawned { pane } = ctl.request(&sh("sleep 5")).await.unwrap() else {
+        panic!("expected Spawned")
+    };
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+
+    let hook = ClientMsg::Hook {
+        pane,
+        event: HookEvent::Waiting,
+    };
+    assert_eq!(ctl.request(&hook).await.unwrap(), ServerMsg::Ok);
+    recv_until(
+        &mut attach,
+        |m| matches!(m, ServerMsg::PaneUpdated(i) if i.state == AgentState::Waiting),
+    )
+    .await;
+
+    assert_eq!(
+        ctl.request(&ClientMsg::Close { pane }).await.unwrap(),
+        ServerMsg::Ok
+    );
+    recv_until(
+        &mut attach,
+        |m| matches!(m, ServerMsg::PaneRemoved { pane: p } if *p == pane),
+    )
+    .await;
+
+    let missing = ClientMsg::Close { pane: PaneId(999) };
+    assert!(matches!(
+        ctl.request(&missing).await.unwrap(),
+        ServerMsg::Error { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_protocol_mismatch_and_shuts_down() {
+    let (_dir, socket) = start_server().await;
+
+    // Hand-rolled Hello with a wrong version.
+    let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let (mut rd, mut wr) = stream.into_split();
+    let hello = ClientMsg::Hello {
+        protocol_version: PROTOCOL_VERSION + 1,
+        kind: ClientKind::Control,
+    };
+    octo_protocol::write_msg(&mut wr, &hello).await.unwrap();
+    let reply: ServerMsg = octo_protocol::read_msg(&mut rd).await.unwrap().unwrap();
+    assert!(matches!(reply, ServerMsg::Error { message } if message.contains("mismatch")));
+
+    let mut ctl = control(&socket).await;
+    assert_eq!(
+        ctl.request(&ClientMsg::Shutdown).await.unwrap(),
+        ServerMsg::Ok
+    );
+    for _ in 0..200 {
+        if !socket.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(matches!(
+        connect(&socket, ClientKind::Control).await,
+        Err(ClientError::NotRunning)
+    ));
+}

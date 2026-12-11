@@ -1,0 +1,15 @@
+[package]
+name = "octo-client"
+description = "Connects to the octo daemon, starting it if needed"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+octo-protocol.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

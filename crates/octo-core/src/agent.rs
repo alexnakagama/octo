@@ -1,0 +1,197 @@
+//! Agent state detection (ADR 0003): a pure state machine fed with signals
+//! and timestamps.
+//!
+//! Priority: exit > hook events > heuristics. Once a pane has received any
+//! hook event, hooks are authoritative for that pane and heuristics are off.
+
+use std::time::{Duration, Instant};
+
+use octo_protocol::{AgentState, HookEvent};
+
+#[derive(Debug, Clone, Copy)]
+pub struct Heuristics {
+    /// Output within this window means the agent is working.
+    pub active_window: Duration,
+    /// Output this soon after user input is treated as echo, not work.
+    pub echo_window: Duration,
+}
+
+impl Default for Heuristics {
+    fn default() -> Self {
+        Heuristics {
+            active_window: Duration::from_millis(1500),
+            echo_window: Duration::from_millis(300),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentTracker {
+    heuristics: Heuristics,
+    state: AgentState,
+    exited: Option<Option<u32>>,
+    hook: Option<HookEvent>,
+    last_output: Option<Instant>,
+    last_input: Option<Instant>,
+    worked_since_input: bool,
+    bell: bool,
+}
+
+impl AgentTracker {
+    pub fn new(heuristics: Heuristics) -> Self {
+        AgentTracker {
+            heuristics,
+            state: AgentState::Starting,
+            exited: None,
+            hook: None,
+            last_output: None,
+            last_input: None,
+            worked_since_input: false,
+            bell: false,
+        }
+    }
+
+    pub fn state(&self) -> AgentState {
+        self.state
+    }
+
+    /// The user sent input to the pane.
+    pub fn on_input(&mut self, now: Instant) {
+        self.last_input = Some(now);
+        self.worked_since_input = false;
+        self.bell = false;
+        // Answering a waiting agent acknowledges it.
+        if self.hook == Some(HookEvent::Waiting) {
+            self.hook = Some(HookEvent::Idle);
+        }
+    }
+
+    /// The program produced output.
+    pub fn on_output(&mut self, now: Instant) {
+        if let Some(input) = self.last_input
+            && now.saturating_duration_since(input) < self.heuristics.echo_window
+        {
+            return;
+        }
+        self.last_output = Some(now);
+        self.worked_since_input = true;
+    }
+
+    /// The program rang the bell (usually: "I need you").
+    pub fn on_bell(&mut self) {
+        self.bell = true;
+    }
+
+    pub fn on_hook(&mut self, event: HookEvent) {
+        self.hook = Some(event);
+    }
+
+    pub fn on_exit(&mut self, code: Option<u32>) {
+        self.exited = Some(code);
+    }
+
+    /// Recomputes the state. Returns the new state if it changed.
+    pub fn evaluate(&mut self, now: Instant) -> Option<AgentState> {
+        let next = self.compute(now);
+        if next == self.state {
+            None
+        } else {
+            self.state = next;
+            Some(next)
+        }
+    }
+
+    fn compute(&self, now: Instant) -> AgentState {
+        if let Some(code) = self.exited {
+            return AgentState::Exited { code };
+        }
+        if let Some(hook) = self.hook {
+            return match hook {
+                HookEvent::Working => AgentState::Working,
+                HookEvent::Waiting => AgentState::Waiting,
+                HookEvent::Idle => AgentState::Idle,
+            };
+        }
+        if self.bell {
+            return AgentState::Waiting;
+        }
+        let recently_active = self
+            .last_output
+            .is_some_and(|t| now.saturating_duration_since(t) < self.heuristics.active_window);
+        if recently_active {
+            AgentState::Working
+        } else if self.worked_since_input {
+            AgentState::Waiting
+        } else if self.last_output.is_none() && self.last_input.is_none() {
+            AgentState::Starting
+        } else {
+            AgentState::Idle
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    fn tracker() -> (AgentTracker, Instant) {
+        (AgentTracker::new(Heuristics::default()), Instant::now())
+    }
+
+    #[test]
+    fn starts_in_starting() {
+        let (mut t, now) = tracker();
+        assert_eq!(t.evaluate(now), None);
+        assert_eq!(t.state(), AgentState::Starting);
+    }
+
+    #[test]
+    fn output_means_working_then_waiting_when_quiet() {
+        let (mut t, now) = tracker();
+        t.on_output(now);
+        assert_eq!(t.evaluate(now + 10 * MS), Some(AgentState::Working));
+        assert_eq!(t.evaluate(now + 2000 * MS), Some(AgentState::Waiting));
+    }
+
+    #[test]
+    fn input_acknowledges_waiting_and_echo_is_ignored() {
+        let (mut t, now) = tracker();
+        t.on_output(now);
+        t.evaluate(now + 2000 * MS);
+        assert_eq!(t.state(), AgentState::Waiting);
+
+        let typed = now + 3000 * MS;
+        t.on_input(typed);
+        t.on_output(typed + 5 * MS); // echo of the keystroke
+        assert_eq!(t.evaluate(typed + 10 * MS), Some(AgentState::Idle));
+    }
+
+    #[test]
+    fn bell_means_waiting() {
+        let (mut t, now) = tracker();
+        t.on_bell();
+        assert_eq!(t.evaluate(now), Some(AgentState::Waiting));
+    }
+
+    #[test]
+    fn hooks_override_heuristics() {
+        let (mut t, now) = tracker();
+        t.on_hook(HookEvent::Working);
+        // Long silence would heuristically mean waiting, but the hook says working.
+        assert_eq!(t.evaluate(now + 60_000 * MS), Some(AgentState::Working));
+        t.on_hook(HookEvent::Waiting);
+        assert_eq!(t.evaluate(now), Some(AgentState::Waiting));
+        t.on_input(now);
+        assert_eq!(t.evaluate(now), Some(AgentState::Idle));
+    }
+
+    #[test]
+    fn exit_wins() {
+        let (mut t, now) = tracker();
+        t.on_hook(HookEvent::Working);
+        t.on_exit(Some(0));
+        assert_eq!(t.evaluate(now), Some(AgentState::Exited { code: Some(0) }));
+    }
+}

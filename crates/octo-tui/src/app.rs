@@ -1,0 +1,500 @@
+//! Client state and input handling. No I/O: events in, [`Action`]s out.
+
+use std::time::{Duration, Instant};
+
+use octo_client::Welcome;
+use octo_protocol::{ClientMsg, PaneId, PaneInfo, ServerMsg, Size, SpawnRequest};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::keys;
+use crate::mirror::PaneMirror;
+
+/// How long transient status messages stay visible.
+const FLASH_FOR: Duration = Duration::from_secs(4);
+
+/// The prefix key: Ctrl-Space. Chosen because agent CLIs rarely bind it
+/// (Ctrl-B and Ctrl-O are used by Claude Code). TODO: make configurable.
+pub fn is_prefix(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char(' ') | KeyCode::Char('@'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Send(ClientMsg),
+    Detach,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    /// The prefix key was pressed; the next key is an octo command.
+    Prefix,
+    /// Choosing an agent profile to start.
+    Spawn {
+        selected: usize,
+    },
+}
+
+pub struct PaneEntry {
+    pub info: PaneInfo,
+    pub mirror: PaneMirror,
+}
+
+pub struct App {
+    pub panes: Vec<PaneEntry>,
+    pub focused: Option<PaneId>,
+    pub mode: Mode,
+    pub profiles: Vec<String>,
+    pub show_sidebar: bool,
+    pub frame: usize,
+    flash: Option<(String, Instant)>,
+    pane_size: Option<Size>,
+    /// Focus this pane as soon as it appears (we asked for it).
+    pending_focus: Option<PaneId>,
+    cwd: Option<String>,
+}
+
+impl App {
+    pub fn new(welcome: Welcome, cwd: Option<String>) -> Self {
+        let panes: Vec<PaneEntry> = welcome
+            .panes
+            .into_iter()
+            .map(|info| PaneEntry {
+                info,
+                mirror: PaneMirror::new(Size::DEFAULT),
+            })
+            .collect();
+        let mode = if panes.is_empty() && !welcome.profiles.is_empty() {
+            Mode::Spawn { selected: 0 }
+        } else {
+            Mode::Normal
+        };
+        App {
+            focused: panes.first().map(|p| p.info.id),
+            panes,
+            mode,
+            profiles: welcome.profiles,
+            show_sidebar: true,
+            frame: 0,
+            flash: None,
+            pane_size: None,
+            pending_focus: None,
+            cwd,
+        }
+    }
+
+    pub fn focused_entry(&self) -> Option<&PaneEntry> {
+        let id = self.focused?;
+        self.panes.iter().find(|p| p.info.id == id)
+    }
+
+    pub fn focused_index(&self) -> Option<usize> {
+        let id = self.focused?;
+        self.panes.iter().position(|p| p.info.id == id)
+    }
+
+    pub fn flash(&self) -> Option<&str> {
+        self.flash.as_ref().map(|(s, _)| s.as_str())
+    }
+
+    pub fn waiting_count(&self) -> usize {
+        self.panes
+            .iter()
+            .filter(|p| p.info.state.needs_attention())
+            .count()
+    }
+
+    fn set_flash(&mut self, msg: impl Into<String>) {
+        self.flash = Some((msg.into(), Instant::now()));
+    }
+
+    fn entry_mut(&mut self, id: PaneId) -> Option<&mut PaneEntry> {
+        self.panes.iter_mut().find(|p| p.info.id == id)
+    }
+
+    /// Advances animations and expires the flash message.
+    pub fn tick(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+        if self
+            .flash
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > FLASH_FOR)
+        {
+            self.flash = None;
+        }
+    }
+
+    /// Records the size available for panes; returns a resize request when it
+    /// changed.
+    pub fn set_pane_size(&mut self, size: Size) -> Option<Action> {
+        if self.pane_size == Some(size) {
+            return None;
+        }
+        self.pane_size = Some(size);
+        Some(Action::Send(ClientMsg::Resize(size)))
+    }
+
+    pub fn on_server(&mut self, msg: ServerMsg) {
+        match msg {
+            ServerMsg::Snapshot {
+                pane,
+                seq,
+                size,
+                data,
+            } => {
+                if let Some(e) = self.entry_mut(pane) {
+                    e.mirror.reset(size, seq, &data);
+                }
+            }
+            ServerMsg::Output { pane, seq, data } => {
+                if let Some(e) = self.entry_mut(pane) {
+                    e.mirror.apply(seq, &data);
+                }
+            }
+            ServerMsg::PaneAdded(info) => self.upsert(info),
+            ServerMsg::PaneUpdated(info) => {
+                if let Some(e) = self.entry_mut(info.id) {
+                    e.info = info;
+                }
+            }
+            ServerMsg::PaneRemoved { pane } => self.remove(pane),
+            ServerMsg::Panes(list) => {
+                let keep: Vec<PaneId> = list.iter().map(|i| i.id).collect();
+                let gone: Vec<PaneId> = self
+                    .panes
+                    .iter()
+                    .map(|p| p.info.id)
+                    .filter(|id| !keep.contains(id))
+                    .collect();
+                for id in gone {
+                    self.remove(id);
+                }
+                for info in list {
+                    self.upsert(info);
+                }
+            }
+            ServerMsg::Spawned { pane } => {
+                if self.panes.iter().any(|p| p.info.id == pane) {
+                    self.focused = Some(pane);
+                } else {
+                    self.pending_focus = Some(pane);
+                }
+            }
+            ServerMsg::Error { message } => self.set_flash(message),
+            ServerMsg::Welcome { .. } | ServerMsg::Ok => {}
+        }
+    }
+
+    fn upsert(&mut self, info: PaneInfo) {
+        let id = info.id;
+        if let Some(e) = self.entry_mut(id) {
+            e.info = info;
+        } else {
+            let size = self.pane_size.unwrap_or(Size::DEFAULT);
+            let pos = self.panes.partition_point(|p| p.info.id < id);
+            self.panes.insert(
+                pos,
+                PaneEntry {
+                    info,
+                    mirror: PaneMirror::new(size),
+                },
+            );
+        }
+        if self.focused.is_none() || self.pending_focus == Some(id) {
+            self.focused = Some(id);
+            self.pending_focus = None;
+        }
+    }
+
+    fn remove(&mut self, id: PaneId) {
+        let Some(pos) = self.panes.iter().position(|p| p.info.id == id) else {
+            return;
+        };
+        self.panes.remove(pos);
+        if self.focused == Some(id) {
+            let next = pos.min(self.panes.len().saturating_sub(1));
+            self.focused = self.panes.get(next).map(|p| p.info.id);
+        }
+    }
+
+    fn focus_offset(&mut self, delta: isize) {
+        let len = self.panes.len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.focused_index().unwrap_or(0);
+        let next = (cur as isize + delta).rem_euclid(len as isize) as usize;
+        self.focused = Some(self.panes[next].info.id);
+    }
+
+    /// Focuses the next pane (after the current one) that needs attention.
+    fn focus_next_waiting(&mut self) {
+        let len = self.panes.len();
+        let start = self.focused_index().map_or(0, |i| i + 1);
+        let found = (0..len)
+            .map(|k| (start + k) % len)
+            .find(|&i| self.panes[i].info.state.needs_attention());
+        match found {
+            Some(i) => self.focused = Some(self.panes[i].info.id),
+            None => self.set_flash("no agent is waiting"),
+        }
+    }
+
+    pub fn on_paste(&mut self, text: String) -> Vec<Action> {
+        if self.mode != Mode::Normal {
+            return Vec::new();
+        }
+        let Some(entry) = self.focused_entry() else {
+            return Vec::new();
+        };
+        let data = if entry.mirror.screen().bracketed_paste() {
+            format!("\x1b[200~{text}\x1b[201~").into_bytes()
+        } else {
+            text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+        };
+        vec![Action::Send(ClientMsg::Input {
+            pane: entry.info.id,
+            data,
+        })]
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        match self.mode {
+            Mode::Normal => self.on_key_normal(key),
+            Mode::Prefix => {
+                self.mode = Mode::Normal;
+                self.on_key_prefix(key)
+            }
+            Mode::Spawn { selected } => self.on_key_spawn(key, selected),
+        }
+    }
+
+    fn on_key_normal(&mut self, key: KeyEvent) -> Vec<Action> {
+        if is_prefix(&key) {
+            self.mode = Mode::Prefix;
+            return Vec::new();
+        }
+        let Some(entry) = self.focused_entry() else {
+            return Vec::new();
+        };
+        if entry.info.state.is_exited() {
+            self.set_flash("this agent has exited: Ctrl-Space x closes it");
+            return Vec::new();
+        }
+        let app_cursor = entry.mirror.screen().application_cursor();
+        let pane = entry.info.id;
+        keys::encode(key, app_cursor)
+            .map(|data| vec![Action::Send(ClientMsg::Input { pane, data })])
+            .unwrap_or_default()
+    }
+
+    fn on_key_prefix(&mut self, key: KeyEvent) -> Vec<Action> {
+        if is_prefix(&key) {
+            // Prefix twice sends a literal Ctrl-Space.
+            return self
+                .focused
+                .map(|pane| {
+                    vec![Action::Send(ClientMsg::Input {
+                        pane,
+                        data: vec![0],
+                    })]
+                })
+                .unwrap_or_default();
+        }
+        match key.code {
+            KeyCode::Char('c') => {
+                if self.profiles.is_empty() {
+                    self.set_flash("the server offers no agent profiles");
+                } else {
+                    self.mode = Mode::Spawn { selected: 0 };
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('j') | KeyCode::Right | KeyCode::Down => {
+                self.focus_offset(1);
+            }
+            KeyCode::Char('p') | KeyCode::Char('k') | KeyCode::Left | KeyCode::Up => {
+                self.focus_offset(-1);
+            }
+            KeyCode::Char(d @ '1'..='9') => {
+                let idx = usize::from(d as u8 - b'1');
+                if let Some(p) = self.panes.get(idx) {
+                    self.focused = Some(p.info.id);
+                }
+            }
+            KeyCode::Char('a') => self.focus_next_waiting(),
+            KeyCode::Char('s') => self.show_sidebar = !self.show_sidebar,
+            KeyCode::Char('x') => {
+                if let Some(pane) = self.focused {
+                    return vec![Action::Send(ClientMsg::Close { pane })];
+                }
+            }
+            KeyCode::Char('d') => return vec![Action::Detach],
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn on_key_spawn(&mut self, key: KeyEvent, selected: usize) -> Vec<Action> {
+        let len = self.profiles.len();
+        let choose = |app: &mut App, i: usize| {
+            app.mode = Mode::Normal;
+            let Some(profile) = app.profiles.get(i) else {
+                return Vec::new();
+            };
+            let req = SpawnRequest {
+                cwd: app.cwd.clone(),
+                ..SpawnRequest::profile(profile.clone())
+            };
+            vec![Action::Send(ClientMsg::Spawn(req))]
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.mode = Mode::Spawn {
+                    selected: (selected + len - 1) % len.max(1),
+                };
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.mode = Mode::Spawn {
+                    selected: (selected + 1) % len.max(1),
+                };
+            }
+            KeyCode::Enter => return choose(self, selected),
+            KeyCode::Char(d @ '1'..='9') => return choose(self, usize::from(d as u8 - b'1')),
+            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
+            _ => {}
+        }
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use octo_protocol::AgentState;
+
+    use super::*;
+
+    fn info(id: u32, state: AgentState) -> PaneInfo {
+        PaneInfo {
+            id: PaneId(id),
+            name: format!("p{id}"),
+            command: vec!["sh".into()],
+            cwd: None,
+            state,
+            title: None,
+        }
+    }
+
+    fn app(panes: Vec<PaneInfo>) -> App {
+        App::new(
+            Welcome {
+                server_version: "test".into(),
+                panes,
+                profiles: vec!["claude".into(), "shell".into()],
+            },
+            Some("/repo".into()),
+        )
+    }
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn prefix() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn empty_session_opens_spawn_menu_and_spawns_in_cwd() {
+        let mut a = app(vec![]);
+        assert_eq!(a.mode, Mode::Spawn { selected: 0 });
+        a.on_key(press(KeyCode::Down));
+        let actions = a.on_key(press(KeyCode::Enter));
+        let [Action::Send(ClientMsg::Spawn(req))] = actions.as_slice() else {
+            panic!("expected spawn, got {actions:?}")
+        };
+        assert_eq!(req.profile, "shell");
+        assert_eq!(req.cwd.as_deref(), Some("/repo"));
+        assert_eq!(a.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn typing_goes_to_focused_pane() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        assert_eq!(a.focused, Some(PaneId(1)));
+        let actions = a.on_key(press(KeyCode::Char('x')));
+        assert_eq!(
+            actions,
+            vec![Action::Send(ClientMsg::Input {
+                pane: PaneId(1),
+                data: b"x".to_vec()
+            })]
+        );
+    }
+
+    #[test]
+    fn prefix_commands() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.on_key(prefix());
+        assert_eq!(a.mode, Mode::Prefix);
+        a.on_key(press(KeyCode::Char('n')));
+        assert_eq!(a.focused, Some(PaneId(2)));
+        assert_eq!(a.mode, Mode::Normal);
+
+        a.on_key(prefix());
+        assert_eq!(
+            a.on_key(press(KeyCode::Char('x'))),
+            vec![Action::Send(ClientMsg::Close { pane: PaneId(2) })]
+        );
+        a.on_key(prefix());
+        assert_eq!(a.on_key(press(KeyCode::Char('d'))), vec![Action::Detach]);
+    }
+
+    #[test]
+    fn jumps_to_waiting_agent() {
+        let mut a = app(vec![
+            info(1, AgentState::Working),
+            info(2, AgentState::Idle),
+            info(3, AgentState::Waiting),
+        ]);
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('a')));
+        assert_eq!(a.focused, Some(PaneId(3)));
+        assert_eq!(a.waiting_count(), 1);
+    }
+
+    #[test]
+    fn spawned_pane_gets_focus_even_if_reply_comes_first() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.on_server(ServerMsg::Spawned { pane: PaneId(2) });
+        assert_eq!(a.focused, Some(PaneId(1)));
+        a.on_server(ServerMsg::PaneAdded(info(2, AgentState::Starting)));
+        assert_eq!(a.focused, Some(PaneId(2)));
+    }
+
+    #[test]
+    fn removal_moves_focus_and_resync_replaces_panes() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
+        assert_eq!(a.focused, Some(PaneId(2)));
+        a.on_server(ServerMsg::Panes(vec![info(3, AgentState::Idle)]));
+        let ids: Vec<u32> = a.panes.iter().map(|p| p.info.id.0).collect();
+        assert_eq!(ids, vec![3]);
+        assert_eq!(a.focused, Some(PaneId(3)));
+    }
+
+    #[test]
+    fn exited_panes_swallow_input() {
+        let mut a = app(vec![info(1, AgentState::Exited { code: Some(0) })]);
+        assert!(a.on_key(press(KeyCode::Char('x'))).is_empty());
+        assert!(a.flash().is_some());
+    }
+
+    #[test]
+    fn resize_only_when_changed() {
+        let mut a = app(vec![]);
+        let s = Size { rows: 10, cols: 40 };
+        assert!(a.set_pane_size(s).is_some());
+        assert!(a.set_pane_size(s).is_none());
+    }
+}

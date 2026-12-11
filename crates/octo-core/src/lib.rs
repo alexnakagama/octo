@@ -1,0 +1,13 @@
+//! The octo session engine (ADR 0001): owns panes, their PTYs, a terminal
+//! emulator per pane, and agent state. It knows nothing about sockets or
+//! user interfaces; callers drive it with method calls and observe it through
+//! [`Engine::subscribe`].
+
+pub mod agent;
+mod engine;
+mod pane;
+pub mod profile;
+mod sync;
+pub mod term;
+
+pub use engine::{CoreError, Engine, EngineConfig, EngineEvent, Snapshot};

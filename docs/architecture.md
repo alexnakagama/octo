@@ -1,0 +1,79 @@
+# Architecture
+
+Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
+(client/server), [0002](decisions/0002-screen-sync.md) (screen sync),
+[0003](decisions/0003-agent-state.md) (agent state),
+[0004](decisions/0004-workspace-and-protocol.md) (crates and protocol).
+
+## Processes
+
+```
+ ┌ octo (client) ┐                ┌──────────── octo server --daemon ────────────┐
+ │ octo-tui      │  Unix socket   │ octo-server ──▶ octo-core ──▶ PTY ──▶ agent  │
+ │ vt100 mirrors │◀──── frames ──▶│ (connections)   (Engine)     ◀── output      │
+ └───────────────┘                │                                              │
+ ┌ octo hook ────┐  one request   │                                              │
+ │ (from agent)  │───────────────▶│                                              │
+ └───────────────┘                └──────────────────────────────────────────────┘
+```
+
+- `octo` (no arguments) connects to the session's daemon, starting it if needed
+  (`octo server --daemon`, which calls `setsid` so closing the terminal doesn't
+  take it down), then runs the TUI. Detaching (Ctrl-Space d) leaves agents running.
+- Socket: `$XDG_RUNTIME_DIR/octo/<session>.sock` (fallback `/tmp/octo-<uid>/`),
+  directory 0700, socket 0600. The daemon log is next to it: `<session>.log`.
+
+## Crates
+
+| Crate           | Owns                                                        | Entry points |
+|-----------------|-------------------------------------------------------------|--------------|
+| `octo-protocol` | `ClientMsg`/`ServerMsg`, framing, `PROTOCOL_VERSION`, paths | `src/messages.rs`, `src/frame.rs` |
+| `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state          | `src/engine.rs`, `src/pane.rs` |
+| `octo-server`   | Socket listener, one task per connection, resync            | `src/lib.rs` (`run`), `src/connection.rs` |
+| `octo-client`   | Connect + handshake, autostart, typed send/recv             | `src/lib.rs` |
+| `octo-tui`      | `App` state (pure), layout/drawing, key encoding, mirrors   | `src/app.rs`, `src/view.rs`, `src/lib.rs` (`run`) |
+| `octo`          | CLI: attach, server, new, ls, hook, kill-server             | `src/main.rs`, `src/hook.rs` |
+
+## Data flow
+
+**Output.** Each pane's reader thread reads the PTY, feeds the server-side `vt100`
+parser, bumps the pane's `seq`, and broadcasts `EngineEvent::Output`, all under the
+pane lock. Each attached connection forwards events in order and skips output whose
+`seq` is already covered by the last snapshot it sent. The client applies output to
+its own mirror and redraws.
+
+**Attach and resync.** A connection subscribes to engine events *before* reading
+pane state, then sends `Welcome` and one `Snapshot` per pane. If it falls behind the
+broadcast buffer (`Lagged`), it sends `Panes` plus fresh snapshots. Agents never
+wait for slow clients.
+
+**Input.** Keys are encoded to terminal bytes in the TUI (`keys.rs`), sent as
+`Input`, queued per pane, and written by the pane's writer thread.
+
+**Resize.** The client sends the pane area's size. The engine resizes every PTY and
+emits a `Snapshot` per pane (the last client to resize wins).
+
+**Terminal queries.** The server's emulator answers cursor-position, status and
+device-attribute queries, plus OSC 10/11 color queries, by writing back to the PTY.
+Clients ignore queries.
+
+**Agent state.** `AgentTracker` (pure, `agent.rs`) combines exit status > hook events
+(`octo hook`, using `OCTO_PANE_ID`/`OCTO_SOCKET` from the pane's environment) >
+heuristics (recent output means working; quiet after work, or a bell, means
+waiting). The daemon re-evaluates it 4× per second.
+
+## Threads and tasks
+
+- Per pane: one reader thread and one writer thread (PTY I/O is blocking).
+- Daemon: tokio runtime; one task per connection, plus a reader task per attached
+  connection (frame reads aren't cancel-safe); one tick task.
+- Client: one input thread (crossterm `read`), one server-reader task, and the main
+  `select!` loop.
+
+## Known limits / next steps
+
+- No scrollback on attach; no scroll UI yet.
+- One visible pane at a time (sidebar + focused pane); no tiled layouts.
+- Profiles are built in (`profile.rs`); a TOML config is planned.
+- Prefix key is fixed to Ctrl-Space.
+- Git worktree per agent: not started (ADR follow-up).

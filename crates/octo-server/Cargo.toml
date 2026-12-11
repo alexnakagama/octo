@@ -1,0 +1,21 @@
+[package]
+name = "octo-server"
+description = "octo daemon: Unix socket server in front of the session engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+octo-core.workspace = true
+octo-protocol.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+octo-client.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,156 @@
+//! Client side of the octo protocol: connect, handshake, typed messages.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use octo_protocol::{
+    ClientKind, ClientMsg, FrameError, PROTOCOL_VERSION, PaneInfo, ServerMsg, read_msg, write_msg,
+};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+
+/// How long to wait for a freshly started daemon to accept connections.
+const START_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("no octo server is running")]
+    NotRunning,
+    #[error("could not start the octo server: {0}")]
+    StartFailed(String),
+    #[error("server refused the connection: {0}")]
+    Rejected(String),
+    #[error("unexpected reply from server: {0}")]
+    Protocol(String),
+    #[error("connection closed by server")]
+    Closed,
+    #[error(transparent)]
+    Frame(#[from] FrameError),
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// What the server reported when the connection was accepted.
+#[derive(Debug, Clone)]
+pub struct Welcome {
+    pub server_version: String,
+    pub panes: Vec<PaneInfo>,
+    pub profiles: Vec<String>,
+}
+
+pub struct Connection {
+    reader: MsgReader,
+    writer: MsgWriter,
+}
+
+/// Connects to a running server and performs the handshake.
+pub async fn connect(
+    socket: &Path,
+    kind: ClientKind,
+) -> Result<(Connection, Welcome), ClientError> {
+    let stream = match UnixStream::connect(socket).await {
+        Ok(s) => s,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Err(ClientError::NotRunning);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let (rd, wr) = stream.into_split();
+    let mut conn = Connection {
+        reader: MsgReader(rd),
+        writer: MsgWriter(wr),
+    };
+    conn.send(&ClientMsg::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        kind,
+    })
+    .await?;
+    match conn.recv().await? {
+        ServerMsg::Welcome {
+            server_version,
+            panes,
+            profiles,
+        } => Ok((
+            conn,
+            Welcome {
+                server_version,
+                panes,
+                profiles,
+            },
+        )),
+        ServerMsg::Error { message } => Err(ClientError::Rejected(message)),
+        other => Err(ClientError::Protocol(format!("{other:?}"))),
+    }
+}
+
+/// Connects, calling `start` to launch the daemon if none is running.
+pub async fn connect_or_start(
+    socket: &Path,
+    kind: ClientKind,
+    start: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(Connection, Welcome), ClientError> {
+    match connect(socket, kind).await {
+        Err(ClientError::NotRunning) => {}
+        other => return other,
+    }
+    start().map_err(|e| ClientError::StartFailed(e.to_string()))?;
+    let deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        match connect(socket, kind).await {
+            Err(ClientError::NotRunning) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(ClientError::NotRunning) => {
+                return Err(ClientError::StartFailed(
+                    "server did not start listening in time".to_owned(),
+                ));
+            }
+            other => return other,
+        }
+    }
+}
+
+impl Connection {
+    pub async fn send(&mut self, msg: &ClientMsg) -> Result<(), ClientError> {
+        self.writer.send(msg).await
+    }
+
+    /// Receives the next message; a closed connection is an error.
+    pub async fn recv(&mut self) -> Result<ServerMsg, ClientError> {
+        self.reader.recv().await?.ok_or(ClientError::Closed)
+    }
+
+    /// Sends a request and waits for its reply (control connections).
+    pub async fn request(&mut self, msg: &ClientMsg) -> Result<ServerMsg, ClientError> {
+        self.send(msg).await?;
+        self.recv().await
+    }
+
+    /// Splits into independent halves, so reading can run in its own task.
+    pub fn into_split(self) -> (MsgReader, MsgWriter) {
+        (self.reader, self.writer)
+    }
+}
+
+pub struct MsgReader(OwnedReadHalf);
+
+impl MsgReader {
+    /// Returns `Ok(None)` when the server closed the connection.
+    /// Not cancel-safe: don't use it as a `select!` branch.
+    pub async fn recv(&mut self) -> Result<Option<ServerMsg>, ClientError> {
+        Ok(read_msg(&mut self.0).await?)
+    }
+}
+
+pub struct MsgWriter(OwnedWriteHalf);
+
+impl MsgWriter {
+    pub async fn send(&mut self, msg: &ClientMsg) -> Result<(), ClientError> {
+        Ok(write_msg(&mut self.0, msg).await?)
+    }
+}

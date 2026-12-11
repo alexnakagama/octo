@@ -1,0 +1,138 @@
+//! octo's interactive frontend. Talks to the daemon only through
+//! `octo-client`; renders pane mirrors with ratatui.
+
+mod app;
+mod keys;
+mod mirror;
+mod view;
+mod widget;
+
+use std::io;
+use std::time::Duration;
+
+use octo_client::{Connection, Welcome};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::supports_keyboard_enhancement;
+use ratatui::layout::Rect;
+use tokio::sync::mpsc;
+
+use crate::app::{Action, App};
+
+/// Frame interval for animations (spinner) and flash expiry.
+const TICK: Duration = Duration::from_millis(100);
+/// Max server messages applied before redrawing, so floods don't starve input.
+const MAX_BATCH: usize = 512;
+
+pub struct TuiOptions {
+    /// Working directory for agents started from this client.
+    pub cwd: Option<String>,
+}
+
+/// Why the TUI stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    Detached,
+    ServerClosed,
+}
+
+/// Restores the terminal however the TUI exits.
+struct TerminalGuard {
+    keyboard_enhanced: bool,
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let mut out = io::stdout();
+        if self.keyboard_enhanced {
+            let _ = execute!(out, PopKeyboardEnhancementFlags);
+        }
+        let _ = execute!(out, DisableBracketedPaste);
+        ratatui::restore();
+    }
+}
+
+pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Result<Exit> {
+    let (mut reader, mut writer) = conn.into_split();
+    let mut terminal = ratatui::try_init()?;
+    let keyboard_enhanced = supports_keyboard_enhancement().unwrap_or(false);
+    let _guard = TerminalGuard { keyboard_enhanced };
+    execute!(io::stdout(), EnableBracketedPaste)?;
+    if keyboard_enhanced {
+        // Lets us tell Shift+Enter from Enter, among others.
+        execute!(
+            io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+    }
+
+    // Terminal input is blocking; read it on its own thread.
+    let (input_tx, mut input_rx) = mpsc::channel::<Event>(256);
+    std::thread::Builder::new()
+        .name("octo-input".into())
+        .spawn(move || {
+            while let Ok(ev) = event::read() {
+                if input_tx.blocking_send(ev).is_err() {
+                    break;
+                }
+            }
+        })?;
+
+    // Server reads aren't cancel-safe; give them their own task.
+    let (server_tx, mut server_rx) = mpsc::channel(1024);
+    let server_task = tokio::spawn(async move {
+        while let Ok(Some(msg)) = reader.recv().await {
+            if server_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut app = App::new(welcome, opts.cwd);
+    let mut tick = tokio::time::interval(TICK);
+    let exit = 'main: loop {
+        let size = terminal.size()?;
+        let areas = view::layout(Rect::new(0, 0, size.width, size.height), app.show_sidebar);
+        let mut actions: Vec<Action> = app.set_pane_size(areas.term_size()).into_iter().collect();
+        terminal.draw(|f| view::draw(f, &app))?;
+
+        tokio::select! {
+            ev = input_rx.recv() => match ev {
+                Some(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                    actions.extend(app.on_key(key));
+                }
+                Some(Event::Paste(text)) => actions.extend(app.on_paste(text)),
+                Some(_) => {}
+                None => break 'main Exit::Detached,
+            },
+            msg = server_rx.recv() => {
+                let Some(msg) = msg else { break 'main Exit::ServerClosed };
+                app.on_server(msg);
+                for _ in 0..MAX_BATCH {
+                    match server_rx.try_recv() {
+                        Ok(msg) => app.on_server(msg),
+                        Err(_) => break,
+                    }
+                }
+            }
+            _ = tick.tick() => app.tick(),
+        }
+
+        for action in actions {
+            match action {
+                Action::Send(msg) => {
+                    if writer.send(&msg).await.is_err() {
+                        break 'main Exit::ServerClosed;
+                    }
+                }
+                Action::Detach => break 'main Exit::Detached,
+            }
+        }
+    };
+
+    server_task.abort();
+    Ok(exit)
+}

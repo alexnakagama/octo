@@ -1,0 +1,18 @@
+[package]
+name = "octo-core"
+description = "octo session engine: panes, PTYs, terminal state and agent state"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+octo-protocol.workspace = true
+portable-pty.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+vt100.workspace = true
+
+[lints]
+workspace = true
