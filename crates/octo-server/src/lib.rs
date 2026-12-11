@@ -2,16 +2,21 @@
 //! and translates protocol messages into [`octo_core::Engine`] calls.
 
 mod connection;
+mod notify;
+
+pub use notify::Notifier;
 
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use octo_core::{Engine, EngineConfig};
+use octo_core::{Engine, EngineConfig, EngineEvent};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::time::MissedTickBehavior;
 
 /// How often time-based agent state is re-evaluated.
@@ -25,6 +30,8 @@ pub struct ServerConfig {
     pub socket_path: PathBuf,
     /// octo executable used by injected agent hooks; None disables them.
     pub agent_hooks: Option<PathBuf>,
+    /// How to announce a waiting pane while no client is attached.
+    pub notifier: Notifier,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +64,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
         ..EngineConfig::default()
     });
     let shutdown = Arc::new(Notify::new());
+    let attached = Arc::new(AtomicUsize::new(0));
 
     let ticker = {
         let engine = engine.clone();
@@ -86,6 +94,14 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
         })
     };
 
+    let notifications = (config.notifier != Notifier::Off).then(|| {
+        tokio::spawn(notify_while_detached(
+            engine.clone(),
+            config.notifier,
+            Arc::clone(&attached),
+        ))
+    });
+
     let mut sigterm = signal(SignalKind::terminate()).map_err(io_err(&path))?;
     let mut sigint = signal(SignalKind::interrupt()).map_err(io_err(&path))?;
 
@@ -95,8 +111,10 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
                 Ok((stream, _)) => {
                     let engine = engine.clone();
                     let shutdown = Arc::clone(&shutdown);
+                    let attached = Arc::clone(&attached);
                     tokio::spawn(async move {
-                        if let Err(e) = connection::serve(engine, stream, shutdown).await {
+                        let served = connection::serve(engine, stream, shutdown, attached);
+                        if let Err(e) = served.await {
                             tracing::debug!("connection ended: {e}");
                         }
                     });
@@ -112,9 +130,42 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
     tracing::info!("server shutting down");
     ticker.abort();
     changes.abort();
+    if let Some(task) = notifications {
+        task.abort();
+    }
     engine.shutdown();
     let _ = std::fs::remove_file(&path);
     Ok(())
+}
+
+/// Runs the notifier when a pane starts waiting and no client is attached.
+async fn notify_while_detached(engine: Engine, notifier: Notifier, attached: Arc<AtomicUsize>) {
+    let mut events = engine.subscribe();
+    let mut watcher = notify::Watcher::default();
+    loop {
+        match events.recv().await {
+            Ok(EngineEvent::PaneUpdated(info)) => {
+                let clients = attached.load(Ordering::Relaxed);
+                if watcher.observe(&info, clients, Instant::now())
+                    && let Some(cmd) = notify::command(&notifier, &info)
+                {
+                    tokio::spawn(notify::fire(cmd));
+                }
+            }
+            // A new pane isn't waiting yet; this only records its state.
+            Ok(EngineEvent::PaneAdded(info)) => {
+                let clients = attached.load(Ordering::Relaxed);
+                watcher.observe(&info, clients, Instant::now());
+            }
+            Ok(EngineEvent::PaneRemoved(pane)) => watcher.forget(pane),
+            Ok(EngineEvent::Output { .. } | EngineEvent::Snapshot(_)) => {}
+            Err(RecvError::Lagged(n)) => {
+                tracing::debug!("notifier lagged by {n} events, resyncing");
+                watcher.resync(&engine.panes());
+            }
+            Err(RecvError::Closed) => break,
+        }
+    }
 }
 
 /// Creates `dir` if needed and makes it private (mode 0700), including when it

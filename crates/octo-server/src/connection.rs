@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use octo_core::{CoreError, Engine, EngineEvent, Snapshot};
 use octo_protocol::{
@@ -16,6 +17,7 @@ pub(crate) async fn serve(
     engine: Engine,
     stream: UnixStream,
     shutdown: Arc<Notify>,
+    attached: Arc<AtomicUsize>,
 ) -> Result<(), FrameError> {
     let (mut rd, mut wr) = stream.into_split();
 
@@ -50,6 +52,7 @@ pub(crate) async fn serve(
             Ok(())
         }
         ClientKind::Attach => {
+            let _attached = AttachGuard::new(attached);
             // Reading is not cancel-safe, so it gets its own task (see read_msg).
             let (tx, rx) = mpsc::channel(256);
             let reader = tokio::spawn(async move {
@@ -72,6 +75,22 @@ pub(crate) async fn serve(
             reader.abort();
             result
         }
+    }
+}
+
+/// Counts an attached client for as long as it is alive.
+struct AttachGuard(Arc<AtomicUsize>);
+
+impl AttachGuard {
+    fn new(count: Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        AttachGuard(count)
+    }
+}
+
+impl Drop for AttachGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

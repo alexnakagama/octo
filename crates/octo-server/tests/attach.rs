@@ -11,14 +11,19 @@ use octo_protocol::{
     AgentState, ClientKind, ClientMsg, HookEvent, PROTOCOL_VERSION, PaneId, ServerMsg, Size,
     SpawnRequest,
 };
-use octo_server::{ServerConfig, run};
+use octo_server::{Notifier, ServerConfig, run};
 
 async fn start_server() -> (tempfile::TempDir, PathBuf) {
+    start_server_with(Notifier::Off).await
+}
+
+async fn start_server_with(notifier: Notifier) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("test.sock");
     let config = ServerConfig {
         socket_path: socket.clone(),
         agent_hooks: None,
+        notifier,
     };
     tokio::spawn(run(config));
     for _ in 0..200 {
@@ -174,6 +179,64 @@ async fn hooks_and_close_update_attached_clients() {
         ctl.request(&missing).await.unwrap(),
         ServerMsg::Error { .. }
     ));
+}
+
+/// A notifier that appends the pane name to the returned file.
+fn recording_notifier() -> (tempfile::TempDir, PathBuf, Notifier) {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let script = format!("echo \"$OCTO_NOTIFY_NAME\" >> '{}'", out.display());
+    (dir, out, Notifier::Command(script))
+}
+
+/// Spawns a quiet pane and reports it as waiting through a hook.
+async fn spawn_waiting_pane(ctl: &mut Connection) {
+    let ServerMsg::Spawned { pane } = ctl.request(&sh("sleep 5")).await.unwrap() else {
+        panic!("expected Spawned")
+    };
+    let hook = ClientMsg::Hook {
+        pane,
+        event: HookEvent::Waiting,
+    };
+    assert_eq!(ctl.request(&hook).await.unwrap(), ServerMsg::Ok);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn notifies_when_a_pane_waits_while_detached() {
+    let (_out_dir, out, notifier) = recording_notifier();
+    let (_dir, socket) = start_server_with(notifier).await;
+    let mut ctl = control(&socket).await;
+    spawn_waiting_pane(&mut ctl).await;
+
+    let written = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let text = std::fs::read_to_string(&out).unwrap_or_default();
+            if text.ends_with('\n') {
+                return text;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the notifier never ran");
+    assert_eq!(written, "test\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn does_not_notify_while_a_client_is_attached() {
+    let (_out_dir, out, notifier) = recording_notifier();
+    let (_dir, socket) = start_server_with(notifier).await;
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+    let mut ctl = control(&socket).await;
+    spawn_waiting_pane(&mut ctl).await;
+
+    recv_until(
+        &mut attach,
+        |m| matches!(m, ServerMsg::PaneUpdated(i) if i.state == AgentState::Waiting),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!out.exists(), "notified despite an attached client");
 }
 
 fn git(repo: &Path, args: &[&str]) {

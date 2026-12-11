@@ -1,7 +1,8 @@
+Status: done 2026-12-11
 # Detached notifications
 **Goal:** when a pane changes to `Waiting` and no client is attached, the daemon runs a
 desktop notifier (or a command you configure), so agents blocked while you're
-detached don't go unnoticed. **ADR:** none yet (task 7 adds 0007)
+detached don't go unnoticed. **ADR:** 0007
 
 ## Decisions
 - Daemon notifies only when **0 Attach clients** are connected. An attached TUI already

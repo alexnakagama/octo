@@ -193,6 +193,7 @@ async fn server(session: &str, socket: PathBuf, daemon: bool) -> Result<()> {
     octo_server::run(octo_server::ServerConfig {
         socket_path: socket,
         agent_hooks: agent_hooks_exe(),
+        notifier: octo_server::Notifier::from_env(std::env::var("OCTO_NOTIFY_CMD").ok().as_deref()),
     })
     .await?;
     Ok(())

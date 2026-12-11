@@ -88,3 +88,46 @@ Pick the style with `--notify <style>` or `OCTO_NOTIFY`:
 Inside tmux, desktop notifications are swallowed and only the bell gets through.
 octo doesn't wrap its sequences for passthrough yet, so setting tmux's
 `allow-passthrough` doesn't change this.
+
+### While detached
+
+When no UI is attached to the session, the daemon notifies you itself: when a pane
+starts waiting, it sends a desktop notification (`octo`: `<pane name> is waiting`)
+with `notify-send` on Linux or `osascript` on macOS. As in the UI, each pane
+notifies at most once every 10 seconds. A pane that is already waiting when you
+detach doesn't notify.
+
+`OCTO_NOTIFY_CMD` changes this. `--notify` and `OCTO_NOTIFY` only affect the
+attached UI.
+
+| `OCTO_NOTIFY_CMD`          | When a pane starts waiting        |
+|----------------------------|-----------------------------------|
+| unset or blank             | desktop notification              |
+| `off`, `0`, `false`        | nothing                           |
+| anything else              | runs it with `sh -c`              |
+
+Your command gets these environment variables:
+
+| Variable            | Value                     |
+|---------------------|---------------------------|
+| `OCTO_NOTIFY_PANE`  | pane id                   |
+| `OCTO_NOTIFY_NAME`  | pane name                 |
+| `OCTO_NOTIFY_STATE` | `waiting`                 |
+| `OCTO_NOTIFY_TITLE` | `octo`                    |
+| `OCTO_NOTIFY_BODY`  | `<pane name> is waiting`  |
+
+For example:
+
+```sh
+export OCTO_NOTIFY_CMD='echo "$OCTO_NOTIFY_BODY" >> ~/octo-waiting.log'
+```
+
+The command's output is discarded, and it is killed after 5 seconds.
+
+The daemon reads `OCTO_NOTIFY_CMD` when it starts, from the environment of whatever
+started it (usually your first `octo`). After changing it, restart the daemon with
+`octo kill-server`, which ends its panes.
+
+Failures only show up in the daemon log. In particular, `notify-send` needs a D-Bus
+session, so a daemon started over SSH or from a TTY may not be able to show desktop
+notifications. A missing notifier program is logged only once.

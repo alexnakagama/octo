@@ -5,7 +5,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0003](decisions/0003-agent-state.md) (agent state),
 [0004](decisions/0004-workspace-and-protocol.md) (crates and protocol),
 [0005](decisions/0005-worktree-per-agent.md) (worktree per agent),
-[0006](decisions/0006-review-and-merge.md) (review and merge).
+[0006](decisions/0006-review-and-merge.md) (review and merge),
+[0007](decisions/0007-daemon-notifications.md) (notifications while detached).
 
 ## Processes
 
@@ -69,8 +70,9 @@ waiting). For panes started from the `claude` profile, the engine adds the hooks
 the command line (`profile::hook_args`, unless `OCTO_AGENT_HOOKS` is off; see
 [Agent setup](agents.md#claude-code)). The daemon re-evaluates the state 4× per
 second. The client notifies you when an unfocused pane changes to waiting (bell and
-escape sequence, see [Notifications](agents.md#notifications)); the daemon plays no
-part in that.
+escape sequence, see [Notifications](agents.md#notifications)). While no client is
+attached, the daemon does it instead (`notify.rs`), by running a desktop notifier or
+`OCTO_NOTIFY_CMD` ([ADR 0007](decisions/0007-daemon-notifications.md)).
 
 **Worktree review.** Every 2 s the daemon measures each worktree's changes and sends
 `PaneUpdated` if they differ. The client asks for a full diff with `Diff`; `Merge`
@@ -82,7 +84,9 @@ and `Discard` answer with a `Notice` or an `Error`
 - Per pane: one reader thread and one writer thread (PTY I/O is blocking).
 - Daemon: tokio runtime; one task per connection, plus a reader task per attached
   connection (frame reads aren't cancel-safe); one tick task; one task that
-  measures worktree changes on a blocking thread.
+  measures worktree changes on a blocking thread; unless notifications are off, one
+  task that watches for panes to notify about, plus a short-lived task per notifier
+  process.
 - Client: one input thread (crossterm `read`), one server-reader task, and the main
   `select!` loop.
 
@@ -91,8 +95,6 @@ and `Discard` answer with a `Notice` or an `Error`
 - Scrollback is capped at 2000 rows per pane and isn't replayed by a snapshot taken
   while the pane is on the alternate screen
   ([ADR 0002](decisions/0002-screen-sync.md#scrollback)).
-- Nothing notifies while you're detached: notifications come from the attached
-  client.
 - One visible pane at a time (sidebar + focused pane); no tiled layouts.
 - Profiles are built in (`profile.rs`); a TOML config is planned.
 - Prefix key is fixed to Ctrl-Space.
