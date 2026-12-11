@@ -125,6 +125,8 @@ pub struct SpawnRequest {
     pub env: Vec<(String, String)>,
     /// Run the pane in a new git worktree of the repository containing `cwd`.
     pub worktree: bool,
+    /// Initial task for the agent; never saved or replayed on restore.
+    pub prompt: Option<String>,
 }
 
 impl SpawnRequest {
@@ -136,6 +138,7 @@ impl SpawnRequest {
             cwd: None,
             env: Vec::new(),
             worktree: false,
+            prompt: None,
         }
     }
 }

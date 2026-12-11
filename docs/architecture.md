@@ -8,7 +8,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0006](decisions/0006-review-and-merge.md) (review and merge),
 [0007](decisions/0007-daemon-notifications.md) (notifications while detached),
 [0008](decisions/0008-session-restore.md) (session restore),
-[0009](decisions/0009-config-file.md) (config file).
+[0009](decisions/0009-config-file.md) (config file),
+[0010](decisions/0010-initial-prompt.md) (initial prompt and `send`).
 
 ## Processes
 
@@ -44,7 +45,7 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 | `octo-server`   | Socket listener, one task per connection, resync, periodic tasks | `src/lib.rs` (`run`), `src/connection.rs` |
 | `octo-client`   | Connect + handshake, autostart, typed send/recv             | `src/lib.rs` |
 | `octo-tui`      | `App` state (pure), layout/drawing, diff view, key encoding, mirrors | `src/app.rs`, `src/view.rs`, `src/lib.rs` (`run`) |
-| `octo`          | CLI: attach, server, new, ls, hook, kill-server             | `src/main.rs`, `src/hook.rs` |
+| `octo`          | CLI: attach, server, new, ls, send, hook, kill-server             | `src/main.rs`, `src/hook.rs` |
 
 ## Data flow
 

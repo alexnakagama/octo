@@ -50,6 +50,19 @@ of its own.
 Codex and shell panes are restarted in the same directory, without their history.
 To start with no panes at all, stop the daemon with `octo kill-server --forget`.
 
+### Initial prompt and `octo send`
+
+`octo new claude -p "fix the failing test"` starts the agent already working on a
+task. `-p` is octo's own flag and is not passed on to the agent. The prompt is
+not saved, so a restored pane doesn't get it again. For the built-in `claude` and
+`codex` profiles it is appended to the command as `-- <prompt>`; for `shell`,
+config profiles and custom `-- cmd` commands it is typed into the pane right after
+it starts.
+
+`octo send <pane> "<text>"` types text into a running pane and presses Enter
+(`--no-enter` skips it). `<pane>` is a pane id or a name; a name shared by several
+panes is an error. It never starts the daemon.
+
 ### Manual setup
 
 A pane with a custom command (`octo new -- claude …`) runs it unchanged, so it
@@ -163,6 +176,7 @@ agent_hooks = true          # false is the same as OCTO_AGENT_HOOKS=off
 name = "claude"             # same name as a built-in: replaces it
 command = ["claude", "--model", "opus"]
 hooks = "claude"            # "none" (default) or "claude"
+prompt = "argument"         # how `-p` is delivered: "argument" or "typed" (default)
 env = { FOO = "bar" }
 
 [[profile]]

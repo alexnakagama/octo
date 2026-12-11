@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use octo_core::profile::{AgentHooks, AgentProfile};
+use octo_core::profile::{AgentHooks, AgentProfile, PromptMode};
 use octo_tui::Prefix;
 use serde::Deserialize;
 
@@ -38,6 +38,16 @@ struct RawProfile {
     hooks: RawHooks,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    prompt: RawPrompt,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RawPrompt {
+    Argument,
+    #[default]
+    Typed,
 }
 
 #[derive(Default, Deserialize)]
@@ -85,6 +95,10 @@ fn parse(text: &str) -> Result<Config> {
                 RawHooks::Claude => AgentHooks::Claude,
             },
             env: p.env.into_iter().collect(),
+            prompt: match p.prompt {
+                RawPrompt::Argument => PromptMode::Argument,
+                RawPrompt::Typed => PromptMode::Typed,
+            },
         });
     }
     Ok(Config {
@@ -125,6 +139,7 @@ mod tests {
             command = ["claude", "--model", "opus"]
             hooks = "claude"
             env = { FOO = "bar" }
+            prompt = "argument"
 
             [[profile]]
             name = "aider"
@@ -141,6 +156,8 @@ mod tests {
         assert_eq!(claude.command, ["claude", "--model", "opus"]);
         assert_eq!(claude.hooks, AgentHooks::Claude);
         assert_eq!(claude.env, [("FOO".to_owned(), "bar".to_owned())]);
+        assert_eq!(claude.prompt, PromptMode::Argument);
+        assert_eq!(aider.prompt, PromptMode::Typed);
         assert_eq!(aider.hooks, AgentHooks::None);
         assert!(aider.env.is_empty());
     }
@@ -151,6 +168,7 @@ mod tests {
         let profile = "[[profile]]\nname = \"a\"\ncommand = [\"a\"]\n";
         assert!(error(&format!("{profile}cwd = \"/\"")).contains("cwd"));
         assert!(error(&format!("{profile}hooks = \"codex\"")).contains("codex"));
+        assert!(error(&format!("{profile}prompt = \"pasted\"")).contains("pasted"));
     }
 
     #[test]

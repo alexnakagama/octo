@@ -1,3 +1,5 @@
+Status: done 2026-12-11
+
 # Initial prompt and `octo send`
 **Goal:** `octo new <profile> -p "<task>"` starts an agent already working on a task; `octo send <pane> "<text>"` types into a running pane (id or name), then Enter.
 **ADR:** none yet (write 0010 at the end).

@@ -13,7 +13,7 @@ use tokio::sync::broadcast;
 use crate::agent::{AgentTracker, Heuristics};
 use crate::manifest::{SavedPane, SavedWorktree};
 use crate::pane::{Pane, PaneParts, PaneState};
-use crate::profile::{self, AgentProfile};
+use crate::profile::{self, AgentProfile, PromptMode};
 use crate::sync::lock;
 use crate::term::Emulator;
 use crate::worktree::{self, Cleanup, Worktree};
@@ -148,8 +148,11 @@ impl Engine {
 
     pub fn spawn(&self, req: SpawnRequest) -> Result<PaneId, CoreError> {
         let config = &self.inner.config;
-        let (command, env) =
-            resolve_command(&req, &config.profiles, config.agent_hooks.as_deref())?;
+        let Resolved {
+            command,
+            env,
+            typed,
+        } = resolve_command(&req, &config.profiles, config.agent_hooks.as_deref())?;
         let name = req.name.clone().unwrap_or_else(|| req.profile.clone());
 
         let worktree = if req.worktree {
@@ -165,10 +168,14 @@ impl Engine {
         };
 
         let result = self.start_pane(&req, command, env, name, worktree.clone(), None);
-        if result.is_err()
-            && let Some(wt) = &worktree
-        {
-            worktree::cleanup(wt);
+        match (&result, typed) {
+            (Ok(id), Some(typed)) => self.write(*id, typed)?,
+            (Err(_), _) => {
+                if let Some(wt) = &worktree {
+                    worktree::cleanup(wt);
+                }
+            }
+            _ => {}
         }
         result
     }
@@ -202,8 +209,9 @@ impl Engine {
             ..SpawnRequest::profile(&saved.profile)
         };
         let config = &self.inner.config;
-        let (mut command, env) =
-            resolve_command(&req, &config.profiles, config.agent_hooks.as_deref())?;
+        let Resolved {
+            mut command, env, ..
+        } = resolve_command(&req, &config.profiles, config.agent_hooks.as_deref())?;
         let resume = resume_command(saved, &config.profiles, &command);
         let resumed = !resume.is_empty();
         command.extend(resume);
@@ -564,33 +572,58 @@ impl Engine {
     }
 }
 
+/// What a spawn request runs.
+struct Resolved {
+    command: Vec<String>,
+    env: Env,
+    /// The initial prompt plus Enter, to write to the PTY after start.
+    typed: Option<Vec<u8>>,
+}
+
 /// The command a spawn request runs and the profile's env. The command is the
 /// request's own if it has one, otherwise the profile's, with state hooks added
-/// when `agent_hooks` is set.
+/// when `agent_hooks` is set. The initial prompt goes on the command line if the
+/// profile says so, and is otherwise returned to be typed.
 fn resolve_command(
     req: &SpawnRequest,
     profiles: &[AgentProfile],
     agent_hooks: Option<&Path>,
-) -> Result<(Vec<String>, Env), CoreError> {
+) -> Result<Resolved, CoreError> {
     let profile = profile::resolve(profiles, &req.profile);
-    let (command, env) = if req.command.is_empty() {
+    let prompt = req.prompt.as_deref().filter(|p| !p.is_empty());
+    let typed_prompt = |p: &str| format!("{p}\r").into_bytes();
+    let (command, env, typed) = if req.command.is_empty() {
         let profile = profile.ok_or_else(|| CoreError::UnknownProfile(req.profile.clone()))?;
         let mut command = profile.command;
         if let Some(octo) = agent_hooks {
             command.extend(profile::hook_args(profile.hooks, octo));
         }
-        (command, profile.env)
+        let mut typed = None;
+        if let Some(prompt) = prompt {
+            match profile.prompt {
+                PromptMode::Argument => {
+                    command.extend(profile::prompt_args(profile.prompt, prompt));
+                }
+                PromptMode::Typed => typed = Some(typed_prompt(prompt)),
+            }
+        }
+        (command, profile.env, typed)
     } else {
         // A custom command doesn't need a known profile, but gets its env.
         (
             req.command.clone(),
             profile.map(|p| p.env).unwrap_or_default(),
+            prompt.map(typed_prompt),
         )
     };
     if command.is_empty() {
         return Err(CoreError::EmptyCommand);
     }
-    Ok((command, env))
+    Ok(Resolved {
+        command,
+        env,
+        typed,
+    })
 }
 
 /// The arguments that make `command` take up the saved conversation. Empty if
@@ -650,7 +683,7 @@ mod tests {
     fn resolve_builtin(req: &SpawnRequest, agent_hooks: Option<&Path>) -> Vec<String> {
         resolve_command(req, &profile::builtin(), agent_hooks)
             .unwrap()
-            .0
+            .command
     }
 
     #[test]
@@ -667,6 +700,7 @@ mod tests {
                 ("OCTO_TEST_A".into(), "profile-a".into()),
                 ("OCTO_TEST_B".into(), "profile-b".into()),
             ],
+            prompt: profile::PromptMode::Typed,
         };
         let engine = Engine::new(EngineConfig {
             profiles: profile::merge(profile::builtin(), vec![custom]),
@@ -711,6 +745,72 @@ mod tests {
         };
         let command = resolve_builtin(&req, Some(Path::new("/usr/bin/octo")));
         assert_eq!(command, req.command);
+    }
+
+    #[test]
+    fn prompt_is_an_argument_for_claude_after_the_hook_args() {
+        let req = SpawnRequest {
+            prompt: Some("-fix it".into()),
+            ..SpawnRequest::profile("claude")
+        };
+        let resolved =
+            resolve_command(&req, &profile::builtin(), Some(Path::new("/usr/bin/octo"))).unwrap();
+        assert_eq!(resolved.command[..2], ["claude", "--settings"]);
+        assert_eq!(resolved.command[3..], ["--", "-fix it"]);
+        assert_eq!(resolved.typed, None);
+    }
+
+    #[test]
+    fn prompt_is_typed_for_a_custom_command_and_for_typed_profiles() {
+        let custom = SpawnRequest {
+            command: vec!["claude".into(), "--resume".into()],
+            prompt: Some("go".into()),
+            ..SpawnRequest::profile("claude")
+        };
+        let resolved = resolve_command(&custom, &profile::builtin(), None).unwrap();
+        assert_eq!(resolved.command, custom.command);
+        assert_eq!(resolved.typed.as_deref(), Some(b"go\r".as_slice()));
+
+        let shell = SpawnRequest {
+            prompt: Some("ls".into()),
+            ..SpawnRequest::profile("shell")
+        };
+        let resolved = resolve_command(&shell, &profile::builtin(), None).unwrap();
+        assert_eq!(resolved.command.len(), 1);
+        assert_eq!(resolved.typed.as_deref(), Some(b"ls\r".as_slice()));
+    }
+
+    #[test]
+    fn empty_prompt_counts_as_none() {
+        let req = SpawnRequest {
+            prompt: Some(String::new()),
+            ..SpawnRequest::profile("claude")
+        };
+        let resolved = resolve_command(&req, &profile::builtin(), None).unwrap();
+        assert_eq!(resolved.command, ["claude"]);
+        assert_eq!(resolved.typed, None);
+    }
+
+    #[test]
+    fn typed_prompt_reaches_the_pane_and_is_not_saved() {
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let id = engine
+            .spawn(SpawnRequest {
+                command: vec!["sh".into()],
+                prompt: Some("echo hi$((1+1))".into()),
+                ..SpawnRequest::profile("test")
+            })
+            .unwrap();
+        let mut text = String::new();
+        wait_for(&mut rx, |ev| {
+            text.push_str(&output_text(std::slice::from_ref(ev), id));
+            text.contains("hi2")
+        });
+        let saved = engine.saved();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].command, ["sh"]);
+        assert!(!format!("{saved:?}").contains("echo hi"));
     }
 
     /// Collects events until `pred` matches or the timeout passes.

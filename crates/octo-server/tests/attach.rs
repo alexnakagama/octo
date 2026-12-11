@@ -101,6 +101,43 @@ async fn attach_receives_spawned_pane_output() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn prompt_is_typed_into_a_custom_command_and_input_follows() {
+    let (_dir, socket) = start_server().await;
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+    attach
+        .send(&ClientMsg::Spawn(SpawnRequest {
+            command: vec!["sh".into()],
+            cwd: Some("/".into()),
+            prompt: Some("echo first-$((1+1))".into()),
+            ..SpawnRequest::profile("test")
+        }))
+        .await
+        .unwrap();
+    let mut ctl = control(&socket).await;
+    let pane = loop {
+        let (_, welcome) = connect(&socket, ClientKind::Control).await.unwrap();
+        if let Some(p) = welcome.panes.first() {
+            break p.id;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    ctl.request(&ClientMsg::Input {
+        pane,
+        data: b"echo second-$((2+2))\r".to_vec(),
+    })
+    .await
+    .unwrap();
+    let mut text = String::new();
+    recv_until(&mut attach, |m| {
+        if let ServerMsg::Output { data, .. } | ServerMsg::Snapshot { data, .. } = m {
+            text.push_str(&String::from_utf8_lossy(data));
+        }
+        text.contains("first-2") && text.contains("second-4")
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn late_attach_gets_snapshot_of_existing_pane() {
     let (_dir, socket) = start_server().await;
     let mut ctl = control(&socket).await;

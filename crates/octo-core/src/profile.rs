@@ -22,6 +22,16 @@ pub enum AgentHooks {
     Claude,
 }
 
+/// How an initial prompt reaches the agent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PromptMode {
+    /// Appended to the command line as `-- <prompt>`.
+    Argument,
+    /// Written to the PTY, then Enter, right after start.
+    #[default]
+    Typed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentProfile {
     pub name: String,
@@ -29,6 +39,7 @@ pub struct AgentProfile {
     pub hooks: AgentHooks,
     /// Extra environment for the agent. A spawn request's own env wins.
     pub env: Vec<(String, String)>,
+    pub prompt: PromptMode,
 }
 
 fn profile(name: &str, command: &[&str], hooks: AgentHooks) -> AgentProfile {
@@ -37,15 +48,29 @@ fn profile(name: &str, command: &[&str], hooks: AgentHooks) -> AgentProfile {
         command: command.iter().map(|s| (*s).to_owned()).collect(),
         hooks,
         env: Vec::new(),
+        prompt: PromptMode::Typed,
+    }
+}
+
+/// Extra arguments that deliver `prompt` on the command line. Empty for
+/// `Typed`, which the engine writes to the PTY instead.
+pub fn prompt_args(mode: PromptMode, prompt: &str) -> Vec<String> {
+    match mode {
+        PromptMode::Argument => vec!["--".to_owned(), prompt.to_owned()],
+        PromptMode::Typed => Vec::new(),
     }
 }
 
 /// The built-in profiles, in menu order.
 pub fn builtin() -> Vec<AgentProfile> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
+    let mut claude = profile("claude", &["claude"], AgentHooks::Claude);
+    claude.prompt = PromptMode::Argument;
+    let mut codex = profile("codex", &["codex"], AgentHooks::None);
+    codex.prompt = PromptMode::Argument;
     vec![
-        profile("claude", &["claude"], AgentHooks::Claude),
-        profile("codex", &["codex"], AgentHooks::None),
+        claude,
+        codex,
         profile("shell", &[shell.as_str()], AgentHooks::None),
     ]
 }
@@ -168,6 +193,21 @@ mod tests {
             );
             assert!(args[1].contains(&entry), "{event} missing in {}", args[1]);
         }
+    }
+
+    #[test]
+    fn profile_prompt_modes() {
+        assert_eq!(prompt_args(PromptMode::Argument, "-x go"), ["--", "-x go"]);
+        assert!(prompt_args(PromptMode::Typed, "go").is_empty());
+        let modes: Vec<PromptMode> = builtin().iter().map(|p| p.prompt).collect();
+        assert_eq!(
+            modes,
+            [
+                PromptMode::Argument,
+                PromptMode::Argument,
+                PromptMode::Typed
+            ]
+        );
     }
 
     #[test]

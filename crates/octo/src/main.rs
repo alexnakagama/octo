@@ -12,7 +12,9 @@ use clap::{Parser, Subcommand};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use octo_client::{ClientError, connect, connect_or_start, server_pid};
-use octo_protocol::{ClientKind, ClientMsg, ENV_PANE_ID, ServerMsg, SpawnRequest, paths};
+use octo_protocol::{
+    ClientKind, ClientMsg, ENV_PANE_ID, PaneId, PaneInfo, ServerMsg, SpawnRequest, paths,
+};
 use octo_tui::NotifyStyle;
 
 #[derive(Parser)]
@@ -61,12 +63,25 @@ enum Cmd {
         /// Run the agent in its own git worktree and branch.
         #[arg(long)]
         worktree: bool,
+        /// Initial task for the agent. Not saved: a restored pane doesn't get it again.
+        #[arg(short, long)]
+        prompt: Option<String>,
         /// Command to run instead of the profile's.
         #[arg(last = true)]
         command: Vec<String>,
     },
     /// List panes.
     Ls,
+    /// Type text into a running pane, then press Enter.
+    Send {
+        /// Pane id or name.
+        pane: String,
+        /// Text to type.
+        text: String,
+        /// Don't press Enter after the text.
+        #[arg(long)]
+        no_enter: bool,
+    },
     /// Report agent state from an agent's hook (see docs/agents.md).
     Hook {
         /// working | waiting | idle, or an agent event name such as
@@ -126,6 +141,7 @@ async fn run(cli: Cli) -> Result<()> {
             profile,
             name,
             worktree,
+            prompt,
             command,
         } => {
             let req = SpawnRequest {
@@ -133,11 +149,17 @@ async fn run(cli: Cli) -> Result<()> {
                 name,
                 cwd: current_dir(),
                 worktree,
+                prompt,
                 ..SpawnRequest::profile(profile)
             };
             new_pane(&cli.session, &socket, req).await
         }
         Cmd::Ls => list(&socket).await,
+        Cmd::Send {
+            pane,
+            text,
+            no_enter,
+        } => send(&socket, &pane, &text, !no_enter).await,
         Cmd::Hook { event, .. } => {
             hook::run(&event).await;
             Ok(())
@@ -298,6 +320,50 @@ async fn list(socket: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Resolves a pane id or an exact, unique name.
+fn find_pane(panes: &[PaneInfo], target: &str) -> Result<PaneId> {
+    if let Ok(n) = target.parse::<u32>() {
+        return panes
+            .iter()
+            .find(|p| p.id.0 == n)
+            .map(|p| p.id)
+            .with_context(|| format!("no pane with id {n}"));
+    }
+    let mut matches = panes.iter().filter(|p| p.name == target);
+    match (matches.next(), matches.next()) {
+        (Some(p), None) => Ok(p.id),
+        (Some(_), Some(_)) => bail!("several panes named {target:?}; use the id"),
+        _ => bail!("no pane named {target:?}"),
+    }
+}
+
+/// Types `text` into a pane. Enter goes as a separate input after a short
+/// pause, so agent TUIs don't take it as part of a paste.
+async fn send(socket: &Path, target: &str, text: &str, enter: bool) -> Result<()> {
+    let (mut conn, welcome) = match connect(socket, ClientKind::Control).await {
+        Err(ClientError::NotRunning) => bail!("no server running"),
+        other => other?,
+    };
+    let pane = find_pane(&welcome.panes, target)?;
+    let input = |data: &[u8]| ClientMsg::Input {
+        pane,
+        data: data.to_vec(),
+    };
+    expect_ok(conn.request(&input(text.as_bytes())).await?)?;
+    if enter {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        expect_ok(conn.request(&input(b"\r")).await?)?;
+    }
+    Ok(())
+}
+
+fn expect_ok(reply: ServerMsg) -> Result<()> {
+    match reply {
+        ServerMsg::Error { message } => bail!(message),
+        _ => Ok(()),
+    }
+}
+
 async fn kill_server(socket: &Path) -> Result<()> {
     match connect(socket, ClientKind::Control).await {
         Ok((mut conn, _)) => {
@@ -357,6 +423,34 @@ fn forget_panes(state: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pane(id: u32, name: &str) -> PaneInfo {
+        PaneInfo {
+            id: PaneId(id),
+            name: name.to_owned(),
+            command: vec![],
+            cwd: None,
+            state: octo_protocol::AgentState::Idle,
+            title: None,
+            branch: None,
+            changes: None,
+            restored: false,
+        }
+    }
+
+    #[test]
+    fn find_pane_by_id_or_unique_name() {
+        let panes = [pane(1, "claude"), pane(2, "shell"), pane(3, "shell")];
+        assert_eq!(find_pane(&panes, "1").unwrap(), PaneId(1));
+        assert_eq!(find_pane(&panes, "claude").unwrap(), PaneId(1));
+        assert_eq!(find_pane(&panes, "3").unwrap(), PaneId(3));
+        let e = find_pane(&panes, "9").unwrap_err().to_string();
+        assert!(e.contains("no pane"), "{e}");
+        let e = find_pane(&panes, "nope").unwrap_err().to_string();
+        assert!(e.contains("no pane"), "{e}");
+        let e = find_pane(&panes, "shell").unwrap_err().to_string();
+        assert!(e.contains("several panes named"), "{e}");
+    }
 
     #[test]
     fn hooks_enabled_unless_explicitly_off() {
