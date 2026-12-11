@@ -35,7 +35,8 @@ reads files.
 - `crates/octo/src/config.rs` parses it. Profiles go into `EngineConfig` through
   `ServerConfig.profiles`; the prefix goes into `TuiOptions.prefix`. `octo-tui` and
   `octo-client` still don't depend on `octo-core`.
-- Keys: `prefix`, `notify_cmd`, `agent_hooks` and `[[profile]]` tables with `name`,
+- Keys: `prefix`, `notify_cmd`, `agent_hooks`, `mouse` (default `true`,
+  [ADR 0014](0014-mouse-support.md)) and `[[profile]]` tables with `name`,
   `command` (argv), `hooks` (`"none"` or `"claude"`) and `env`.
 - Profiles are added to the built-ins. A profile named like a built-in replaces it in
   place; new names go to the end of the menu. Profile `env` is applied before a

@@ -67,6 +67,66 @@ pub fn tile_areas(app: &App, main: Rect) -> Vec<(PaneId, Rect, Rect)> {
         .collect()
 }
 
+/// What is under a mouse position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Sidebar(PaneId),
+    Header(PaneId),
+    /// A pane's terminal area; `col`/`row` are relative to it.
+    Term {
+        pane: PaneId,
+        col: u16,
+        row: u16,
+    },
+    /// The diff view drawn over the focused pane.
+    Diff,
+    OverviewRow(usize),
+    /// Outside the overview list, while it is open.
+    OverviewOutside,
+}
+
+/// What `draw` put at (`col`, `row`) on a `screen`-sized frame, from the same
+/// layout helpers it uses.
+pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
+    let pos = ratatui::layout::Position::new(col, row);
+    if let Mode::Overview { .. } = app.mode {
+        let area = overview_area(screen, app.overview_order().len());
+        if !area.contains(pos) {
+            return Some(Target::OverviewOutside);
+        }
+        let inner = Block::bordered().inner(area);
+        return inner
+            .contains(pos)
+            .then(|| Target::OverviewRow(usize::from(row - inner.y)));
+    }
+    let areas = layout(screen, app.show_sidebar);
+    if let Some(sidebar) = areas.sidebar {
+        let inner = Block::default().borders(Borders::RIGHT).inner(sidebar);
+        if let Some((id, _)) = sidebar_rows(app, inner)
+            .into_iter()
+            .find(|(_, r)| r.contains(pos))
+        {
+            return Some(Target::Sidebar(id));
+        }
+    }
+    for (id, header, term) in tile_areas(app, areas.main) {
+        if header.contains(pos) {
+            return Some(Target::Header(id));
+        }
+        if term.contains(pos) {
+            if app.focused == Some(id) && app.diff.is_some() {
+                return Some(Target::Diff);
+            }
+            return Some(Target::Term {
+                pane: id,
+                col: col - term.x,
+                row: row - term.y,
+            });
+        }
+    }
+    None
+}
+
 fn state_glyph(state: AgentState, frame: usize) -> (&'static str, Color) {
     match state {
         AgentState::Starting => ("◌", Color::Blue),
@@ -126,49 +186,90 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(block, area);
 
     let width = usize::from(inner.width);
-    let items: Vec<ListItem> = app
-        .panes
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let (glyph, color) = state_glyph(p.info.state, app.frame);
-            let label = p.info.state.label();
-            let name_width = width.saturating_sub(6 + label.len());
-            let name = truncate(&display_name(&p.info), name_width);
-            let mut pad = name_width.saturating_sub(name.chars().count());
-            let stats = p
-                .info
-                .changes
-                .filter(|c| c.insertions > 0 || c.deletions > 0)
-                .map(|c| format!(" +{} −{}", c.insertions, c.deletions))
-                .filter(|s| s.chars().count() <= pad)
-                .unwrap_or_default();
-            pad -= stats.chars().count();
-            let mut lines = vec![Line::from(vec![
-                Span::raw(format!(" {} ", i + 1)).dark_gray(),
-                Span::styled(format!("{glyph} "), Style::default().fg(color)),
-                Span::raw(name),
-                Span::raw(stats).dark_gray(),
-                Span::raw(" ".repeat(pad + 1)),
-                Span::styled(label, Style::default().fg(color)),
-            ])];
-            if let Some(title) = &p.info.title {
-                lines.push(Line::from(
-                    Span::raw(format!("     {}", truncate(title, width.saturating_sub(5))))
-                        .dark_gray(),
-                ));
-            }
-            ListItem::new(lines)
-        })
-        .collect();
+    let focused = app.focused;
+    for (id, rect) in sidebar_rows(app, inner) {
+        let Some(i) = app.panes.iter().position(|p| p.info.id == id) else {
+            continue;
+        };
+        let mut para = Paragraph::new(sidebar_entry(app, i, width));
+        if focused == Some(id) {
+            para = para.style(
+                Style::default()
+                    .bg(Color::Indexed(236))
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+        f.render_widget(para, rect);
+    }
+}
 
-    let mut state = ListState::default().with_selected(app.focused_index());
-    let list = List::new(items).highlight_style(
-        Style::default()
-            .bg(Color::Indexed(236))
-            .add_modifier(Modifier::BOLD),
-    );
-    f.render_stateful_widget(list, inner, &mut state);
+/// Rows an entry takes in the sidebar: its line, plus one for the title.
+fn sidebar_entry_height(app: &App, i: usize) -> u16 {
+    if app.panes[i].info.title.is_some() {
+        2
+    } else {
+        1
+    }
+}
+
+/// Where each visible sidebar entry is drawn inside `inner`. The one source for
+/// both drawing and hit-testing. Scrolls just enough to keep the focused entry visible.
+fn sidebar_rows(app: &App, inner: Rect) -> Vec<(PaneId, Rect)> {
+    let heights: Vec<u16> = (0..app.panes.len())
+        .map(|i| sidebar_entry_height(app, i))
+        .collect();
+    let mut start = 0;
+    if let Some(sel) = app.focused_index() {
+        // Drop entries from the top until the focused one fits.
+        let mut used: u16 = heights[start..=sel].iter().sum();
+        while used > inner.height && start < sel {
+            used -= heights[start];
+            start += 1;
+        }
+    }
+    let mut rows = Vec::new();
+    let mut y = inner.y;
+    let bottom = inner.y.saturating_add(inner.height);
+    for i in start..app.panes.len() {
+        let h = heights[i].min(bottom.saturating_sub(y));
+        if h == 0 {
+            break;
+        }
+        rows.push((app.panes[i].info.id, Rect::new(inner.x, y, inner.width, h)));
+        y += h;
+    }
+    rows
+}
+
+fn sidebar_entry(app: &App, i: usize, width: usize) -> Vec<Line<'static>> {
+    let p = &app.panes[i];
+    let (glyph, color) = state_glyph(p.info.state, app.frame);
+    let label = p.info.state.label();
+    let name_width = width.saturating_sub(6 + label.len());
+    let name = truncate(&display_name(&p.info), name_width);
+    let mut pad = name_width.saturating_sub(name.chars().count());
+    let stats = p
+        .info
+        .changes
+        .filter(|c| c.insertions > 0 || c.deletions > 0)
+        .map(|c| format!(" +{} −{}", c.insertions, c.deletions))
+        .filter(|s| s.chars().count() <= pad)
+        .unwrap_or_default();
+    pad -= stats.chars().count();
+    let mut lines = vec![Line::from(vec![
+        Span::raw(format!(" {} ", i + 1)).dark_gray(),
+        Span::styled(format!("{glyph} "), Style::default().fg(color)),
+        Span::raw(name),
+        Span::raw(stats).dark_gray(),
+        Span::raw(" ".repeat(pad + 1)),
+        Span::styled(label, Style::default().fg(color)),
+    ])];
+    if let Some(title) = &p.info.title {
+        lines.push(Line::from(
+            Span::raw(format!("     {}", truncate(title, width.saturating_sub(5)))).dark_gray(),
+        ));
+    }
+    lines
 }
 
 fn draw_empty(f: &mut Frame, app: &App, main: Rect) {
@@ -463,22 +564,26 @@ fn draw_spawn_menu(f: &mut Frame, app: &App, selected: usize, worktree: bool) {
     f.render_stateful_widget(list, area, &mut state);
 }
 
-/// Every pane as one row: waiting ones first (oldest first), then the rest.
-fn draw_overview(f: &mut Frame, app: &App, selected: usize) {
-    let order = app.overview_order();
-    let screen = f.area();
+/// The overview overlay for `n` rows, centered on `screen`.
+fn overview_area(screen: Rect, n: usize) -> Rect {
     let width = (screen.width * 4 / 5).max(40).min(screen.width);
-    let height = u16::try_from(order.len())
+    let height = u16::try_from(n)
         .unwrap_or(u16::MAX)
         .saturating_add(2)
         .min(screen.height);
-    let area = Rect::new(
+    Rect::new(
         screen.x + screen.width.saturating_sub(width) / 2,
         screen.y + screen.height.saturating_sub(height) / 2,
         width,
         height,
     )
-    .intersection(screen);
+    .intersection(screen)
+}
+
+/// Every pane as one row: waiting ones first (oldest first), then the rest.
+fn draw_overview(f: &mut Frame, app: &App, selected: usize) {
+    let order = app.overview_order();
+    let area = overview_area(f.area(), order.len());
     let inner_width = usize::from(area.width.saturating_sub(2));
     let now = octo_protocol::now_ms();
 
@@ -565,6 +670,7 @@ mod tests {
             None,
             Prefix::default(),
             crate::app::LayoutOpts::default(),
+            true,
         );
         let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
         term.draw(|f| draw(f, &app)).unwrap();
@@ -606,6 +712,7 @@ mod tests {
             None,
             Prefix::default(),
             crate::app::LayoutOpts::default(),
+            true,
         )
     }
 
@@ -724,7 +831,57 @@ mod tests {
             None,
             Prefix::default(),
             crate::app::LayoutOpts::default(),
+            true,
         )
+    }
+
+    #[test]
+    fn hit_finds_sidebar_headers_and_terminals() {
+        let app = many(2);
+        let screen = Rect::new(0, 0, 120, 20);
+        // Sidebar: 30 wide, first entry on row 0 (no title), second on row 1.
+        assert_eq!(hit(&app, screen, 3, 0), Some(Target::Sidebar(PaneId(1))));
+        assert_eq!(hit(&app, screen, 3, 1), Some(Target::Sidebar(PaneId(2))));
+        assert_eq!(hit(&app, screen, 3, 5), None);
+        // Main is x 30..120: tiles of 45 columns.
+        assert_eq!(hit(&app, screen, 31, 0), Some(Target::Header(PaneId(1))));
+        assert_eq!(hit(&app, screen, 80, 0), Some(Target::Header(PaneId(2))));
+        assert_eq!(
+            hit(&app, screen, 80, 4),
+            Some(Target::Term {
+                pane: PaneId(2),
+                col: 5,
+                row: 3
+            })
+        );
+        // The status line is nothing.
+        assert_eq!(hit(&app, screen, 50, 19), None);
+    }
+
+    #[test]
+    fn hit_sidebar_rows_follow_two_line_entries() {
+        let mut app = many(2);
+        app.panes[0].info.title = Some("fixing".into());
+        let screen = Rect::new(0, 0, 120, 20);
+        assert_eq!(hit(&app, screen, 3, 1), Some(Target::Sidebar(PaneId(1))));
+        assert_eq!(hit(&app, screen, 3, 2), Some(Target::Sidebar(PaneId(2))));
+    }
+
+    #[test]
+    fn hit_in_overview_only_tests_the_overlay() {
+        let mut app = many(2);
+        app.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Overview { .. }));
+        let screen = Rect::new(0, 0, 120, 20);
+        let area = overview_area(screen, 2);
+        assert_eq!(
+            hit(&app, screen, area.x + 2, area.y + 2),
+            Some(Target::OverviewRow(1))
+        );
+        assert_eq!(hit(&app, screen, 0, 0), Some(Target::OverviewOutside));
+        // The border belongs to the list but is no row.
+        assert_eq!(hit(&app, screen, area.x, area.y), None);
     }
 
     #[test]

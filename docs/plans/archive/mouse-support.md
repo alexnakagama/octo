@@ -1,3 +1,4 @@
+Status: done 2026-12-11
 # Mouse support
 **Goal:** Use the mouse everywhere in the TUI: click to focus a tile or sidebar entry,
 wheel to scroll back, click rows in the waiting list, click a header to zoom, and pass

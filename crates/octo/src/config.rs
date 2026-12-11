@@ -10,14 +10,29 @@ use octo_tui::{LayoutOpts, Prefix};
 use serde::Deserialize;
 
 /// What the config file sets. Anything it leaves out keeps its default.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Config {
     pub prefix: Prefix,
     pub layout: LayoutOpts,
     pub notify_cmd: Option<String>,
     pub agent_hooks: Option<bool>,
+    /// Capture the mouse for the whole session (default on).
+    pub mouse: bool,
     /// Profiles to merge into the built-ins.
     pub profiles: Vec<AgentProfile>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            prefix: Prefix::default(),
+            layout: LayoutOpts::default(),
+            notify_cmd: None,
+            agent_hooks: None,
+            mouse: true,
+            profiles: Vec::new(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -28,6 +43,7 @@ struct RawConfig {
     max_tiles: Option<i64>,
     notify_cmd: Option<String>,
     agent_hooks: Option<bool>,
+    mouse: Option<bool>,
     #[serde(default, rename = "profile")]
     profiles: Vec<RawProfile>,
 }
@@ -127,6 +143,7 @@ fn parse(text: &str) -> Result<Config> {
         layout,
         notify_cmd: raw.notify_cmd,
         agent_hooks: raw.agent_hooks,
+        mouse: raw.mouse.unwrap_or(true),
         profiles,
     })
 }
@@ -148,6 +165,7 @@ mod tests {
         assert_eq!(config.layout.max_tiles, 4);
         assert_eq!(config.notify_cmd, None);
         assert_eq!(config.agent_hooks, None);
+        assert!(config.mouse);
         assert!(config.profiles.is_empty());
     }
 
@@ -158,6 +176,7 @@ mod tests {
             prefix = "C-a"
             notify_cmd = "notify-send"
             agent_hooks = false
+            mouse = false
             layout = "zoomed"
             max_tiles = 6
 
@@ -177,6 +196,7 @@ mod tests {
         assert_eq!(config.prefix.to_string(), "Ctrl-A");
         assert_eq!(config.notify_cmd.as_deref(), Some("notify-send"));
         assert_eq!(config.agent_hooks, Some(false));
+        assert!(!config.mouse);
         assert!(config.layout.zoomed);
         assert_eq!(config.layout.max_tiles, 6);
         let [claude, aider] = config.profiles.as_slice() else {

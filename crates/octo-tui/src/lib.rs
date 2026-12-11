@@ -20,7 +20,7 @@ use std::time::Duration;
 use octo_client::{Connection, Welcome};
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyEventKind, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+    Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
@@ -34,8 +34,6 @@ use crate::app::{Action, App};
 const TICK: Duration = Duration::from_millis(100);
 /// Max server messages applied before redrawing, so floods don't starve input.
 const MAX_BATCH: usize = 512;
-/// Rows scrolled per mouse wheel notch.
-const WHEEL_LINES: isize = 3;
 
 pub struct TuiOptions {
     /// Working directory for agents started from this client.
@@ -46,6 +44,8 @@ pub struct TuiOptions {
     pub prefix: Prefix,
     /// How panes are arranged.
     pub layout: LayoutOpts,
+    /// Capture the mouse for the whole session.
+    pub mouse: bool,
 }
 
 /// Why the TUI stopped.
@@ -77,6 +77,9 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
     let keyboard_enhanced = supports_keyboard_enhancement().unwrap_or(false);
     let _guard = TerminalGuard { keyboard_enhanced };
     execute!(io::stdout(), EnableBracketedPaste)?;
+    if opts.mouse {
+        execute!(io::stdout(), EnableMouseCapture)?;
+    }
     if keyboard_enhanced {
         // Lets us tell Shift+Enter from Enter, among others.
         execute!(
@@ -107,7 +110,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
         }
     });
 
-    let mut app = App::new(welcome, opts.cwd, opts.prefix, opts.layout);
+    let mut app = App::new(welcome, opts.cwd, opts.prefix, opts.layout, opts.mouse);
     let mut tick = tokio::time::interval(TICK);
     let exit = 'main: loop {
         let size = terminal.size()?;
@@ -132,11 +135,11 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
                     actions.extend(app.on_key(key));
                 }
                 Some(Event::Paste(text)) => actions.extend(app.on_paste(text)),
-                Some(Event::Mouse(mouse)) => match mouse.kind {
-                    MouseEventKind::ScrollUp => actions.extend(app.on_scroll(WHEEL_LINES)),
-                    MouseEventKind::ScrollDown => actions.extend(app.on_scroll(-WHEEL_LINES)),
-                    _ => {}
-                },
+                Some(Event::Mouse(mouse)) => {
+                    let screen = Rect::new(0, 0, size.width, size.height);
+                    let target = view::hit(&app, screen, mouse.column, mouse.row);
+                    actions.extend(app.on_mouse(mouse, target));
+                }
                 Some(_) => {}
                 None => break 'main Exit::Detached,
             },

@@ -1,6 +1,9 @@
 //! Encodes key presses as the bytes a terminal would send to a program.
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use vt100::{MouseProtocolEncoding, MouseProtocolMode};
 
 /// xterm modifier parameter: 1 + shift(1) + alt(2) + ctrl(4).
 fn modifier_param(m: KeyModifiers) -> u8 {
@@ -98,6 +101,72 @@ pub fn encode(key: KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Bytes for a mouse event at (`col`, `row`), zero-based inside the pane's
+/// terminal area, as the pane's program asked to receive it. `None` if the mode
+/// doesn't report this kind of event, or the position doesn't fit the encoding.
+pub fn encode_mouse(
+    ev: &MouseEvent,
+    col: u16,
+    row: u16,
+    mode: MouseProtocolMode,
+    enc: MouseProtocolEncoding,
+) -> Option<Vec<u8>> {
+    let button = |b: MouseButton| match b {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    };
+    let reports = |release: bool, motion: bool| match mode {
+        MouseProtocolMode::None => false,
+        MouseProtocolMode::Press => !release && !motion,
+        MouseProtocolMode::PressRelease => !motion,
+        MouseProtocolMode::ButtonMotion | MouseProtocolMode::AnyMotion => true,
+    };
+    // (button code, is a release)
+    let (code, release) = match ev.kind {
+        MouseEventKind::Down(b) if reports(false, false) => (button(b), false),
+        MouseEventKind::Up(b) if reports(true, false) => (button(b), true),
+        MouseEventKind::Drag(b) if reports(false, true) => (button(b) + 32, false),
+        MouseEventKind::Moved if mode == MouseProtocolMode::AnyMotion => (3 + 32, false),
+        MouseEventKind::ScrollUp if reports(false, false) => (64, false),
+        MouseEventKind::ScrollDown if reports(false, false) => (65, false),
+        MouseEventKind::ScrollLeft if reports(false, false) => (66, false),
+        MouseEventKind::ScrollRight if reports(false, false) => (67, false),
+        _ => return None,
+    };
+    let mods = ev.modifiers;
+    let code = code
+        + 4 * u8::from(mods.contains(KeyModifiers::SHIFT))
+        + 8 * u8::from(mods.contains(KeyModifiers::ALT))
+        + 16 * u8::from(mods.contains(KeyModifiers::CONTROL));
+    let (x, y) = (u32::from(col) + 1, u32::from(row) + 1);
+    match enc {
+        MouseProtocolEncoding::Sgr => {
+            let end = if release { 'm' } else { 'M' };
+            Some(format!("\x1b[<{code};{x};{y}{end}").into_bytes())
+        }
+        MouseProtocolEncoding::Default | MouseProtocolEncoding::Utf8 => {
+            // Releases carry no button here.
+            let code = if release { (code & !3) | 3 } else { code };
+            let mut out = b"\x1b[M".to_vec();
+            let mut push = |v: u32| -> Option<()> {
+                let v = v + 32;
+                if enc == MouseProtocolEncoding::Utf8 {
+                    let mut buf = [0; 4];
+                    out.extend_from_slice(char::from_u32(v)?.encode_utf8(&mut buf).as_bytes());
+                } else {
+                    out.push(u8::try_from(v).ok()?);
+                }
+                Some(())
+            };
+            push(u32::from(code))?;
+            push(x)?;
+            push(y)?;
+            Some(out)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +206,96 @@ mod tests {
             b"\x1bOA"
         );
         assert_eq!(enc(KeyCode::Left, KeyModifiers::CONTROL), b"\x1b[1;5D");
+    }
+
+    fn mouse(kind: MouseEventKind, mods: KeyModifiers) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: mods,
+        }
+    }
+
+    fn encode_mouse_with(
+        kind: MouseEventKind,
+        mode: MouseProtocolMode,
+        enc: MouseProtocolEncoding,
+    ) -> Option<Vec<u8>> {
+        encode_mouse(&mouse(kind, KeyModifiers::NONE), 4, 9, mode, enc)
+    }
+
+    #[test]
+    fn encode_mouse_sgr_press_and_release() {
+        use MouseProtocolEncoding::Sgr;
+        use MouseProtocolMode::PressRelease;
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let up = MouseEventKind::Up(MouseButton::Left);
+        assert_eq!(
+            encode_mouse_with(down, PressRelease, Sgr).unwrap(),
+            b"\x1b[<0;5;10M"
+        );
+        assert_eq!(
+            encode_mouse_with(up, PressRelease, Sgr).unwrap(),
+            b"\x1b[<0;5;10m"
+        );
+        assert_eq!(
+            encode_mouse_with(MouseEventKind::ScrollUp, PressRelease, Sgr).unwrap(),
+            b"\x1b[<64;5;10M"
+        );
+    }
+
+    #[test]
+    fn encode_mouse_respects_the_mode() {
+        use MouseProtocolEncoding::Sgr;
+        use MouseProtocolMode::*;
+        let down = MouseEventKind::Down(MouseButton::Right);
+        let up = MouseEventKind::Up(MouseButton::Right);
+        let drag = MouseEventKind::Drag(MouseButton::Left);
+        assert_eq!(encode_mouse_with(down, None, Sgr), Option::None);
+        assert!(encode_mouse_with(down, Press, Sgr).is_some());
+        assert_eq!(encode_mouse_with(up, Press, Sgr), Option::None);
+        assert_eq!(encode_mouse_with(drag, PressRelease, Sgr), Option::None);
+        assert_eq!(
+            encode_mouse_with(drag, ButtonMotion, Sgr).unwrap(),
+            b"\x1b[<32;5;10M"
+        );
+        assert_eq!(
+            encode_mouse_with(MouseEventKind::Moved, ButtonMotion, Sgr),
+            Option::None
+        );
+        assert_eq!(
+            encode_mouse_with(MouseEventKind::Moved, AnyMotion, Sgr).unwrap(),
+            b"\x1b[<35;5;10M"
+        );
+    }
+
+    #[test]
+    fn encode_mouse_modifiers_and_default_encoding() {
+        use MouseProtocolEncoding::{Default, Sgr};
+        use MouseProtocolMode::PressRelease;
+        let mods = KeyModifiers::SHIFT | KeyModifiers::CONTROL;
+        let ev = mouse(MouseEventKind::Down(MouseButton::Middle), mods);
+        assert_eq!(
+            encode_mouse(&ev, 0, 0, PressRelease, Sgr).unwrap(),
+            b"\x1b[<21;1;1M"
+        );
+        let down = MouseEventKind::Down(MouseButton::Left);
+        assert_eq!(
+            encode_mouse_with(down, PressRelease, Default).unwrap(),
+            [0x1b, b'[', b'M', 32, 32 + 5, 32 + 10]
+        );
+        let up = MouseEventKind::Up(MouseButton::Left);
+        assert_eq!(
+            encode_mouse_with(up, PressRelease, Default).unwrap(),
+            [0x1b, b'[', b'M', 35, 32 + 5, 32 + 10]
+        );
+        // Column 223 (1-based 224) doesn't fit in a byte.
+        let ev = mouse(down, KeyModifiers::NONE);
+        assert!(encode_mouse(&ev, 222, 0, PressRelease, Default).is_some());
+        assert_eq!(
+            encode_mouse(&ev, 223, 0, PressRelease, Default),
+            Option::None
+        );
     }
 }

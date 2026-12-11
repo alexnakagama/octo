@@ -126,8 +126,9 @@ running until the state matches or the pane goes away
 - Scrollback is capped at 2000 rows per pane and isn't replayed by a snapshot taken
   while the pane is on the alternate screen
   ([ADR 0002](decisions/0002-screen-sync.md#scrollback)).
-- Layouts are an automatic grid (no manual splits, no mouse focus); scroll and diff
-  apply to the focused tile only.
+- Layouts are an automatic grid (no manual splits, no drag-to-resize); scroll and diff
+  apply to the focused tile only. Mouse: click/wheel/passthrough
+  ([ADR 0014](decisions/0014-mouse-support.md)).
 - A restored pane starts with an empty screen, and only Claude resumes its
   conversation ([ADR 0008](decisions/0008-session-restore.md)).
 - Diff, merge and discard run git synchronously, stalling the client that asked.

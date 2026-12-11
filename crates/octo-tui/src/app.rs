@@ -6,15 +6,20 @@ use std::time::{Duration, Instant};
 
 use octo_client::Welcome;
 use octo_protocol::{ClientMsg, PaneId, PaneInfo, PaneSize, ServerMsg, Size, SpawnRequest};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 use crate::keys;
 use crate::mirror::PaneMirror;
+use crate::view::Target;
 
 /// How long transient status messages stay visible.
 const FLASH_FOR: Duration = Duration::from_secs(4);
 /// Minimum gap between notifications for one pane; state heuristics can flap.
 const NOTIFY_COOLDOWN: Duration = Duration::from_secs(10);
+/// Lines scrolled per wheel notch.
+const WHEEL_LINES: isize = 3;
 
 /// The key that starts an octo command. The default is Ctrl-Space, chosen
 /// because agent CLIs rarely bind it (Ctrl-B and Ctrl-O are used by Claude
@@ -197,10 +202,18 @@ pub struct App {
     /// When each pane last raised a notification.
     notified: HashMap<PaneId, Instant>,
     cwd: Option<String>,
+    /// Mouse capture is on for the whole session.
+    pub mouse: bool,
 }
 
 impl App {
-    pub fn new(welcome: Welcome, cwd: Option<String>, prefix: Prefix, layout: LayoutOpts) -> Self {
+    pub fn new(
+        welcome: Welcome,
+        cwd: Option<String>,
+        prefix: Prefix,
+        layout: LayoutOpts,
+        mouse: bool,
+    ) -> Self {
         let panes: Vec<PaneEntry> = welcome
             .panes
             .into_iter()
@@ -235,6 +248,7 @@ impl App {
             queued: Vec::new(),
             notified: HashMap::new(),
             cwd,
+            mouse,
         }
     }
 
@@ -616,6 +630,147 @@ impl App {
         }
     }
 
+    /// Handles a mouse event already resolved to a [`Target`] by `view::hit`.
+    /// Left presses focus tiles, toggle zoom and pick overview rows.
+    pub fn on_mouse(&mut self, ev: MouseEvent, target: Option<Target>) -> Vec<Action> {
+        if let Some(actions) = self.on_wheel_or_passthrough(&ev, target) {
+            return actions;
+        }
+        if ev.kind != MouseEventKind::Down(MouseButton::Left) {
+            return Vec::new();
+        }
+        if matches!(self.mode, Mode::Overview { .. }) {
+            match target {
+                Some(Target::OverviewRow(i)) => {
+                    if let Some(&id) = self.overview_order().get(i) {
+                        self.focused = Some(id);
+                    }
+                    self.mode = Mode::Normal;
+                }
+                Some(Target::OverviewOutside) => self.mode = Mode::Normal,
+                _ => {}
+            }
+            return Vec::new();
+        }
+        if !matches!(self.mode, Mode::Normal | Mode::Scroll | Mode::Diff) {
+            return Vec::new();
+        }
+        match target {
+            Some(Target::Header(id)) if self.focused == Some(id) => {
+                self.zoomed = !self.zoomed;
+                Vec::new()
+            }
+            Some(Target::Sidebar(id) | Target::Header(id) | Target::Term { pane: id, .. })
+                if self.focused != Some(id) =>
+            {
+                let actions = if self.mode == Mode::Scroll {
+                    self.leave_scroll()
+                } else {
+                    Vec::new()
+                };
+                self.focus_new(id);
+                actions
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Wheel events and events for a program that asked for the mouse.
+    /// `None` means the event is neither and the caller should go on.
+    fn on_wheel_or_passthrough(
+        &mut self,
+        ev: &MouseEvent,
+        target: Option<Target>,
+    ) -> Option<Vec<Action>> {
+        let dir: isize = match ev.kind {
+            MouseEventKind::ScrollUp => 1,
+            MouseEventKind::ScrollDown => -1,
+            _ => 0,
+        };
+        // Overview: the wheel moves the selection.
+        if let Mode::Overview { selected } = self.mode {
+            if dir != 0 {
+                let last = self.overview_order().len().saturating_sub(1);
+                self.mode = Mode::Overview {
+                    selected: selected.saturating_add_signed(-dir).min(last),
+                };
+            }
+            return (dir != 0).then(Vec::new);
+        }
+        // Diff view: the wheel scrolls the diff.
+        if self.mode == Mode::Diff {
+            if dir != 0 {
+                let page = usize::from(self.focused_size().rows.max(1));
+                if let Some(diff) = self.diff.as_mut() {
+                    let last = diff.lines.len().saturating_sub(page);
+                    let step = WHEEL_LINES.unsigned_abs();
+                    diff.offset = if dir > 0 {
+                        diff.offset.saturating_sub(step)
+                    } else {
+                        diff.offset + step
+                    }
+                    .min(last);
+                }
+                return Some(Vec::new());
+            }
+            return None;
+        }
+        if !matches!(self.mode, Mode::Normal | Mode::Scroll) {
+            return None;
+        }
+        // Passthrough to a program that asked for mouse events.
+        if self.mode == Mode::Normal
+            && let Some(Target::Term { pane, col, row }) = target
+            && self.focused == Some(pane)
+            && let Some(entry) = self.focused_entry()
+        {
+            let screen = entry.mirror.screen();
+            let mode = screen.mouse_protocol_mode();
+            if mode != vt100::MouseProtocolMode::None {
+                let data = keys::encode_mouse(ev, col, row, mode, screen.mouse_protocol_encoding());
+                return Some(data.map_or_else(Vec::new, |data| {
+                    vec![Action::Send(ClientMsg::Input { pane, data })]
+                }));
+            }
+        }
+        if dir == 0 {
+            return None;
+        }
+        let pane = match target {
+            Some(Target::Sidebar(id) | Target::Header(id) | Target::Term { pane: id, .. }) => id,
+            _ => return Some(Vec::new()),
+        };
+        let mut actions = Vec::new();
+        if self.focused != Some(pane) {
+            if self.mode == Mode::Scroll {
+                actions = self.leave_scroll();
+            }
+            self.focus_new(pane);
+        }
+        if dir > 0 {
+            if self.mode != Mode::Scroll {
+                self.mode = Mode::Scroll;
+                if !self.mouse {
+                    actions.push(Action::SetMouseCapture(true));
+                }
+            }
+            if let Some(mirror) = self.focused_mirror_mut() {
+                mirror.scroll_by(WHEEL_LINES);
+            }
+        } else if self.mode == Mode::Scroll {
+            if let Some(mirror) = self.focused_mirror_mut() {
+                mirror.scroll_by(-WHEEL_LINES);
+            }
+            if self
+                .focused_mirror_mut()
+                .is_some_and(|m| m.scroll_offset() == 0)
+            {
+                actions.extend(self.leave_scroll());
+            }
+        }
+        Some(actions)
+    }
+
     /// Scrolls the focused pane by `lines` (positive is older). Does nothing
     /// outside scroll mode.
     pub fn on_scroll(&mut self, lines: isize) -> Vec<Action> {
@@ -638,7 +793,11 @@ impl App {
         if let Some(mirror) = self.focused_mirror_mut() {
             mirror.scroll_to(0);
         }
-        vec![Action::SetMouseCapture(false)]
+        if self.mouse {
+            Vec::new()
+        } else {
+            vec![Action::SetMouseCapture(false)]
+        }
     }
 
     fn on_key_scroll(&mut self, key: KeyEvent) -> Vec<Action> {
@@ -782,7 +941,11 @@ impl App {
             KeyCode::Char('[') => {
                 if self.focused.is_some() {
                     self.mode = Mode::Scroll;
-                    return vec![Action::SetMouseCapture(true)];
+                    return if self.mouse {
+                        Vec::new()
+                    } else {
+                        vec![Action::SetMouseCapture(true)]
+                    };
                 }
             }
             KeyCode::Char('x') => {
@@ -884,6 +1047,7 @@ mod tests {
             Some("/repo".into()),
             Prefix::default(),
             LayoutOpts::default(),
+            false,
         )
     }
 
@@ -1326,6 +1490,157 @@ mod tests {
         a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
         assert_eq!(a.mode, Mode::Normal);
         assert_eq!(a.take_actions(), vec![Action::SetMouseCapture(false)]);
+    }
+
+    fn click() -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn two() -> App {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.focused = Some(PaneId(1));
+        a
+    }
+
+    #[test]
+    fn mouse_click_focuses_other_pane_and_header_toggles_zoom() {
+        let mut a = two();
+        a.on_mouse(click(), Some(Target::Sidebar(PaneId(2))));
+        assert_eq!(a.focused, Some(PaneId(2)));
+        a.on_mouse(click(), Some(Target::Header(PaneId(1))));
+        assert_eq!(a.focused, Some(PaneId(1)));
+        assert!(!a.zoomed);
+        a.on_mouse(click(), Some(Target::Header(PaneId(1))));
+        assert!(a.zoomed);
+    }
+
+    #[test]
+    fn mouse_click_leaves_scroll_mode_on_focus_change() {
+        let mut a = scrolling();
+        a.on_scroll(3);
+        let id = a.panes[0].info.id;
+        let other = PaneId(id.0 + 100);
+        a.panes.push(PaneEntry {
+            info: info(other.0, AgentState::Idle),
+            mirror: PaneMirror::new(Size { rows: 3, cols: 40 }),
+        });
+        let actions = a.on_mouse(
+            click(),
+            Some(Target::Term {
+                pane: other,
+                col: 0,
+                row: 0,
+            }),
+        );
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.focused, Some(other));
+        assert_eq!(actions, vec![Action::SetMouseCapture(false)]);
+    }
+
+    #[test]
+    fn mouse_overview_rows_and_outside() {
+        let mut a = two();
+        a.mode = Mode::Overview { selected: 0 };
+        a.on_mouse(click(), Some(Target::OverviewRow(1)));
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.focused, Some(PaneId(2)));
+        a.mode = Mode::Overview { selected: 0 };
+        a.on_mouse(click(), Some(Target::OverviewOutside));
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.focused, Some(PaneId(2)));
+    }
+
+    #[test]
+    fn mouse_ignored_in_prefix_mode() {
+        let mut a = two();
+        a.mode = Mode::Prefix;
+        a.on_mouse(click(), Some(Target::Sidebar(PaneId(2))));
+        assert_eq!(a.focused, Some(PaneId(1)));
+        assert_eq!(a.mode, Mode::Prefix);
+    }
+
+    fn wheel(kind: MouseEventKind) -> MouseEvent {
+        MouseEvent { kind, ..click() }
+    }
+
+    fn term(pane: u32) -> Option<Target> {
+        Some(Target::Term {
+            pane: PaneId(pane),
+            col: 2,
+            row: 1,
+        })
+    }
+
+    #[test]
+    fn mouse_wheel_enters_scroll_and_leaves_at_bottom() {
+        let mut a = scrolling();
+        a.on_key(press(KeyCode::Esc));
+        a.mouse = true;
+        assert_eq!(a.mode, Mode::Normal);
+        let up = wheel(MouseEventKind::ScrollUp);
+        assert!(a.on_mouse(up, term(1)).is_empty());
+        assert_eq!(a.mode, Mode::Scroll);
+        assert_eq!(a.panes[0].mirror.scroll_offset(), 3);
+        let down = wheel(MouseEventKind::ScrollDown);
+        assert!(a.on_mouse(down, term(1)).is_empty());
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.panes[0].mirror.scroll_offset(), 0);
+    }
+
+    #[test]
+    fn mouse_wheel_without_capture_flag_asks_for_capture() {
+        let mut a = scrolling();
+        a.on_key(press(KeyCode::Esc));
+        let up = wheel(MouseEventKind::ScrollUp);
+        assert_eq!(a.on_mouse(up, term(1)), vec![Action::SetMouseCapture(true)]);
+    }
+
+    #[test]
+    fn mouse_passthrough_to_program_with_mouse_mode() {
+        let mut a = two();
+        a.on_server(ServerMsg::Snapshot {
+            pane: PaneId(1),
+            seq: 1,
+            size: Size { rows: 3, cols: 10 },
+            data: b"\x1b[?1000h\x1b[?1006h".to_vec(),
+        });
+        let actions = a.on_mouse(click(), term(1));
+        assert_eq!(
+            actions,
+            vec![Action::Send(ClientMsg::Input {
+                pane: PaneId(1),
+                data: b"\x1b[<0;3;2M".to_vec(),
+            })]
+        );
+        // A click on another pane only focuses it.
+        assert!(a.on_mouse(click(), term(2)).is_empty());
+        assert_eq!(a.focused, Some(PaneId(2)));
+    }
+
+    #[test]
+    fn mouse_wheel_moves_overview_selection_and_diff() {
+        let mut a = two();
+        a.mode = Mode::Overview { selected: 0 };
+        a.on_mouse(wheel(MouseEventKind::ScrollDown), None);
+        assert_eq!(a.mode, Mode::Overview { selected: 1 });
+        a.on_mouse(wheel(MouseEventKind::ScrollUp), None);
+        assert_eq!(a.mode, Mode::Overview { selected: 0 });
+        a.mode = Mode::Diff;
+        a.diff = Some(DiffView {
+            pane: PaneId(1),
+            lines: vec!["x".into(); 50],
+            offset: 0,
+            truncated: false,
+        });
+        a.on_mouse(wheel(MouseEventKind::ScrollDown), Some(Target::Diff));
+        assert_eq!(a.diff.as_ref().map(|d| d.offset), Some(3));
+        a.on_mouse(wheel(MouseEventKind::ScrollUp), Some(Target::Diff));
+        assert_eq!(a.diff.as_ref().map(|d| d.offset), Some(0));
     }
 
     #[test]

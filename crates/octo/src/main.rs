@@ -393,6 +393,7 @@ async fn attach(
         notify,
         prefix: config.prefix,
         layout: config.layout,
+        mouse: config.mouse,
     };
     let exit = octo_tui::run(conn, welcome, opts).await?;
     match exit {
