@@ -48,19 +48,7 @@ pub async fn connect(
     socket: &Path,
     kind: ClientKind,
 ) -> Result<(Connection, Welcome), ClientError> {
-    let stream = match UnixStream::connect(socket).await {
-        Ok(s) => s,
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            return Err(ClientError::NotRunning);
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let (rd, wr) = stream.into_split();
+    let (rd, wr) = open(socket).await?.into_split();
     let mut conn = Connection {
         reader: MsgReader(rd),
         writer: MsgWriter(wr),
@@ -86,6 +74,25 @@ pub async fn connect(
         ServerMsg::Error { message } => Err(ClientError::Rejected(message)),
         other => Err(ClientError::Protocol(format!("{other:?}"))),
     }
+}
+
+/// The process id of the server listening on `socket`, if the OS can tell.
+/// Needs no handshake, so it works whatever protocol the server speaks.
+pub async fn server_pid(socket: &Path) -> Result<Option<i32>, ClientError> {
+    Ok(open(socket).await?.peer_cred()?.pid())
+}
+
+async fn open(socket: &Path) -> Result<UnixStream, ClientError> {
+    UnixStream::connect(socket).await.map_err(|e| {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        ) {
+            ClientError::NotRunning
+        } else {
+            e.into()
+        }
+    })
 }
 
 /// Connects, calling `start` to launch the daemon if none is running.
@@ -152,5 +159,30 @@ pub struct MsgWriter(OwnedWriteHalf);
 impl MsgWriter {
     pub async fn send(&mut self, msg: &ClientMsg) -> Result<(), ClientError> {
         Ok(write_msg(&mut self.0, msg).await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::UnixListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn server_pid_is_the_listening_process() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("octo.sock");
+        assert!(matches!(
+            server_pid(&socket).await,
+            Err(ClientError::NotRunning)
+        ));
+
+        let _listener = UnixListener::bind(&socket)?;
+
+        assert_eq!(
+            server_pid(&socket).await?,
+            i32::try_from(std::process::id()).ok()
+        );
+        Ok(())
     }
 }

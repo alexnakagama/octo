@@ -17,7 +17,7 @@ octo-tui = { path = "crates/octo-tui" }
 
 anyhow = "1.0.105"
 clap = { version = "4.6", features = ["derive", "env"] }
-nix = { version = "0.32", features = ["user", "process"] }
+nix = { version = "0.32", features = ["user", "process", "signal"] }
 portable-pty = "0.9"
 postcard = { version = "1.2", features = ["use-std"] }
 ratatui = "0.30.2"

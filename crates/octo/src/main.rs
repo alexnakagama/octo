@@ -4,10 +4,13 @@ mod hook;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use octo_client::{ClientError, connect, connect_or_start};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use octo_client::{ClientError, connect, connect_or_start, server_pid};
 use octo_protocol::{ClientKind, ClientMsg, ENV_PANE_ID, ServerMsg, SpawnRequest, paths};
 use octo_tui::NotifyStyle;
 
@@ -229,14 +232,40 @@ async fn list(socket: &Path) -> Result<()> {
 }
 
 async fn kill_server(socket: &Path) -> Result<()> {
-    let mut conn = match connect(socket, ClientKind::Control).await {
+    match connect(socket, ClientKind::Control).await {
+        Ok((mut conn, _)) => {
+            conn.request(&ClientMsg::Shutdown).await?;
+        }
         Err(ClientError::NotRunning) => {
             println!("no server running");
             return Ok(());
         }
-        other => other?.0,
-    };
-    conn.request(&ClientMsg::Shutdown).await?;
+        // A server from another build won't take our messages.
+        Err(ClientError::Rejected(m)) if m.starts_with("protocol mismatch") => {
+            terminate_server(socket).await?;
+        }
+        Err(e) => return Err(e.into()),
+    }
     println!("server stopped");
+    Ok(())
+}
+
+/// Stops the server with SIGTERM, which it handles like `Shutdown`, and waits
+/// for it to stop listening.
+async fn terminate_server(socket: &Path) -> Result<()> {
+    let pid = server_pid(socket)
+        .await?
+        // 0 and negative ids would signal whole process groups.
+        .filter(|pid| *pid > 0)
+        .context("can't find the server's process id; stop it with `kill`")?;
+    kill(Pid::from_raw(pid), Signal::SIGTERM)
+        .with_context(|| format!("stopping the server (pid {pid})"))?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !matches!(server_pid(socket).await, Err(ClientError::NotRunning)) {
+        if Instant::now() > deadline {
+            bail!("the server (pid {pid}) is still running");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     Ok(())
 }

@@ -985,6 +985,7 @@ name = "octo-client"
 version = "0.1.0"
 dependencies = [
  "octo-protocol",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]

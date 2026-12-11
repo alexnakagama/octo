@@ -24,6 +24,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
   take it down), then runs the TUI. Detaching (Ctrl-Space d) leaves agents running.
 - Socket: `$XDG_RUNTIME_DIR/octo/<session>.sock` (fallback `/tmp/octo-<uid>/`),
   directory 0700, socket 0600. The daemon log is next to it: `<session>.log`.
+- A client and daemon with different `PROTOCOL_VERSION`s refuse each other.
+  `octo kill-server` still works then: it sends the daemon SIGTERM.
 
 ## Crates
 
