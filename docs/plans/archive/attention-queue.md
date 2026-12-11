@@ -1,8 +1,9 @@
+Status: done 2026-12-11
 # Attention queue
 **Goal:** With many agents, show how long each has been in its state and let you jump
 to the one that has waited longest: a `state_since` field, `Ctrl-Space a` ordered by
 wait time, an overview list (`Ctrl-Space o`), and an age column in `octo ls`.
-**ADR:** none yet (write 0013 at the end)
+**ADR:** [0013](../../decisions/0013-attention-queue.md)
 
 ## Decisions
 - `PaneInfo.state_since: u64`: Unix epoch **milliseconds**, set by the server whenever

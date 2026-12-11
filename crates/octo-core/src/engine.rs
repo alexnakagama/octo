@@ -356,6 +356,7 @@ impl Engine {
             branch: worktree.as_ref().map(|wt| wt.branch.clone()),
             changes: None,
             restored: restoring.is_some(),
+            state_since: octo_protocol::now_ms(),
         };
         let state = PaneState {
             emulator: Emulator::new(size),
@@ -940,6 +941,20 @@ mod tests {
         let id = engine.spawn(sh("sleep 5")).unwrap();
         engine.hook(id, HookEvent::Waiting, None).unwrap();
         assert_eq!(engine.panes()[0].state, AgentState::Waiting);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn hook_state_change_moves_state_since_forward() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        let started = engine.panes()[0].state_since;
+        assert!(started > 0);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        engine.hook(id, HookEvent::Waiting, None).unwrap();
+        let info = &engine.panes()[0];
+        assert_eq!(info.state, AgentState::Waiting);
+        assert!(info.state_since > started);
         engine.shutdown();
     }
 

@@ -13,7 +13,15 @@ pub use frame::{FrameError, MAX_FRAME_LEN, read_msg, write_msg};
 pub use messages::*;
 
 /// Bump on every incompatible change to the messages below.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
+
+/// The current wall-clock time in Unix epoch milliseconds, or 0 if the clock
+/// is before the epoch.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
 
 /// Environment variable holding the pane id, set in every pane's environment.
 pub const ENV_PANE_ID: &str = "OCTO_PANE_ID";

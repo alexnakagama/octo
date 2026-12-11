@@ -132,6 +132,10 @@ pub enum Mode {
     Scroll,
     /// Reading what the focused pane's agent changed, held in [`App::diff`].
     Diff,
+    /// Browsing every pane in [`App::overview_order`].
+    Overview {
+        selected: usize,
+    },
     /// Waiting for a `y` before doing something that can't be undone.
     Confirm(Pending),
 }
@@ -495,6 +499,52 @@ impl App {
             let next = pos.min(self.panes.len().saturating_sub(1));
             self.focused = self.panes.get(next).map(|p| p.info.id);
         }
+        if let Mode::Overview { selected } = self.mode {
+            let last = self.panes.len().saturating_sub(1);
+            self.mode = Mode::Overview {
+                selected: selected.min(last),
+            };
+        }
+    }
+
+    /// Overview rows: waiting panes by age, then the rest by id.
+    pub fn overview_order(&self) -> Vec<PaneId> {
+        let mut order = self.waiting_by_age();
+        let mut rest: Vec<PaneId> = self
+            .panes
+            .iter()
+            .map(|p| p.info.id)
+            .filter(|id| !order.contains(id))
+            .collect();
+        rest.sort();
+        order.extend(rest);
+        order
+    }
+
+    fn on_key_overview(&mut self, key: KeyEvent, selected: usize) -> Vec<Action> {
+        let order = self.overview_order();
+        let last = order.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.mode = Mode::Overview {
+                    selected: (selected + 1).min(last),
+                };
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.mode = Mode::Overview {
+                    selected: selected.saturating_sub(1).min(last),
+                };
+            }
+            KeyCode::Enter => {
+                if let Some(&id) = order.get(selected) {
+                    self.focused = Some(id);
+                }
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('o') => self.mode = Mode::Normal,
+            _ => {}
+        }
+        Vec::new()
     }
 
     fn focus_offset(&mut self, delta: isize) {
@@ -507,17 +557,30 @@ impl App {
         self.focused = Some(self.panes[next].info.id);
     }
 
-    /// Focuses the next pane (after the current one) that needs attention.
+    /// Panes that need attention, longest-waiting first (ties by id).
+    fn waiting_by_age(&self) -> Vec<PaneId> {
+        let mut v: Vec<_> = self
+            .panes
+            .iter()
+            .filter(|p| p.info.state.needs_attention())
+            .map(|p| (p.info.state_since, p.info.id))
+            .collect();
+        v.sort();
+        v.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Focuses the longest-waiting pane; from a waiting pane, the next one in that order.
     fn focus_next_waiting(&mut self) {
-        let len = self.panes.len();
-        let start = self.focused_index().map_or(0, |i| i + 1);
-        let found = (0..len)
-            .map(|k| (start + k) % len)
-            .find(|&i| self.panes[i].info.state.needs_attention());
-        match found {
-            Some(i) => self.focused = Some(self.panes[i].info.id),
-            None => self.set_flash("no agent is waiting"),
+        let list = self.waiting_by_age();
+        if list.is_empty() {
+            self.set_flash("no agent is waiting");
+            return;
         }
+        let next = self
+            .focused
+            .and_then(|f| list.iter().position(|&id| id == f))
+            .map_or(0, |i| (i + 1) % list.len());
+        self.focused = Some(list[next]);
     }
 
     pub fn on_paste(&mut self, text: String) -> Vec<Action> {
@@ -549,6 +612,7 @@ impl App {
             Mode::Scroll => self.on_key_scroll(key),
             Mode::Diff => self.on_key_diff(key),
             Mode::Confirm(pending) => self.on_key_confirm(key, pending),
+            Mode::Overview { selected } => self.on_key_overview(key, selected),
         }
     }
 
@@ -706,6 +770,13 @@ impl App {
                 }
             }
             KeyCode::Char('a') => self.focus_next_waiting(),
+            KeyCode::Char('o') => {
+                let selected = self
+                    .focused
+                    .and_then(|f| self.overview_order().iter().position(|&id| id == f))
+                    .unwrap_or(0);
+                self.mode = Mode::Overview { selected };
+            }
             KeyCode::Char('s') => self.show_sidebar = !self.show_sidebar,
             KeyCode::Char('z') => self.zoomed = !self.zoomed,
             KeyCode::Char('[') => {
@@ -799,6 +870,7 @@ mod tests {
             branch: None,
             changes: None,
             restored: false,
+            state_since: 0,
         }
     }
 
@@ -969,6 +1041,62 @@ mod tests {
         a.on_key(press(KeyCode::Char('a')));
         assert_eq!(a.focused, Some(PaneId(3)));
         assert_eq!(a.waiting_count(), 1);
+    }
+
+    #[test]
+    fn waiting_visits_oldest_first_and_wraps() {
+        let waiting = |id, since| {
+            let mut i = info(id, AgentState::Waiting);
+            i.state_since = since;
+            i
+        };
+        let mut a = app(vec![
+            info(1, AgentState::Working),
+            waiting(2, 300),
+            waiting(3, 100),
+            waiting(4, 200),
+        ]);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            a.on_key(prefix());
+            a.on_key(press(KeyCode::Char('a')));
+            seen.push(a.focused);
+        }
+        let ids = [3, 4, 2, 3].map(|n| Some(PaneId(n)));
+        assert_eq!(seen, ids);
+    }
+
+    #[test]
+    fn overview_moves_and_enter_focuses() {
+        let mut a = app(vec![
+            info(1, AgentState::Idle),
+            info(2, AgentState::Waiting),
+            info(3, AgentState::Idle),
+        ]);
+        assert_eq!(a.focused, Some(PaneId(1)));
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('o')));
+        // order: 2 (waiting), 1, 3; pane 1 is focused -> index 1
+        assert_eq!(a.mode, Mode::Overview { selected: 1 });
+        a.on_key(press(KeyCode::Char('j')));
+        a.on_key(press(KeyCode::Char('j')));
+        assert_eq!(a.mode, Mode::Overview { selected: 2 });
+        a.on_key(press(KeyCode::Enter));
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.focused, Some(PaneId(3)));
+    }
+
+    #[test]
+    fn overview_escape_keeps_focus_and_removal_clamps() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('o')));
+        a.on_key(press(KeyCode::Down));
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(2) });
+        assert_eq!(a.mode, Mode::Overview { selected: 0 });
+        a.on_key(press(KeyCode::Esc));
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.focused, Some(PaneId(1)));
     }
 
     #[test]

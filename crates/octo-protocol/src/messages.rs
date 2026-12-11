@@ -116,6 +116,8 @@ pub struct PaneInfo {
     pub changes: Option<DiffStat>,
     /// The pane was brought back from a previous daemon's saved state.
     pub restored: bool,
+    /// When `state` last changed, in Unix epoch milliseconds (see [`now_ms`](crate::now_ms)).
+    pub state_since: u64,
 }
 
 /// Request to start a new pane.

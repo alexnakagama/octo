@@ -1,6 +1,7 @@
 //! octo's interactive frontend. Talks to the daemon only through
 //! `octo-client`; renders pane mirrors with ratatui.
 
+mod age;
 mod app;
 mod grid;
 mod keys;
@@ -9,6 +10,7 @@ mod notify;
 mod view;
 mod widget;
 
+pub use age::age_label;
 pub use app::{LayoutOpts, Prefix};
 pub use notify::NotifyStyle;
 

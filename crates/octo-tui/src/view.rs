@@ -7,6 +7,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
+use crate::age::age_label;
 use crate::app::{App, DiffView, Mode, Pending};
 use crate::grid;
 use crate::widget::TermView;
@@ -101,6 +102,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_status(f, app, areas.status);
     if let Mode::Spawn { selected, worktree } = app.mode {
         draw_spawn_menu(f, app, selected, worktree);
+    }
+    if let Mode::Overview { selected } = app.mode {
+        draw_overview(f, app, selected);
     }
 }
 
@@ -311,7 +315,9 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 key("1-9"),
                 Span::raw(" focus  "),
                 key("a"),
-                Span::raw(" next waiting  "),
+                Span::raw(" oldest waiting  "),
+                key("o"),
+                Span::raw(" overview  "),
                 key("x"),
                 Span::raw(" close  "),
                 key("s"),
@@ -333,6 +339,15 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             Span::raw(" start  "),
             key("esc"),
             Span::raw(" cancel"),
+        ],
+        Mode::Overview { .. } => vec![
+            Span::raw(" "),
+            key("↑/↓"),
+            Span::raw(" choose  "),
+            key("enter"),
+            Span::raw(" focus  "),
+            key("esc"),
+            Span::raw(" close"),
         ],
         Mode::Scroll => {
             let (offset, len) = app.focused_entry().map_or((0, 0), |e| {
@@ -448,6 +463,65 @@ fn draw_spawn_menu(f: &mut Frame, app: &App, selected: usize, worktree: bool) {
     f.render_stateful_widget(list, area, &mut state);
 }
 
+/// Every pane as one row: waiting ones first (oldest first), then the rest.
+fn draw_overview(f: &mut Frame, app: &App, selected: usize) {
+    let order = app.overview_order();
+    let screen = f.area();
+    let width = (screen.width * 4 / 5).max(40).min(screen.width);
+    let height = u16::try_from(order.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(2)
+        .min(screen.height);
+    let area = Rect::new(
+        screen.x + screen.width.saturating_sub(width) / 2,
+        screen.y + screen.height.saturating_sub(height) / 2,
+        width,
+        height,
+    )
+    .intersection(screen);
+    let inner_width = usize::from(area.width.saturating_sub(2));
+    let now = octo_protocol::now_ms();
+
+    let items: Vec<ListItem> = order
+        .iter()
+        .filter_map(|id| app.panes.iter().find(|p| p.info.id == *id))
+        .map(|p| {
+            let (glyph, color) = state_glyph(p.info.state, app.frame);
+            let label = p.info.state.label();
+            let stats = p
+                .info
+                .changes
+                .filter(|c| c.insertions > 0 || c.deletions > 0)
+                .map(|c| format!("+{}/-{}", c.insertions, c.deletions))
+                .unwrap_or_default();
+            let head = format!(
+                " {:>2} {glyph} {:<14} {:<9} {:>4} {:>9}  ",
+                p.info.id.0,
+                truncate(&display_name(&p.info), 14),
+                label,
+                age_label(p.info.state_since, now),
+                stats,
+            );
+            let rest = inner_width.saturating_sub(head.chars().count());
+            let last = p.mirror.last_line().unwrap_or_default();
+            ListItem::new(Line::from(vec![
+                Span::styled(head, Style::default().fg(color)),
+                Span::raw(truncate(&last, rest)).dark_gray(),
+            ]))
+        })
+        .collect();
+    let list = List::new(items)
+        .block(
+            Block::bordered()
+                .title(" overview ")
+                .border_style(Style::default().fg(Color::Cyan)),
+        )
+        .highlight_style(Style::default().bg(Color::Indexed(236)).bold());
+    let mut state = ListState::default().with_selected(Some(selected));
+    f.render_widget(Clear, area);
+    f.render_stateful_widget(list, area, &mut state);
+}
+
 #[cfg(test)]
 mod tests {
     use octo_client::Welcome;
@@ -484,6 +558,7 @@ mod tests {
                     branch: None,
                     changes: None,
                     restored: false,
+                    state_since: 0,
                 }],
                 profiles: vec!["claude".into()],
             },
@@ -524,6 +599,7 @@ mod tests {
                         deletions: 3,
                     }),
                     restored: false,
+                    state_since: 0,
                 }],
                 profiles: vec!["claude".into()],
             },
@@ -564,6 +640,25 @@ mod tests {
         app.panes[0].info.restored = true;
         // Once in the sidebar, once in the pane header.
         assert_eq!(render(&app).matches("↻ claude").count(), 2);
+    }
+
+    #[test]
+    fn draws_the_overview() {
+        let mut app = worktree_app(AgentState::Waiting, 1);
+        app.on_server(ServerMsg::Output {
+            pane: PaneId(1),
+            seq: 1,
+            data: b"all tests green".to_vec(),
+        });
+        let mut info = app.panes[0].info.clone();
+        info.state_since = octo_protocol::now_ms() - 7_000;
+        app.on_server(ServerMsg::PaneUpdated(info));
+        command(&mut app, 'o');
+        let text = render(&app);
+        assert!(text.contains("overview"));
+        assert!(text.contains("waiting"));
+        assert!(text.contains("all tests green"));
+        assert!(text.contains("7s"));
     }
 
     #[test]
@@ -617,6 +712,7 @@ mod tests {
                 branch: None,
                 changes: None,
                 restored: false,
+                state_since: 0,
             })
             .collect();
         App::new(

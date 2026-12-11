@@ -167,6 +167,7 @@ mod tests {
             branch: None,
             changes: None,
             restored: false,
+            state_since: 0,
         }
     }
 

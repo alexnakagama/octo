@@ -65,11 +65,42 @@ impl PaneMirror {
     pub fn scrollback_len(&self) -> usize {
         self.parser.screen().scrollback_len()
     }
+
+    /// Last non-blank row of the live screen, trimmed. Ignores the scroll offset.
+    pub fn last_line(&self) -> Option<String> {
+        let live;
+        let screen = if self.scroll_offset() == 0 {
+            self.parser.screen()
+        } else {
+            let mut s = self.parser.screen().clone();
+            s.set_scrollback(0);
+            live = s;
+            &live
+        };
+        let (_, cols) = screen.size();
+        screen
+            .rows(0, cols.get())
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .last()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_line_is_last_non_blank_live_row() {
+        let mut m = PaneMirror::new(Size { rows: 3, cols: 10 });
+        assert_eq!(m.last_line(), None);
+        m.apply(1, b"one\r\ntwo\r\nthree\r\nfour  ");
+        m.scroll_to(1);
+        assert_eq!(m.last_line().as_deref(), Some("four"));
+        m.scroll_to(0);
+        m.apply(2, b"\x1b[2J");
+        assert_eq!(m.last_line(), None);
+    }
 
     #[test]
     fn snapshot_then_ordered_output() {

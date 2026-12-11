@@ -56,6 +56,7 @@ impl PaneState {
     pub fn refresh(&mut self, now: Instant) -> Option<PaneInfo> {
         let state = self.tracker.evaluate(now)?;
         self.info.state = state;
+        self.info.state_since = octo_protocol::now_ms();
         Some(self.info.clone())
     }
 }

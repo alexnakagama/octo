@@ -11,7 +11,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0009](decisions/0009-config-file.md) (config file),
 [0010](decisions/0010-initial-prompt.md) (initial prompt and `send`),
 [0011](decisions/0011-tiled-layouts.md) (tiled layouts),
-[0012](decisions/0012-scripting.md) (scripting: `wait`, `capture`).
+[0012](decisions/0012-scripting.md) (scripting: `wait`, `capture`),
+[0013](decisions/0013-attention-queue.md) (attention queue).
 
 ## Processes
 
@@ -84,7 +85,10 @@ the command line (`profile::hook_args`, unless `OCTO_AGENT_HOOKS` is off; see
 second. The client notifies you when an unfocused pane changes to waiting (bell and
 escape sequence, see [Notifications](agents.md#notifications)). While no client is
 attached, the daemon does it instead (`notify.rs`), by running a desktop notifier or
-`OCTO_NOTIFY_CMD` ([ADR 0007](decisions/0007-daemon-notifications.md)).
+`OCTO_NOTIFY_CMD` ([ADR 0007](decisions/0007-daemon-notifications.md)). Every state
+change stamps `PaneInfo.state_since` (Unix ms); `Ctrl-Space a` jumps to the
+longest-waiting pane, `Ctrl-Space o` lists all panes by wait, and `octo ls` shows the
+age ([ADR 0013](decisions/0013-attention-queue.md)).
 
 **Save and restore.** Before accepting connections, the daemon starts every saved
 pane again, reattaching its worktree and, for Claude, resuming the conversation

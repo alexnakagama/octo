@@ -497,13 +497,18 @@ async fn list(socket: &Path, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&welcome.panes)?);
         return Ok(());
     }
-    println!("{:<4} {:<16} {:<9} COMMAND", "ID", "NAME", "STATE");
+    println!(
+        "{:<4} {:<16} {:<9} {:<5} COMMAND",
+        "ID", "NAME", "STATE", "FOR"
+    );
+    let now = octo_protocol::now_ms();
     for p in welcome.panes {
         println!(
-            "{:<4} {:<16} {:<9} {}",
+            "{:<4} {:<16} {:<9} {:<5} {}",
             p.id,
             p.name,
             p.state.label(),
+            octo_tui::age_label(p.state_since, now),
             p.command.join(" ")
         );
     }
@@ -625,6 +630,7 @@ mod tests {
             branch: None,
             changes: None,
             restored: false,
+            state_since: 0,
         }
     }
 
