@@ -7,9 +7,9 @@ use std::num::NonZeroU16;
 
 use octo_protocol::Size;
 
-/// Rows of scrollback kept on the server. Clients keep their own; the server
-/// only needs the visible screen for snapshots and query answers.
-const SERVER_SCROLLBACK: usize = 0;
+/// Rows of scrollback kept on the server, replayed in snapshots so clients
+/// get their history back after attaching, resizing or resyncing.
+const SERVER_SCROLLBACK: usize = 2000;
 
 /// Signals produced while processing a chunk of output.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -119,10 +119,39 @@ impl Emulator {
         }
     }
 
-    /// Escape codes that reproduce the visible screen and input modes.
+    /// Escape codes that, fed to a fresh parser, reproduce the scrollback,
+    /// the visible screen and input modes.
     pub fn snapshot(&self) -> Vec<u8> {
-        self.parser.screen().state_formatted().into_bytes()
+        let screen = self.parser.screen();
+        let mut data = history_formatted(screen);
+        data.extend_from_slice(screen.state_formatted().as_bytes());
+        data
     }
+}
+
+/// Escape codes that fill a fresh parser's scrollback with `screen`'s history,
+/// oldest row first. Empty if there is no history.
+fn history_formatted(screen: &vt100::Screen) -> Vec<u8> {
+    let len = screen.scrollback_len();
+    let mut out = Vec::new();
+    if len == 0 {
+        return out;
+    }
+    let (rows, cols) = screen.size();
+    // vt100 only exposes history through the view, so scroll a copy.
+    let mut view = screen.clone();
+    for offset in (1..=len).rev() {
+        view.set_scrollback(offset);
+        if let Some(row) = view.rows_formatted(0, cols.get()).next() {
+            out.extend_from_slice(row.as_bytes());
+        }
+        out.extend_from_slice(b"\x1b[m\r\n");
+    }
+    // The newest rows are still on screen: scroll them into history too.
+    let on_screen = len.min(usize::from(rows.get() - 1));
+    out.extend_from_slice(format!("\x1b[{rows};1H").as_bytes());
+    out.resize(out.len() + on_screen, b'\n');
+    out
 }
 
 #[cfg(test)]
@@ -165,5 +194,57 @@ mod tests {
             copy.screen().cell(0, 0).map(|c| c.fgcolor()),
             Some(vt100::Color::Idx(1))
         );
+    }
+
+    /// Every history row (oldest first) with the color of its first cell.
+    fn history(screen: &vt100::Screen) -> Vec<(String, Option<vt100::Color>)> {
+        let mut view = screen.clone();
+        (1..=screen.scrollback_len())
+            .rev()
+            .map(|offset| {
+                view.set_scrollback(offset);
+                let text = view.rows(0, view.size().1.get()).next();
+                (
+                    text.unwrap_or_default(),
+                    view.cell(0, 0).map(|c| c.fgcolor()),
+                )
+            })
+            .collect()
+    }
+
+    fn assert_snapshot_replays_history(lines: usize) {
+        let mut e = Emulator::new(Size { rows: 4, cols: 10 });
+        for i in 1..=lines {
+            let end = if i == lines { "" } else { "\r\n" };
+            e.process(format!("\x1b[3{}mline {i}\x1b[m{end}", i % 7 + 1).as_bytes());
+        }
+        let mut copy = vt100::Parser::new(nz(4), nz(10), SERVER_SCROLLBACK);
+        copy.process(&e.snapshot());
+        let original = e.parser.screen();
+        assert_eq!(copy.screen().scrollback_len(), original.scrollback_len());
+        assert_eq!(history(copy.screen()), history(original));
+        assert_eq!(copy.screen().contents(), original.contents());
+        assert_eq!(copy.screen().cursor_position(), original.cursor_position());
+    }
+
+    #[test]
+    fn snapshot_replays_long_history() {
+        assert_snapshot_replays_history(50);
+    }
+
+    #[test]
+    fn snapshot_replays_history_shorter_than_the_screen() {
+        // 5 lines on 4 rows leaves a single row of history.
+        assert_snapshot_replays_history(5);
+        assert_snapshot_replays_history(6);
+    }
+
+    #[test]
+    fn snapshot_without_history_is_just_the_screen() {
+        for lines in [0, 2] {
+            assert_snapshot_replays_history(lines);
+        }
+        let e = Emulator::new(Size { rows: 4, cols: 10 });
+        assert!(history_formatted(e.parser.screen()).is_empty());
     }
 }

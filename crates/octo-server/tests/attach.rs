@@ -2,12 +2,14 @@
 
 #![allow(clippy::unwrap_used)] // test helpers outside #[test] fns
 
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use octo_client::{ClientError, Connection, connect};
 use octo_protocol::{
-    AgentState, ClientKind, ClientMsg, HookEvent, PROTOCOL_VERSION, PaneId, ServerMsg, SpawnRequest,
+    AgentState, ClientKind, ClientMsg, HookEvent, PROTOCOL_VERSION, PaneId, ServerMsg, Size,
+    SpawnRequest,
 };
 use octo_server::{ServerConfig, run};
 
@@ -105,6 +107,34 @@ async fn late_attach_gets_snapshot_of_existing_pane() {
     };
     assert_eq!(*p, pane);
     assert!(String::from_utf8_lossy(data).contains("early-output"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn late_attach_gets_scrollback() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let size = Size { rows: 5, cols: 20 };
+    assert_eq!(
+        ctl.request(&ClientMsg::Resize(size)).await.unwrap(),
+        ServerMsg::Ok
+    );
+    let ServerMsg::Spawned { .. } = ctl.request(&sh("seq 1 100; sleep 5")).await.unwrap() else {
+        panic!("expected Spawned")
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+    let msgs = recv_until(&mut attach, |m| matches!(m, ServerMsg::Snapshot { .. })).await;
+    let Some(ServerMsg::Snapshot { data, .. }) = msgs.last() else {
+        unreachable!()
+    };
+    let rows = NonZeroU16::new(size.rows).unwrap();
+    let cols = NonZeroU16::new(size.cols).unwrap();
+    let mut parser = vt100::Parser::new(rows, cols, 2000);
+    parser.process(data);
+    let screen = parser.screen_mut();
+    screen.set_scrollback(screen.scrollback_len());
+    assert_eq!(screen.rows(0, size.cols).next().as_deref(), Some("1"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

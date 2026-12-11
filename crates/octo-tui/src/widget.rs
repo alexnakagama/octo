@@ -96,4 +96,19 @@ mod tests {
         assert_eq!(buf[(2, 0)].symbol(), "!");
         assert_eq!(buf[(2, 0)].fg, Color::Reset);
     }
+
+    #[test]
+    fn renders_scrollback_rows_when_scrolled() {
+        let rows = NonZeroU16::new(2).unwrap();
+        let cols = NonZeroU16::new(6).unwrap();
+        let mut p = vt100::Parser::new(rows, cols, 10);
+        p.process(b"a\r\nb\r\nc\r\nd");
+        p.screen_mut().set_scrollback(2);
+        let area = Rect::new(0, 0, 6, 2);
+        let mut buf = Buffer::empty(area);
+        TermView::new(p.screen()).render(area, &mut buf);
+
+        assert_eq!(buf[(0, 0)].symbol(), "a");
+        assert_eq!(buf[(0, 1)].symbol(), "b");
+    }
 }

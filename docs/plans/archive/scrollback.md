@@ -1,3 +1,4 @@
+Status: done 2026-12-11
 # Scrollback and scroll mode
 **Goal:** Let the user scroll back through a pane's history (Ctrl-Space `[`), and keep that history across attach, resize and lag resync by having the daemon replay it in `Snapshot`.   **ADR:** extends [0002](../../decisions/0002-screen-sync.md)
 

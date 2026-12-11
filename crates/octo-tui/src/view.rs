@@ -193,6 +193,8 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             Span::raw(" close  "),
             key("s"),
             Span::raw(" sidebar  "),
+            key("["),
+            Span::raw(" scroll  "),
             key("d"),
             Span::raw(" detach"),
         ],
@@ -205,6 +207,26 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             key("esc"),
             Span::raw(" cancel"),
         ],
+        Mode::Scroll => {
+            let (offset, len) = app.focused_entry().map_or((0, 0), |e| {
+                (e.mirror.scroll_offset(), e.mirror.scrollback_len())
+            });
+            vec![
+                Span::styled(
+                    format!(" SCROLL +{offset}/{len} "),
+                    Style::default().bg(Color::Yellow).fg(Color::Black).bold(),
+                ),
+                Span::raw(" "),
+                key("↑↓"),
+                Span::raw(" "),
+                key("PgUp/PgDn"),
+                Span::raw(" "),
+                key("g/G"),
+                Span::raw("  "),
+                key("q"),
+                Span::raw(" exit"),
+            ]
+        }
         Mode::Normal => vec![
             Span::raw(" "),
             key("Ctrl-Space"),

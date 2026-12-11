@@ -22,6 +22,7 @@ pub fn is_prefix(key: &KeyEvent) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Send(ClientMsg),
+    SetMouseCapture(bool),
     Detach,
 }
 
@@ -34,6 +35,8 @@ pub enum Mode {
     Spawn {
         selected: usize,
     },
+    /// Looking through the focused pane's history; keys aren't forwarded.
+    Scroll,
 }
 
 pub struct PaneEntry {
@@ -52,6 +55,8 @@ pub struct App {
     pane_size: Option<Size>,
     /// Focus this pane as soon as it appears (we asked for it).
     pending_focus: Option<PaneId>,
+    /// Actions raised by server messages, drained by [`App::take_actions`].
+    queued: Vec<Action>,
     cwd: Option<String>,
 }
 
@@ -80,6 +85,7 @@ impl App {
             flash: None,
             pane_size: None,
             pending_focus: None,
+            queued: Vec::new(),
             cwd,
         }
     }
@@ -135,6 +141,12 @@ impl App {
         Some(Action::Send(ClientMsg::Resize(size)))
     }
 
+    /// Returns the actions raised since the last call by anything other than
+    /// input.
+    pub fn take_actions(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.queued)
+    }
+
     pub fn on_server(&mut self, msg: ServerMsg) {
         match msg {
             ServerMsg::Snapshot {
@@ -176,7 +188,7 @@ impl App {
             }
             ServerMsg::Spawned { pane } => {
                 if self.panes.iter().any(|p| p.info.id == pane) {
-                    self.focused = Some(pane);
+                    self.focus_new(pane);
                 } else {
                     self.pending_focus = Some(pane);
                 }
@@ -202,15 +214,28 @@ impl App {
             );
         }
         if self.focused.is_none() || self.pending_focus == Some(id) {
-            self.focused = Some(id);
+            self.focus_new(id);
             self.pending_focus = None;
         }
+    }
+
+    /// Moves focus because the server said so, which ends scroll mode.
+    fn focus_new(&mut self, id: PaneId) {
+        if self.mode == Mode::Scroll && self.focused != Some(id) {
+            let leave = self.leave_scroll();
+            self.queued.extend(leave);
+        }
+        self.focused = Some(id);
     }
 
     fn remove(&mut self, id: PaneId) {
         let Some(pos) = self.panes.iter().position(|p| p.info.id == id) else {
             return;
         };
+        if self.mode == Mode::Scroll && self.focused == Some(id) {
+            let leave = self.leave_scroll();
+            self.queued.extend(leave);
+        }
         self.panes.remove(pos);
         if self.focused == Some(id) {
             let next = pos.min(self.panes.len().saturating_sub(1));
@@ -267,7 +292,58 @@ impl App {
                 self.on_key_prefix(key)
             }
             Mode::Spawn { selected } => self.on_key_spawn(key, selected),
+            Mode::Scroll => self.on_key_scroll(key),
         }
+    }
+
+    /// Scrolls the focused pane by `lines` (positive is older). Does nothing
+    /// outside scroll mode.
+    pub fn on_scroll(&mut self, lines: isize) -> Vec<Action> {
+        if self.mode == Mode::Scroll
+            && let Some(mirror) = self.focused_mirror_mut()
+        {
+            mirror.scroll_by(lines);
+        }
+        Vec::new()
+    }
+
+    fn focused_mirror_mut(&mut self) -> Option<&mut PaneMirror> {
+        let id = self.focused?;
+        self.entry_mut(id).map(|e| &mut e.mirror)
+    }
+
+    /// Returns to the live screen and releases the mouse.
+    fn leave_scroll(&mut self) -> Vec<Action> {
+        self.mode = Mode::Normal;
+        if let Some(mirror) = self.focused_mirror_mut() {
+            mirror.scroll_to(0);
+        }
+        vec![Action::SetMouseCapture(false)]
+    }
+
+    fn on_key_scroll(&mut self, key: KeyEvent) -> Vec<Action> {
+        let page = self
+            .focused_entry()
+            .map_or(1, |e| e.mirror.screen().size().0.get() as isize);
+        match key.code {
+            KeyCode::PageUp => return self.on_scroll(page),
+            KeyCode::PageDown => return self.on_scroll(-page),
+            KeyCode::Up | KeyCode::Char('k') => return self.on_scroll(1),
+            KeyCode::Down | KeyCode::Char('j') => return self.on_scroll(-1),
+            KeyCode::Char('g') => {
+                if let Some(mirror) = self.focused_mirror_mut() {
+                    mirror.scroll_to(mirror.scrollback_len());
+                }
+            }
+            KeyCode::Char('G') => {
+                if let Some(mirror) = self.focused_mirror_mut() {
+                    mirror.scroll_to(0);
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') => return self.leave_scroll(),
+            _ => {}
+        }
+        Vec::new()
     }
 
     fn on_key_normal(&mut self, key: KeyEvent) -> Vec<Action> {
@@ -324,6 +400,12 @@ impl App {
             }
             KeyCode::Char('a') => self.focus_next_waiting(),
             KeyCode::Char('s') => self.show_sidebar = !self.show_sidebar,
+            KeyCode::Char('[') => {
+                if self.focused.is_some() {
+                    self.mode = Mode::Scroll;
+                    return vec![Action::SetMouseCapture(true)];
+                }
+            }
             KeyCode::Char('x') => {
                 if let Some(pane) = self.focused {
                     return vec![Action::Send(ClientMsg::Close { pane })];
@@ -496,5 +578,86 @@ mod tests {
         let s = Size { rows: 10, cols: 40 };
         assert!(a.set_pane_size(s).is_some());
         assert!(a.set_pane_size(s).is_none());
+    }
+
+    /// An app in scroll mode on pane 1, which has 3 rows and 7 of history.
+    fn scrolling() -> App {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.on_server(ServerMsg::Snapshot {
+            pane: PaneId(1),
+            seq: 1,
+            size: Size { rows: 3, cols: 10 },
+            data: b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n10".to_vec(),
+        });
+        a.on_key(prefix());
+        assert_eq!(
+            a.on_key(press(KeyCode::Char('['))),
+            vec![Action::SetMouseCapture(true)]
+        );
+        assert_eq!(a.mode, Mode::Scroll);
+        a
+    }
+
+    fn offset(a: &App) -> usize {
+        a.focused_entry().map_or(0, |e| e.mirror.scroll_offset())
+    }
+
+    #[test]
+    fn scroll_keys_move_the_view_without_sending_input() {
+        let mut a = scrolling();
+        for (code, expected) in [
+            (KeyCode::PageUp, 3),
+            (KeyCode::Up, 4),
+            (KeyCode::Char('k'), 5),
+            (KeyCode::Down, 4),
+            (KeyCode::Char('j'), 3),
+            (KeyCode::PageDown, 0),
+            (KeyCode::Char('g'), 7),
+            (KeyCode::Char('G'), 0),
+            (KeyCode::Char('x'), 0),
+            (KeyCode::Enter, 0),
+        ] {
+            assert!(a.on_key(press(code)).is_empty(), "{code:?}");
+            assert_eq!(offset(&a), expected, "{code:?}");
+        }
+        assert!(a.on_paste("text".into()).is_empty());
+        assert!(a.on_key(prefix()).is_empty());
+        assert_eq!(a.mode, Mode::Scroll);
+    }
+
+    #[test]
+    fn leaving_scroll_mode_snaps_to_live() {
+        for code in [KeyCode::Char('q'), KeyCode::Esc] {
+            let mut a = scrolling();
+            a.on_scroll(3);
+            assert_eq!(offset(&a), 3);
+            assert_eq!(a.on_key(press(code)), vec![Action::SetMouseCapture(false)]);
+            assert_eq!(a.mode, Mode::Normal);
+            assert_eq!(offset(&a), 0);
+            a.on_scroll(3);
+            assert_eq!(offset(&a), 0, "the wheel does nothing outside scroll mode");
+        }
+    }
+
+    #[test]
+    fn removing_the_focused_pane_leaves_scroll_mode() {
+        let mut a = scrolling();
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(2) });
+        assert_eq!(a.mode, Mode::Scroll);
+        assert!(a.take_actions().is_empty());
+
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.take_actions(), vec![Action::SetMouseCapture(false)]);
+    }
+
+    #[test]
+    fn focusing_a_spawned_pane_leaves_scroll_mode() {
+        let mut a = scrolling();
+        a.on_scroll(3);
+        a.on_server(ServerMsg::Spawned { pane: PaneId(2) });
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.take_actions(), vec![Action::SetMouseCapture(false)]);
+        assert_eq!(a.panes[0].mirror.scroll_offset(), 0);
     }
 }

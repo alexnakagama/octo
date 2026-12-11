@@ -26,10 +26,13 @@ impl PaneMirror {
     }
 
     /// Replaces the screen with a snapshot taken at `seq`.
+    /// The scroll position is kept, as far as the new history allows.
     pub fn reset(&mut self, size: Size, seq: u64, data: &[u8]) {
+        let offset = self.scroll_offset();
         *self = PaneMirror::new(size);
         self.parser.process(data);
         self.seq = seq;
+        self.scroll_to(offset);
     }
 
     /// Applies output in order; ignores anything at or before the current seq.
@@ -42,6 +45,25 @@ impl PaneMirror {
 
     pub fn screen(&self) -> &vt100::Screen {
         self.parser.screen()
+    }
+
+    /// Moves the view by `delta` rows; positive goes back in history.
+    pub fn scroll_by(&mut self, delta: isize) {
+        self.scroll_to(self.scroll_offset().saturating_add_signed(delta));
+    }
+
+    /// Shows the screen `offset` rows above the live one (0 is live).
+    pub fn scroll_to(&mut self, offset: usize) {
+        // vt100 clamps to the history length.
+        self.parser.screen_mut().set_scrollback(offset);
+    }
+
+    pub fn scroll_offset(&self) -> usize {
+        self.parser.screen().scrollback()
+    }
+
+    pub fn scrollback_len(&self) -> usize {
+        self.parser.screen().scrollback_len()
     }
 }
 
@@ -57,5 +79,49 @@ mod tests {
         m.apply(6, b"-new");
         assert_eq!(m.screen().contents(), "snap-new");
         assert_eq!(m.screen().size().0.get(), 3);
+    }
+
+    /// A 3-row mirror holding lines `1..=lines`.
+    fn numbered(lines: usize) -> (PaneMirror, Vec<u8>) {
+        let size = Size { rows: 3, cols: 10 };
+        let data: Vec<u8> = (1..=lines)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join("\r\n")
+            .into_bytes();
+        let mut m = PaneMirror::new(size);
+        m.reset(size, 1, &data);
+        (m, data)
+    }
+
+    #[test]
+    fn scrolling_is_clamped_to_history() {
+        let (mut m, _) = numbered(10);
+        assert_eq!(m.scrollback_len(), 7);
+        assert_eq!(m.scroll_offset(), 0);
+
+        m.scroll_by(2);
+        assert_eq!(m.scroll_offset(), 2);
+        assert_eq!(m.screen().contents(), "6\n7\n8");
+
+        m.scroll_by(100);
+        assert_eq!(m.scroll_offset(), 7);
+        m.scroll_by(-100);
+        assert_eq!(m.scroll_offset(), 0);
+
+        m.scroll_to(usize::MAX);
+        assert_eq!(m.scroll_offset(), 7);
+    }
+
+    #[test]
+    fn reset_keeps_the_scroll_offset() {
+        let (mut m, data) = numbered(10);
+        m.scroll_to(5);
+        m.reset(Size { rows: 3, cols: 20 }, 2, &data);
+        assert_eq!(m.scroll_offset(), 5);
+
+        // Less history than before: clamped.
+        m.reset(Size { rows: 3, cols: 20 }, 3, b"1\r\n2\r\n3\r\n4");
+        assert_eq!(m.scroll_offset(), 1);
     }
 }

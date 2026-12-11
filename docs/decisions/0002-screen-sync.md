@@ -41,7 +41,8 @@ numbers. The client feeds both into its own parser and renders it.
 - Lag recovery is simple: a client that falls behind drops the backlog and asks for a
   new snapshot. The snapshot doubles as the recovery mechanism.
 - Cost: every client parses every byte (cheap), and scrollback from before the attach
-  isn't sent (the snapshot covers the visible screen only).
+  isn't sent (the snapshot covers the visible screen only; changed later, see
+  [Scrollback](#scrollback)).
 
 ### C. alacritty_terminal instead of vt100
 Better fidelity, but no snapshot helper, so we'd have to write snapshot serialization
@@ -66,8 +67,41 @@ Correctness rules:
 ## Consequences
 
 - Gains: O(panes) server work, near-zero added latency, simple and testable resync.
-- Costs / risks: no scrollback history on attach (later: send scrollback rows on
-  request); vt100 may mis-render some sequences (it's isolated in one module, so
-  switching emulators is contained).
+- Costs / risks: snapshots grow with history (see Scrollback); vt100 may mis-render
+  some sequences (it's isolated in one module, so switching emulators is contained).
 - Revisit if: profiling shows client parsing is a bottleneck with many panes; or
   agent TUIs render incorrectly (evaluate `alacritty_terminal`).
+
+## Scrollback
+
+This extends option B: snapshots now carry history, not just the visible screen.
+
+**Server history.** The daemon keeps 2000 rows of scrollback per pane
+(`SERVER_SCROLLBACK`), as many as the client mirrors keep. Every snapshot replays
+them, so history survives a late attach, a resize and a lag resync (each of which
+rebuilds the client's mirror).
+
+**Encoding.** History goes at the front of `Snapshot.data`, ahead of
+`state_formatted()`. vt100 can't serialize scrollback, so the server walks it on a
+cloned `Screen`, writing each row (oldest first) followed by `ESC[m\r\n`, then moves
+to the bottom row and emits enough newlines to push the last rows into scrollback.
+`state_formatted()` then redraws the visible screen.
+
+**No protocol version bump.** `data` still means "bytes for a fresh parser", so older
+clients keep working. A separate `history` field was rejected: it needs a bump and
+gains nothing.
+
+**Client.** The scroll position lives in the client's mirror and is kept (clamped)
+when a snapshot rebuilds it. The server knows nothing about it. In scroll mode
+(Ctrl-Space `[`) no input reaches the pane, and the mouse is captured only then, so
+terminal text selection works the rest of the time. For the same reason the wheel
+can't start scroll mode. Scroll mode ends on `q`/Esc, and also when the focused pane
+is removed or focus moves to a newly spawned pane.
+
+**Limits.**
+- Wrapped lines are replayed as separate hard lines.
+- A snapshot taken while a pane is on the alternate screen carries no history, because
+  vt100 only exposes the active grid and the alternate one has no scrollback.
+- Each snapshot can carry hundreds of KB per pane, and a resize sends one for every
+  pane. If resize storms become noticeable, debounce resizes in the TUI.
+- Each pane holds up to 2000 more rows in daemon memory.

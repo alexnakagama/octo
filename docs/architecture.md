@@ -43,7 +43,8 @@ pane lock. Each attached connection forwards events in order and skips output wh
 its own mirror and redraws.
 
 **Attach and resync.** A connection subscribes to engine events *before* reading
-pane state, then sends `Welcome` and one `Snapshot` per pane. If it falls behind the
+pane state, then sends `Welcome` and one `Snapshot` per pane (scrollback history,
+then the visible screen). If it falls behind the
 broadcast buffer (`Lagged`), it sends `Panes` plus fresh snapshots. Agents never
 wait for slow clients.
 
@@ -72,7 +73,9 @@ waiting). The daemon re-evaluates it 4× per second.
 
 ## Known limits / next steps
 
-- No scrollback on attach; no scroll UI yet.
+- Scrollback is capped at 2000 rows per pane and isn't replayed by a snapshot taken
+  while the pane is on the alternate screen
+  ([ADR 0002](decisions/0002-screen-sync.md#scrollback)).
 - One visible pane at a time (sidebar + focused pane); no tiled layouts.
 - Profiles are built in (`profile.rs`); a TOML config is planned.
 - Prefix key is fixed to Ctrl-Space.

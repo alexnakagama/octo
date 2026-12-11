@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use octo_client::{Connection, Welcome};
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyEventKind, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
@@ -26,6 +27,8 @@ use crate::app::{Action, App};
 const TICK: Duration = Duration::from_millis(100);
 /// Max server messages applied before redrawing, so floods don't starve input.
 const MAX_BATCH: usize = 512;
+/// Rows scrolled per mouse wheel notch.
+const WHEEL_LINES: isize = 3;
 
 pub struct TuiOptions {
     /// Working directory for agents started from this client.
@@ -50,7 +53,7 @@ impl Drop for TerminalGuard {
         if self.keyboard_enhanced {
             let _ = execute!(out, PopKeyboardEnhancementFlags);
         }
-        let _ = execute!(out, DisableBracketedPaste);
+        let _ = execute!(out, DisableMouseCapture, DisableBracketedPaste);
         ratatui::restore();
     }
 }
@@ -105,6 +108,11 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
                     actions.extend(app.on_key(key));
                 }
                 Some(Event::Paste(text)) => actions.extend(app.on_paste(text)),
+                Some(Event::Mouse(mouse)) => match mouse.kind {
+                    MouseEventKind::ScrollUp => actions.extend(app.on_scroll(WHEEL_LINES)),
+                    MouseEventKind::ScrollDown => actions.extend(app.on_scroll(-WHEEL_LINES)),
+                    _ => {}
+                },
                 Some(_) => {}
                 None => break 'main Exit::Detached,
             },
@@ -121,6 +129,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
             _ = tick.tick() => app.tick(),
         }
 
+        actions.extend(app.take_actions());
         for action in actions {
             match action {
                 Action::Send(msg) => {
@@ -128,6 +137,8 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
                         break 'main Exit::ServerClosed;
                     }
                 }
+                Action::SetMouseCapture(true) => execute!(io::stdout(), EnableMouseCapture)?,
+                Action::SetMouseCapture(false) => execute!(io::stdout(), DisableMouseCapture)?,
                 Action::Detach => break 'main Exit::Detached,
             }
         }
