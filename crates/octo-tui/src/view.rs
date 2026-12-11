@@ -1,6 +1,6 @@
 //! Layout and drawing. Reads [`App`]; never mutates it.
 
-use octo_protocol::{AgentState, PaneInfo, Size};
+use octo_protocol::{AgentState, PaneId, PaneInfo, Size};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
 use crate::app::{App, DiffView, Mode, Pending};
+use crate::grid;
 use crate::widget::TermView;
 
 const SIDEBAR_WIDTH: u16 = 30;
@@ -17,14 +18,16 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 
 pub struct Areas {
     pub sidebar: Option<Rect>,
-    pub header: Rect,
-    pub term: Rect,
+    /// Where the tiles go.
+    pub main: Rect,
     pub status: Rect,
 }
 
 impl Areas {
+    /// The size of one pane when it fills `main` (header excluded): what new
+    /// panes start with.
     pub fn term_size(&self) -> Size {
-        Size::clamped(self.term.height, self.term.width)
+        Size::clamped(self.main.height.saturating_sub(1), self.main.width)
     }
 }
 
@@ -37,13 +40,30 @@ pub fn layout(area: Rect, show_sidebar: bool) -> Areas {
     } else {
         (None, main)
     };
-    let [header, term] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(pane);
     Areas {
         sidebar,
-        header,
-        term,
+        main: pane,
         status,
     }
+}
+
+/// The panes to draw in `main`, each with its header row and terminal area.
+pub fn tile_areas(app: &App, main: Rect) -> Vec<(PaneId, Rect, Rect)> {
+    let ids = app.visible(grid::fit(main, app.max_tiles));
+    grid::tiles(main, ids.len())
+        .into_iter()
+        .zip(ids)
+        .map(|(tile, id)| {
+            let header = Rect::new(tile.x, tile.y, tile.width, tile.height.min(1));
+            let term = Rect::new(
+                tile.x,
+                tile.y + header.height,
+                tile.width,
+                tile.height - header.height,
+            );
+            (id, header, term)
+        })
+        .collect()
 }
 
 fn state_glyph(state: AgentState, frame: usize) -> (&'static str, Color) {
@@ -72,7 +92,12 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Some(sidebar) = areas.sidebar {
         draw_sidebar(f, app, sidebar);
     }
-    draw_pane(f, app, &areas);
+    if app.panes.is_empty() {
+        draw_empty(f, app, areas.main);
+    }
+    for (id, header, term) in tile_areas(app, areas.main) {
+        draw_pane(f, app, id, header, term);
+    }
     draw_status(f, app, areas.status);
     if let Mode::Spawn { selected, worktree } = app.mode {
         draw_spawn_menu(f, app, selected, worktree);
@@ -142,23 +167,26 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     f.render_stateful_widget(list, inner, &mut state);
 }
 
-fn draw_pane(f: &mut Frame, app: &App, areas: &Areas) {
-    let Some(entry) = app.focused_entry() else {
-        if matches!(app.mode, Mode::Spawn { .. }) {
-            return; // The spawn menu says it all.
-        }
-        let msg = Paragraph::new(vec![
-            Line::from("No agents running.").bold(),
-            Line::from(""),
-            Line::from(format!("Press {} then c to start one.", app.prefix)),
-        ])
-        .centered();
-        let y = areas.term.y + areas.term.height / 2;
-        let area = Rect::new(areas.term.x, y.saturating_sub(1), areas.term.width, 3)
-            .intersection(areas.term);
-        f.render_widget(msg, area);
+fn draw_empty(f: &mut Frame, app: &App, main: Rect) {
+    if matches!(app.mode, Mode::Spawn { .. }) {
+        return; // The spawn menu says it all.
+    }
+    let msg = Paragraph::new(vec![
+        Line::from("No agents running.").bold(),
+        Line::from(""),
+        Line::from(format!("Press {} then c to start one.", app.prefix)),
+    ])
+    .centered();
+    let y = main.y + main.height / 2;
+    let area = Rect::new(main.x, y.saturating_sub(1), main.width, 3).intersection(main);
+    f.render_widget(msg, area);
+}
+
+fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
+    let Some(entry) = app.panes.iter().find(|p| p.info.id == id) else {
         return;
     };
+    let focused = app.focused == Some(id);
 
     let (glyph, color) = state_glyph(entry.info.state, app.frame);
     let mut spans = vec![
@@ -175,22 +203,28 @@ fn draw_pane(f: &mut Frame, app: &App, areas: &Areas) {
         spans.push(Span::raw(" · ").dark_gray());
         spans.push(Span::raw(place.clone()).dark_gray());
     }
+    let header_bg = if focused {
+        Color::Indexed(240)
+    } else {
+        Color::Indexed(235)
+    };
     f.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Indexed(235))),
-        areas.header,
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(header_bg)),
+        header,
     );
 
-    if let Some(diff) = &app.diff {
-        draw_diff(f, diff, areas.term);
+    if focused && let Some(diff) = &app.diff {
+        draw_diff(f, diff, term);
         return;
     }
 
     let screen = entry.mirror.screen();
-    f.render_widget(TermView::new(screen), areas.term);
-    if app.mode == Mode::Normal && !screen.hide_cursor() && !entry.info.state.is_exited() {
+    f.render_widget(TermView::new(screen), term);
+    if focused && app.mode == Mode::Normal && !screen.hide_cursor() && !entry.info.state.is_exited()
+    {
         let (row, col) = screen.cursor_position();
-        if row < areas.term.height && col < areas.term.width {
-            f.set_cursor_position((areas.term.x + col, areas.term.y + row));
+        if row < term.height && col < term.width {
+            f.set_cursor_position((term.x + col, term.y + row));
         }
     }
 }
@@ -282,6 +316,8 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 Span::raw(" close  "),
                 key("s"),
                 Span::raw(" sidebar  "),
+                key("z"),
+                Span::raw(" zoom  "),
                 key("["),
                 Span::raw(" scroll  "),
                 key("d"),
@@ -430,7 +466,7 @@ mod tests {
         assert_eq!(wide.term_size(), Size { rows: 38, cols: 90 });
         let narrow = layout(Rect::new(0, 0, 50, 20), true);
         assert!(narrow.sidebar.is_none());
-        assert_eq!(narrow.term.width, 50);
+        assert_eq!(narrow.main.width, 50);
     }
 
     #[test]
@@ -453,6 +489,7 @@ mod tests {
             },
             None,
             Prefix::default(),
+            crate::app::LayoutOpts::default(),
         );
         let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
         term.draw(|f| draw(f, &app)).unwrap();
@@ -492,6 +529,7 @@ mod tests {
             },
             None,
             Prefix::default(),
+            crate::app::LayoutOpts::default(),
         )
     }
 
@@ -564,5 +602,60 @@ mod tests {
         let mut app = worktree_app(AgentState::Idle, 1);
         app.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
         assert!(render(&app).contains("v diff  m merge  X discard"));
+    }
+
+    /// An app with `n` idle panes named agent-1…
+    fn many(n: u32) -> App {
+        let panes = (1..=n)
+            .map(|i| PaneInfo {
+                id: PaneId(i),
+                name: format!("agent-{i}"),
+                command: vec!["sh".into()],
+                cwd: None,
+                state: AgentState::Idle,
+                title: None,
+                branch: None,
+                changes: None,
+                restored: false,
+            })
+            .collect();
+        App::new(
+            Welcome {
+                server_version: "t".into(),
+                panes,
+                profiles: vec![],
+            },
+            None,
+            Prefix::default(),
+            crate::app::LayoutOpts::default(),
+        )
+    }
+
+    #[test]
+    fn draws_two_tiles_side_by_side() {
+        let app = many(2);
+        let main = Rect::new(0, 0, 80, 20);
+        let tiles = tile_areas(&app, main);
+        assert_eq!(tiles.len(), 2);
+        assert_eq!(tiles[0].1, Rect::new(0, 0, 40, 1));
+        assert_eq!(tiles[0].2, Rect::new(0, 1, 40, 19));
+        assert_eq!(tiles[1].1, Rect::new(40, 0, 40, 1));
+        let text = render(&app);
+        assert!(text.contains("agent-1"));
+        assert!(text.contains("agent-2"));
+    }
+
+    #[test]
+    fn zoomed_draws_only_focused() {
+        let mut app = many(2);
+        command(&mut app, 'z');
+        let tiles = tile_areas(&app, Rect::new(0, 0, 80, 20));
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].0, PaneId(1));
+        assert_eq!(tiles[0].2, Rect::new(0, 1, 80, 19));
+        // The sidebar lists every pane; only the focused one has a header.
+        let text = render(&app);
+        assert_eq!(text.matches("agent-1").count(), 2);
+        assert_eq!(text.matches("agent-2").count(), 1);
     }
 }

@@ -1,3 +1,4 @@
+Status: done 2026-12-11
 # Tiled layouts
 **Goal:** Show several panes at once in an automatic grid, with a zoom toggle back to today's single-pane view. Each PTY gets the size of its own tile.
 **ADR:** none yet. Write `docs/decisions/0011-tiled-layouts.md` at the end (per-pane sizing is the hard-to-reverse part).

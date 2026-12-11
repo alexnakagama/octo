@@ -5,7 +5,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use octo_client::Welcome;
-use octo_protocol::{ClientMsg, PaneId, PaneInfo, ServerMsg, Size, SpawnRequest};
+use octo_protocol::{ClientMsg, PaneId, PaneInfo, PaneSize, ServerMsg, Size, SpawnRequest};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::keys;
@@ -87,6 +87,24 @@ impl fmt::Display for Prefix {
     }
 }
 
+/// How panes are arranged on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutOpts {
+    /// Show only the focused pane.
+    pub zoomed: bool,
+    /// Most panes shown at once.
+    pub max_tiles: usize,
+}
+
+impl Default for LayoutOpts {
+    fn default() -> Self {
+        LayoutOpts {
+            zoomed: false,
+            max_tiles: 4,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Send(ClientMsg),
@@ -158,9 +176,16 @@ pub struct App {
     pub profiles: Vec<String>,
     pub prefix: Prefix,
     pub show_sidebar: bool,
+    /// Show only the focused pane.
+    pub zoomed: bool,
+    /// Most panes shown at once when tiled.
+    pub max_tiles: usize,
     pub frame: usize,
     flash: Option<(String, Instant)>,
-    pane_size: Option<Size>,
+    /// The size each pane was last asked to be.
+    sent_sizes: HashMap<PaneId, Size>,
+    /// The full-area size last sent as the default for new panes.
+    sent_default: Option<Size>,
     /// Focus this pane as soon as it appears (we asked for it).
     pending_focus: Option<PaneId>,
     /// Actions raised by server messages, drained by [`App::take_actions`].
@@ -171,7 +196,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(welcome: Welcome, cwd: Option<String>, prefix: Prefix) -> Self {
+    pub fn new(welcome: Welcome, cwd: Option<String>, prefix: Prefix, layout: LayoutOpts) -> Self {
         let panes: Vec<PaneEntry> = welcome
             .panes
             .into_iter()
@@ -196,9 +221,12 @@ impl App {
             profiles: welcome.profiles,
             prefix,
             show_sidebar: true,
+            zoomed: layout.zoomed,
+            max_tiles: layout.max_tiles.max(1),
             frame: 0,
             flash: None,
-            pane_size: None,
+            sent_sizes: HashMap::new(),
+            sent_default: None,
             pending_focus: None,
             queued: Vec::new(),
             notified: HashMap::new(),
@@ -247,14 +275,51 @@ impl App {
         }
     }
 
-    /// Records the size available for panes; returns a resize request when it
-    /// changed.
-    pub fn set_pane_size(&mut self, size: Size) -> Option<Action> {
-        if self.pane_size == Some(size) {
+    /// The panes to draw when `fits` tiles fit on screen: only the focused one
+    /// when zoomed, else a window of consecutive panes containing it.
+    pub fn visible(&self, fits: usize) -> Vec<PaneId> {
+        let Some(focus) = self.focused_index() else {
+            return Vec::new();
+        };
+        if self.zoomed {
+            return vec![self.panes[focus].info.id];
+        }
+        let n = self.max_tiles.min(fits).max(1);
+        let start = (focus / n * n).min(self.panes.len().saturating_sub(n));
+        self.panes
+            .iter()
+            .skip(start)
+            .take(n)
+            .map(|p| p.info.id)
+            .collect()
+    }
+
+    /// Records the sizes wanted for new panes (`default`) and for the visible
+    /// ones; returns a resize request carrying only what changed.
+    pub fn set_sizes(&mut self, default: Size, sizes: Vec<PaneSize>) -> Option<Action> {
+        let changed: Vec<PaneSize> = sizes
+            .into_iter()
+            .filter(|s| self.sent_sizes.get(&s.pane) != Some(&s.size))
+            .collect();
+        if changed.is_empty() && self.sent_default == Some(default) {
             return None;
         }
-        self.pane_size = Some(size);
-        Some(Action::Send(ClientMsg::Resize(size)))
+        self.sent_default = Some(default);
+        for s in &changed {
+            self.sent_sizes.insert(s.pane, s.size);
+        }
+        Some(Action::Send(ClientMsg::Resize {
+            default,
+            panes: changed,
+        }))
+    }
+
+    /// The size the focused pane was last asked to be.
+    fn focused_size(&self) -> Size {
+        self.focused
+            .and_then(|id| self.sent_sizes.get(&id).copied())
+            .or(self.sent_default)
+            .unwrap_or(Size::DEFAULT)
     }
 
     /// Returns the actions raised since the last call by anything other than
@@ -380,7 +445,7 @@ impl App {
         if let Some(e) = self.entry_mut(id) {
             e.info = info;
         } else {
-            let size = self.pane_size.unwrap_or(Size::DEFAULT);
+            let size = self.sent_default.unwrap_or(Size::DEFAULT);
             let pos = self.panes.partition_point(|p| p.info.id < id);
             self.panes.insert(
                 pos,
@@ -422,6 +487,7 @@ impl App {
         }
         self.panes.remove(pos);
         self.notified.remove(&id);
+        self.sent_sizes.remove(&id);
         if self.focused == Some(id) {
             let next = pos.min(self.panes.len().saturating_sub(1));
             self.focused = self.panes.get(next).map(|p| p.info.id);
@@ -534,7 +600,7 @@ impl App {
     }
 
     fn on_key_diff(&mut self, key: KeyEvent) -> Vec<Action> {
-        let page = self.pane_size.unwrap_or(Size::DEFAULT).rows.max(1);
+        let page = self.focused_size().rows.max(1);
         let page = usize::from(page);
         let Some(diff) = self.diff.as_mut() else {
             self.leave_review();
@@ -638,6 +704,7 @@ impl App {
             }
             KeyCode::Char('a') => self.focus_next_waiting(),
             KeyCode::Char('s') => self.show_sidebar = !self.show_sidebar,
+            KeyCode::Char('z') => self.zoomed = !self.zoomed,
             KeyCode::Char('[') => {
                 if self.focused.is_some() {
                     self.mode = Mode::Scroll;
@@ -741,6 +808,7 @@ mod tests {
             },
             Some("/repo".into()),
             Prefix::default(),
+            LayoutOpts::default(),
         )
     }
 
@@ -999,8 +1067,63 @@ mod tests {
     fn resize_only_when_changed() {
         let mut a = app(vec![]);
         let s = Size { rows: 10, cols: 40 };
-        assert!(a.set_pane_size(s).is_some());
-        assert!(a.set_pane_size(s).is_none());
+        let one = vec![PaneSize {
+            pane: PaneId(1),
+            size: s,
+        }];
+        assert!(a.set_sizes(s, one.clone()).is_some());
+        assert!(a.set_sizes(s, one.clone()).is_none());
+        let other = Size { rows: 5, cols: 20 };
+        let Some(Action::Send(ClientMsg::Resize { panes, .. })) = a.set_sizes(
+            s,
+            vec![
+                one[0],
+                PaneSize {
+                    pane: PaneId(2),
+                    size: other,
+                },
+            ],
+        ) else {
+            panic!("expected a resize");
+        };
+        assert_eq!(
+            panes,
+            vec![PaneSize {
+                pane: PaneId(2),
+                size: other
+            }]
+        );
+    }
+
+    #[test]
+    fn zoom_toggles_visible_set() {
+        let mut a = app(vec![
+            info(1, AgentState::Idle),
+            info(2, AgentState::Idle),
+            info(3, AgentState::Idle),
+        ]);
+        a.focused = Some(PaneId(2));
+        assert_eq!(a.visible(4), vec![PaneId(1), PaneId(2), PaneId(3)]);
+        command(&mut a, 'z');
+        assert!(a.zoomed);
+        assert_eq!(a.visible(4), vec![PaneId(2)]);
+        command(&mut a, 'z');
+        assert_eq!(a.visible(4).len(), 3);
+    }
+
+    #[test]
+    fn visible_window_follows_focus() {
+        let panes = (1..=6).map(|i| info(i, AgentState::Idle)).collect();
+        let mut a = app(panes);
+        a.max_tiles = 4;
+        assert_eq!(a.visible(4), (1..=4).map(PaneId).collect::<Vec<_>>());
+        a.focused = Some(PaneId(6));
+        let v = a.visible(4);
+        assert_eq!(v.len(), 4);
+        assert!(v.contains(&PaneId(6)));
+        // fewer fit than the cap
+        a.focused = Some(PaneId(1));
+        assert_eq!(a.visible(2), vec![PaneId(1), PaneId(2)]);
     }
 
     /// An app in scroll mode on pane 1, which has 3 rows and 7 of history.
@@ -1089,7 +1212,13 @@ mod tests {
         let mut first = info(1, AgentState::Idle);
         first.branch = Some("octo/p1".into());
         let mut a = app(vec![first, info(2, AgentState::Idle)]);
-        a.set_pane_size(Size { rows: 3, cols: 40 });
+        a.set_sizes(
+            Size { rows: 3, cols: 40 },
+            vec![PaneSize {
+                pane: PaneId(1),
+                size: Size { rows: 3, cols: 40 },
+            }],
+        );
         a
     }
 

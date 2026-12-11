@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use octo_protocol::{
-    AgentState, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId, PaneInfo, Size, SpawnRequest,
+    AgentState, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId, PaneInfo, PaneSize, Size, SpawnRequest,
 };
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::broadcast;
@@ -398,19 +398,21 @@ impl Engine {
         Ok(())
     }
 
-    /// Resizes every pane. Each resized pane emits a fresh snapshot.
-    pub fn resize(&self, size: Size) {
-        let size = Size::clamped(size.rows, size.cols);
-        {
-            let mut current = lock(&self.inner.size);
-            if *current == size {
-                return;
-            }
-            *current = size;
-        }
-        for pane in self.pane_list() {
-            pane.resize_pty(size);
+    /// Sets the size for new and restored panes and resizes the listed panes.
+    /// Each pane whose size changed emits a fresh snapshot; unlisted panes and
+    /// unknown ids are left alone.
+    pub fn resize(&self, default: Size, panes: &[PaneSize]) {
+        *lock(&self.inner.size) = Size::clamped(default.rows, default.cols);
+        for entry in panes {
+            let Ok(pane) = self.pane(entry.pane) else {
+                continue;
+            };
+            let size = Size::clamped(entry.size.rows, entry.size.cols);
             let mut st = lock(&pane.state);
+            if st.emulator.size() == size {
+                continue;
+            }
+            pane.resize_pty(size);
             st.emulator.resize(size);
             st.seq += 1;
             let _ = self.inner.events.send(EngineEvent::Snapshot(st.snapshot()));
@@ -898,12 +900,30 @@ mod tests {
             rows: 40,
             cols: 100,
         };
-        engine.resize(size);
+        engine.resize(size, &[PaneSize { pane: id, size }]);
         let events = wait_for(&mut rx, |ev| matches!(ev, EngineEvent::Snapshot(_)));
         let Some(EngineEvent::Snapshot(snap)) = events.last() else {
             unreachable!()
         };
         assert_eq!((snap.pane, snap.size), (id, size));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn resize_leaves_unlisted_panes_alone() {
+        let engine = Engine::new(EngineConfig::default());
+        let a = engine.spawn(sh("sleep 5")).unwrap();
+        let b = engine.spawn(sh("sleep 5")).unwrap();
+        let size = Size { rows: 10, cols: 30 };
+        let default = Size {
+            rows: 40,
+            cols: 100,
+        };
+        engine.resize(default, &[PaneSize { pane: a, size }]);
+        let size_of = |id| lock(&engine.pane(id).unwrap().state).emulator.size();
+        assert_eq!(size_of(a), size);
+        assert_eq!(size_of(b), Size::DEFAULT);
+        assert_eq!(engine.size(), default);
         engine.shutdown();
     }
 

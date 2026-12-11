@@ -2,13 +2,14 @@
 //! `octo-client`; renders pane mirrors with ratatui.
 
 mod app;
+mod grid;
 mod keys;
 mod mirror;
 mod notify;
 mod view;
 mod widget;
 
-pub use app::Prefix;
+pub use app::{LayoutOpts, Prefix};
 pub use notify::NotifyStyle;
 
 use std::io::{self, Write};
@@ -41,6 +42,8 @@ pub struct TuiOptions {
     pub notify: NotifyStyle,
     /// The key that starts an octo command.
     pub prefix: Prefix,
+    /// How panes are arranged.
+    pub layout: LayoutOpts,
 }
 
 /// Why the TUI stopped.
@@ -102,12 +105,23 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
         }
     });
 
-    let mut app = App::new(welcome, opts.cwd, opts.prefix);
+    let mut app = App::new(welcome, opts.cwd, opts.prefix, opts.layout);
     let mut tick = tokio::time::interval(TICK);
     let exit = 'main: loop {
         let size = terminal.size()?;
         let areas = view::layout(Rect::new(0, 0, size.width, size.height), app.show_sidebar);
-        let mut actions: Vec<Action> = app.set_pane_size(areas.term_size()).into_iter().collect();
+        let tiles = view::tile_areas(&app, areas.main);
+        let sizes = tiles
+            .iter()
+            .map(|&(pane, _, term)| octo_protocol::PaneSize {
+                pane,
+                size: octo_protocol::Size::clamped(term.height, term.width),
+            })
+            .collect();
+        let mut actions: Vec<Action> = app
+            .set_sizes(areas.term_size(), sizes)
+            .into_iter()
+            .collect();
         terminal.draw(|f| view::draw(f, &app))?;
 
         tokio::select! {

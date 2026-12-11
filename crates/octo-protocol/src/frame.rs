@@ -59,7 +59,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ClientMsg, PaneId, ServerMsg, Size};
+    use crate::{ClientMsg, PaneId, PaneSize, ServerMsg, Size};
 
     #[tokio::test]
     async fn round_trips_messages() {
@@ -87,6 +87,18 @@ mod tests {
         }
         let end: Option<ServerMsg> = read_msg(&mut b).await.unwrap();
         assert!(end.is_none());
+
+        let (mut a, mut b) = tokio::io::duplex(1024);
+        let resize = ClientMsg::Resize {
+            default: Size { rows: 24, cols: 80 },
+            panes: vec![PaneSize {
+                pane: PaneId(2),
+                size: Size { rows: 10, cols: 40 },
+            }],
+        };
+        write_msg(&mut a, &resize).await.unwrap();
+        let got: ClientMsg = read_msg(&mut b).await.unwrap().unwrap();
+        assert_eq!(got, resize);
     }
 
     #[tokio::test]

@@ -9,7 +9,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0007](decisions/0007-daemon-notifications.md) (notifications while detached),
 [0008](decisions/0008-session-restore.md) (session restore),
 [0009](decisions/0009-config-file.md) (config file),
-[0010](decisions/0010-initial-prompt.md) (initial prompt and `send`).
+[0010](decisions/0010-initial-prompt.md) (initial prompt and `send`),
+[0011](decisions/0011-tiled-layouts.md) (tiled layouts).
 
 ## Processes
 
@@ -64,8 +65,10 @@ wait for slow clients.
 **Input.** Keys are encoded to terminal bytes in the TUI (`keys.rs`), sent as
 `Input`, queued per pane, and written by the pane's writer thread.
 
-**Resize.** The client sends the pane area's size. The engine resizes every PTY and
-emits a `Snapshot` per pane (the last client to resize wins).
+**Resize.** The client sends a default size plus the size of each visible tile. The
+engine resizes only the listed panes whose size changed and emits a `Snapshot` for
+each (the last client to resize a pane wins; see
+[ADR 0011](decisions/0011-tiled-layouts.md)).
 
 **Terminal queries.** The server's emulator answers cursor-position, status and
 device-attribute queries, plus OSC 10/11 color queries, by writing back to the PTY.
@@ -111,7 +114,8 @@ and `Discard` answer with a `Notice` or an `Error`
 - Scrollback is capped at 2000 rows per pane and isn't replayed by a snapshot taken
   while the pane is on the alternate screen
   ([ADR 0002](decisions/0002-screen-sync.md#scrollback)).
-- One visible pane at a time (sidebar + focused pane); no tiled layouts.
+- Layouts are an automatic grid (no manual splits, no mouse focus); scroll and diff
+  apply to the focused tile only.
 - A restored pane starts with an empty screen, and only Claude resumes its
   conversation ([ADR 0008](decisions/0008-session-restore.md)).
 - Diff, merge and discard run git synchronously, stalling the client that asked.

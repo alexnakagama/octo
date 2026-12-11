@@ -6,13 +6,14 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use octo_core::profile::{AgentHooks, AgentProfile, PromptMode};
-use octo_tui::Prefix;
+use octo_tui::{LayoutOpts, Prefix};
 use serde::Deserialize;
 
 /// What the config file sets. Anything it leaves out keeps its default.
 #[derive(Debug, Default)]
 pub struct Config {
     pub prefix: Prefix,
+    pub layout: LayoutOpts,
     pub notify_cmd: Option<String>,
     pub agent_hooks: Option<bool>,
     /// Profiles to merge into the built-ins.
@@ -23,6 +24,8 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     prefix: Option<String>,
+    layout: Option<RawLayout>,
+    max_tiles: Option<i64>,
     notify_cmd: Option<String>,
     agent_hooks: Option<bool>,
     #[serde(default, rename = "profile")]
@@ -40,6 +43,13 @@ struct RawProfile {
     env: BTreeMap<String, String>,
     #[serde(default)]
     prompt: RawPrompt,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RawLayout {
+    Tiled,
+    Zoomed,
 }
 
 #[derive(Default, Deserialize)]
@@ -75,6 +85,17 @@ fn parse(text: &str) -> Result<Config> {
         Some(s) => Prefix::parse(&s).map_err(anyhow::Error::msg)?,
         None => Prefix::default(),
     };
+    let mut layout = LayoutOpts::default();
+    match raw.layout {
+        Some(RawLayout::Zoomed) => layout.zoomed = true,
+        Some(RawLayout::Tiled) | None => {}
+    }
+    if let Some(n) = raw.max_tiles {
+        layout.max_tiles = match usize::try_from(n) {
+            Ok(n @ 1..=9) => n,
+            _ => bail!("invalid max_tiles `{n}`: expected 1 to 9"),
+        };
+    }
     let mut names = HashSet::new();
     let mut profiles = Vec::with_capacity(raw.profiles.len());
     for p in raw.profiles {
@@ -103,6 +124,7 @@ fn parse(text: &str) -> Result<Config> {
     }
     Ok(Config {
         prefix,
+        layout,
         notify_cmd: raw.notify_cmd,
         agent_hooks: raw.agent_hooks,
         profiles,
@@ -121,6 +143,9 @@ mod tests {
     fn empty_file_gives_the_defaults() {
         let config = parse("").unwrap();
         assert_eq!(config.prefix.to_string(), "Ctrl-Space");
+        assert_eq!(config.layout, LayoutOpts::default());
+        assert!(!config.layout.zoomed);
+        assert_eq!(config.layout.max_tiles, 4);
         assert_eq!(config.notify_cmd, None);
         assert_eq!(config.agent_hooks, None);
         assert!(config.profiles.is_empty());
@@ -133,6 +158,8 @@ mod tests {
             prefix = "C-a"
             notify_cmd = "notify-send"
             agent_hooks = false
+            layout = "zoomed"
+            max_tiles = 6
 
             [[profile]]
             name = "claude"
@@ -150,6 +177,8 @@ mod tests {
         assert_eq!(config.prefix.to_string(), "Ctrl-A");
         assert_eq!(config.notify_cmd.as_deref(), Some("notify-send"));
         assert_eq!(config.agent_hooks, Some(false));
+        assert!(config.layout.zoomed);
+        assert_eq!(config.layout.max_tiles, 6);
         let [claude, aider] = config.profiles.as_slice() else {
             panic!("{:?}", config.profiles);
         };
@@ -168,6 +197,13 @@ mod tests {
         let profile = "[[profile]]\nname = \"a\"\ncommand = [\"a\"]\n";
         assert!(error(&format!("{profile}cwd = \"/\"")).contains("cwd"));
         assert!(error(&format!("{profile}hooks = \"codex\"")).contains("codex"));
+        assert!(error("layout = \"grid\"").contains("grid"));
+        for n in ["0", "10", "-1"] {
+            assert!(
+                error(&format!("max_tiles = {n}")).contains("max_tiles"),
+                "{n}"
+            );
+        }
         assert!(error(&format!("{profile}prompt = \"pasted\"")).contains("pasted"));
     }
 

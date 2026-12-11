@@ -171,6 +171,8 @@ octo reads `$XDG_CONFIG_HOME/octo/config.toml` (fallback
 prefix = "C-a"              # C-<char> or C-Space (default)
 notify_cmd = "notify-send"  # same values as OCTO_NOTIFY_CMD
 agent_hooks = true          # false is the same as OCTO_AGENT_HOOKS=off
+layout = "tiled"            # "tiled" (default) or "zoomed": start with one pane
+max_tiles = 4               # 1..=9: most panes shown at once
 
 [[profile]]
 name = "claude"             # same name as a built-in: replaces it

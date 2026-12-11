@@ -26,6 +26,13 @@ pub struct Size {
     pub cols: u16,
 }
 
+/// The size of one pane's tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneSize {
+    pub pane: PaneId,
+    pub size: Size,
+}
+
 impl Size {
     pub const DEFAULT: Size = Size { rows: 24, cols: 80 };
 
@@ -163,8 +170,13 @@ pub enum ClientMsg {
         pane: PaneId,
         data: Vec<u8>,
     },
-    /// Resize every pane to this size (last client to resize wins).
-    Resize(Size),
+    /// Resize panes (last client to resize wins, per pane). `default` is the
+    /// full term area, used for new and restored panes; `panes` lists the
+    /// panes whose size changed. Unlisted panes keep their size.
+    Resize {
+        default: Size,
+        panes: Vec<PaneSize>,
+    },
     /// Kill the pane's process (if running) and remove the pane.
     Close {
         pane: PaneId,

@@ -166,7 +166,12 @@ async fn late_attach_gets_scrollback() {
     let mut ctl = control(&socket).await;
     let size = Size { rows: 5, cols: 20 };
     assert_eq!(
-        ctl.request(&ClientMsg::Resize(size)).await.unwrap(),
+        ctl.request(&ClientMsg::Resize {
+            default: size,
+            panes: Vec::new()
+        })
+        .await
+        .unwrap(),
         ServerMsg::Ok
     );
     let ServerMsg::Spawned { .. } = ctl.request(&sh("seq 1 100; sleep 5")).await.unwrap() else {

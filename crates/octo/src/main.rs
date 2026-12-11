@@ -207,6 +207,7 @@ async fn attach(
         cwd: current_dir(),
         notify,
         prefix: config.prefix,
+        layout: config.layout,
     };
     let exit = octo_tui::run(conn, welcome, opts).await?;
     match exit {
