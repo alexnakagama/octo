@@ -4,7 +4,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use octo_protocol::{
-    ClientKind, ClientMsg, FrameError, PROTOCOL_VERSION, PaneInfo, ServerMsg, read_msg, write_msg,
+    ClientKind, ClientMsg, FrameError, PROTOCOL_VERSION, PaneInfo, ServerMsg, WorkspaceInfo,
+    read_msg, write_msg,
 };
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -35,6 +36,7 @@ pub enum ClientError {
 pub struct Welcome {
     pub server_version: String,
     pub panes: Vec<PaneInfo>,
+    pub workspaces: Vec<WorkspaceInfo>,
     pub profiles: Vec<String>,
 }
 
@@ -62,12 +64,14 @@ pub async fn connect(
         ServerMsg::Welcome {
             server_version,
             panes,
+            workspaces,
             profiles,
         } => Ok((
             conn,
             Welcome {
                 server_version,
                 panes,
+                workspaces,
                 profiles,
             },
         )),

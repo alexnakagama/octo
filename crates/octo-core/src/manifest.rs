@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// Bump on every incompatible change to the types below.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -16,6 +16,9 @@ pub struct Manifest {
     /// Repositories that have had worktree panes, searched for worktrees that
     /// no saved pane owns.
     pub repos: Vec<PathBuf>,
+    /// Empty means the engine keeps its default `main` workspace.
+    #[serde(default)]
+    pub workspaces: Vec<SavedWorkspace>,
     pub panes: Vec<SavedPane>,
 }
 
@@ -24,9 +27,16 @@ impl Default for Manifest {
         Manifest {
             version: VERSION,
             repos: Vec::new(),
+            workspaces: Vec::new(),
             panes: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedWorkspace {
+    pub name: String,
+    pub cwd: Option<String>,
 }
 
 /// What it takes to start a pane again.
@@ -42,6 +52,9 @@ pub struct SavedPane {
     pub worktree: Option<SavedWorktree>,
     /// The agent's own conversation id, if it reported one.
     pub agent_session: Option<String>,
+    /// Index into [`Manifest::workspaces`].
+    #[serde(default)]
+    pub workspace: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,7 +69,7 @@ pub struct SavedWorktree {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ManifestError {
-    #[error("unsupported manifest version {0} (expected {VERSION})")]
+    #[error("unsupported manifest version {0} (expected 1 or {VERSION})")]
     Version(u32),
     #[error("invalid manifest: {0}")]
     Parse(#[from] serde_json::Error),
@@ -77,10 +90,19 @@ pub fn load(path: &Path) -> Result<Manifest, ManifestError> {
         version: u32,
     }
     let Header { version } = serde_json::from_slice(&bytes)?;
-    if version != VERSION {
+    if version != 1 && version != VERSION {
         return Err(ManifestError::Version(version));
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    let mut manifest: Manifest = serde_json::from_slice(&bytes)?;
+    if version == 1 {
+        // Version 1 had no workspaces: every pane goes into one `main`.
+        manifest.version = VERSION;
+        manifest.workspaces = vec![SavedWorkspace {
+            name: "main".to_string(),
+            cwd: None,
+        }];
+    }
+    Ok(manifest)
 }
 
 /// Replaces the manifest at `path` atomically, creating its directory.
@@ -132,9 +154,47 @@ mod tests {
                     base_branch: Some("main".into()),
                 }),
                 agent_session: Some("session-1".into()),
+                workspace: 1,
             }],
+            workspaces: vec![
+                SavedWorkspace {
+                    name: "main".into(),
+                    cwd: None,
+                },
+                SavedWorkspace {
+                    name: "api".into(),
+                    cwd: Some("/repo".into()),
+                },
+            ],
             ..Manifest::default()
         }
+    }
+
+    #[test]
+    fn roundtrips_workspaces() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("m.json");
+        save(&path, &sample())?;
+        let loaded = load(&path)?;
+        assert_eq!(loaded.workspaces[1].name, "api");
+        assert_eq!(loaded.panes[0].workspace, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn loads_v1_into_one_workspace() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("m.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"repos":[],"panes":[{"name":"a","profile":"shell","command":[],"cwd":null,"worktree":null,"agent_session":null}]}"#,
+        )?;
+        let loaded = load(&path)?;
+        assert_eq!(loaded.version, VERSION);
+        assert_eq!(loaded.workspaces.len(), 1);
+        assert_eq!(loaded.workspaces[0].name, "main");
+        assert_eq!(loaded.panes[0].workspace, 0);
+        Ok(())
     }
 
     #[test]

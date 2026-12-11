@@ -12,7 +12,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0010](decisions/0010-initial-prompt.md) (initial prompt and `send`),
 [0011](decisions/0011-tiled-layouts.md) (tiled layouts),
 [0012](decisions/0012-scripting.md) (scripting: `wait`, `capture`),
-[0013](decisions/0013-attention-queue.md) (attention queue).
+[0013](decisions/0013-attention-queue.md) (attention queue),
+[0015](decisions/0015-workspaces.md) (workspaces).
 
 ## Processes
 
@@ -44,7 +45,7 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 | Crate           | Owns                                                        | Entry points |
 |-----------------|-------------------------------------------------------------|--------------|
 | `octo-protocol` | `ClientMsg`/`ServerMsg`, framing, `PROTOCOL_VERSION`, paths | `src/messages.rs`, `src/frame.rs` |
-| `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state, git worktrees (diff, merge, discard), the saved-panes file | `src/engine.rs`, `src/pane.rs`, `src/worktree.rs`, `src/manifest.rs` |
+| `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state, git worktrees (diff, merge, discard), the saved-panes file, workspaces | `src/engine.rs`, `src/pane.rs`, `src/worktree.rs`, `src/manifest.rs` |
 | `octo-server`   | Socket listener, one task per connection, resync, periodic tasks | `src/lib.rs` (`run`), `src/connection.rs` |
 | `octo-client`   | Connect + handshake, autostart, typed send/recv             | `src/lib.rs` |
 | `octo-tui`      | `App` state (pure), layout/drawing, diff view, key encoding, mirrors | `src/app.rs`, `src/view.rs`, `src/lib.rs` (`run`) |
@@ -89,6 +90,12 @@ attached, the daemon does it instead (`notify.rs`), by running a desktop notifie
 change stamps `PaneInfo.state_since` (Unix ms); `Ctrl-Space a` jumps to the
 longest-waiting pane, `Ctrl-Space o` lists all panes by wait, and `octo ls` shows the
 age ([ADR 0013](decisions/0013-attention-queue.md)).
+
+**Workspaces.** The engine keeps named workspaces next to the panes; each pane belongs
+to one, and a session always has at least one. Clients show one at a time but get
+events for all, so attention and notifications cover every workspace. They are saved
+with the panes (manifest v2)
+([ADR 0015](decisions/0015-workspaces.md)).
 
 **Save and restore.** Before accepting connections, the daemon starts every saved
 pane again, reattaching its worktree and, for Claude, resuming the conversation

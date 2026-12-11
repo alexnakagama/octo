@@ -53,7 +53,8 @@ reads files.
   rejected. A double prefix sends the prefix's own bytes.
 - The file is read once at startup and never reloaded.
 - No protocol change: `Welcome.profiles` stays a list of names and
-  `PROTOCOL_VERSION` stays 4.
+  `PROTOCOL_VERSION` stays 4 (at the time; it is 9 since
+  [ADR 0015](0015-workspaces.md)).
 
 ## Consequences
 

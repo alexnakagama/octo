@@ -99,10 +99,38 @@ pub struct DiffStat {
     pub deletions: u32,
 }
 
+/// Identifies a workspace (a named group of panes) for the lifetime of a daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WorkspaceId(pub u32);
+
+impl fmt::Display for WorkspaceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::str::FromStr for WorkspaceId {
+    type Err = std::num::ParseIntError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.parse().map(WorkspaceId)
+    }
+}
+
+/// Public description of a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceInfo {
+    pub id: WorkspaceId,
+    pub name: String,
+    /// Default working directory for agents spawned in this workspace.
+    pub cwd: Option<String>,
+}
+
 /// Public description of a pane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneInfo {
     pub id: PaneId,
+    /// The workspace the pane lives in.
+    pub workspace: WorkspaceId,
     /// Display name, e.g. the agent profile name.
     pub name: String,
     pub command: Vec<String>,
@@ -136,6 +164,8 @@ pub struct SpawnRequest {
     pub worktree: bool,
     /// Initial task for the agent; never saved or replayed on restore.
     pub prompt: Option<String>,
+    /// Workspace to spawn into; `None` means the lowest-id workspace.
+    pub workspace: Option<WorkspaceId>,
 }
 
 impl SpawnRequest {
@@ -148,6 +178,7 @@ impl SpawnRequest {
             env: Vec::new(),
             worktree: false,
             prompt: None,
+            workspace: None,
         }
     }
 }
@@ -237,6 +268,19 @@ pub enum ClientMsg {
         pane: PaneId,
         scrollback: bool,
     },
+    /// Create a workspace; the reply is [`ServerMsg::WorkspaceCreated`].
+    CreateWorkspace {
+        name: Option<String>,
+        cwd: Option<String>,
+    },
+    RenameWorkspace {
+        workspace: WorkspaceId,
+        name: String,
+    },
+    /// Close the workspace and every pane in it. The last one cannot be closed.
+    CloseWorkspace {
+        workspace: WorkspaceId,
+    },
     /// Stop the daemon and every pane.
     Shutdown,
 }
@@ -248,6 +292,7 @@ pub enum ServerMsg {
         panes: Vec<PaneInfo>,
         /// Agent profile names the server can spawn, in menu order.
         profiles: Vec<String>,
+        workspaces: Vec<WorkspaceInfo>,
     },
     Error {
         message: String,
@@ -276,6 +321,15 @@ pub enum ServerMsg {
     PaneUpdated(PaneInfo),
     PaneRemoved {
         pane: PaneId,
+    },
+    /// Reply to [`ClientMsg::CreateWorkspace`].
+    WorkspaceCreated {
+        workspace: WorkspaceId,
+    },
+    WorkspaceAdded(WorkspaceInfo),
+    WorkspaceUpdated(WorkspaceInfo),
+    WorkspaceRemoved {
+        workspace: WorkspaceId,
     },
     /// Success reply that carries something the user should be told.
     Notice {

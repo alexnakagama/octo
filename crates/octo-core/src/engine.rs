@@ -1,17 +1,18 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use octo_protocol::{
     AgentState, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId, PaneInfo, PaneSize, Size, SpawnRequest,
+    WorkspaceId, WorkspaceInfo,
 };
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::broadcast;
 
 use crate::agent::{AgentTracker, Heuristics};
-use crate::manifest::{SavedPane, SavedWorktree};
+use crate::manifest::{SavedPane, SavedWorkspace, SavedWorktree};
 use crate::pane::{Pane, PaneParts, PaneState};
 use crate::profile::{self, AgentProfile, PromptMode};
 use crate::sync::lock;
@@ -74,6 +75,9 @@ pub enum EngineEvent {
     PaneAdded(PaneInfo),
     PaneUpdated(PaneInfo),
     PaneRemoved(PaneId),
+    WorkspaceAdded(WorkspaceInfo),
+    WorkspaceUpdated(WorkspaceInfo),
+    WorkspaceRemoved(WorkspaceId),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -84,6 +88,10 @@ pub enum CoreError {
     EmptyCommand,
     #[error("no such pane: {0}")]
     NoSuchPane(PaneId),
+    #[error("no such workspace: {0}")]
+    NoSuchWorkspace(WorkspaceId),
+    #[error("cannot close the last workspace")]
+    LastWorkspace,
     #[error("worktree error: {0}")]
     Worktree(String),
     #[error("pty error: {0}")]
@@ -100,6 +108,9 @@ pub struct Engine {
 
 struct Inner {
     config: EngineConfig,
+    /// Lock order: workspaces before panes.
+    workspaces: Mutex<BTreeMap<WorkspaceId, WorkspaceInfo>>,
+    next_workspace: AtomicU32,
     panes: Mutex<BTreeMap<PaneId, Arc<Pane>>>,
     next_id: AtomicU32,
     size: Mutex<Size>,
@@ -111,9 +122,16 @@ struct Inner {
 impl Engine {
     pub fn new(config: EngineConfig) -> Self {
         let (events, _) = broadcast::channel(config.event_capacity.max(16));
+        let main = WorkspaceInfo {
+            id: WorkspaceId(1),
+            name: "main".to_string(),
+            cwd: None,
+        };
         Engine {
             inner: Arc::new(Inner {
                 config,
+                workspaces: Mutex::new(BTreeMap::from([(main.id, main)])),
+                next_workspace: AtomicU32::new(2),
                 panes: Mutex::new(BTreeMap::new()),
                 next_id: AtomicU32::new(1),
                 size: Mutex::new(Size::DEFAULT),
@@ -131,6 +149,81 @@ impl Engine {
     pub fn profiles(&self) -> Vec<String> {
         let profiles = &self.inner.config.profiles;
         profiles.iter().map(|p| p.name.clone()).collect()
+    }
+
+    pub fn workspaces(&self) -> Vec<WorkspaceInfo> {
+        lock(&self.inner.workspaces).values().cloned().collect()
+    }
+
+    /// Creates a workspace; the name defaults to its id.
+    pub fn create_workspace(&self, name: Option<String>, cwd: Option<String>) -> WorkspaceId {
+        let mut workspaces = lock(&self.inner.workspaces);
+        let id = WorkspaceId(self.inner.next_workspace.fetch_add(1, Ordering::SeqCst));
+        let info = WorkspaceInfo {
+            id,
+            name: name
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| id.to_string()),
+            cwd,
+        };
+        workspaces.insert(id, info.clone());
+        let _ = self.inner.events.send(EngineEvent::WorkspaceAdded(info));
+        id
+    }
+
+    pub fn rename_workspace(&self, id: WorkspaceId, name: String) -> Result<(), CoreError> {
+        let mut workspaces = lock(&self.inner.workspaces);
+        let ws = workspaces
+            .get_mut(&id)
+            .ok_or(CoreError::NoSuchWorkspace(id))?;
+        ws.name = name;
+        let _ = self
+            .inner
+            .events
+            .send(EngineEvent::WorkspaceUpdated(ws.clone()));
+        Ok(())
+    }
+
+    /// Closes the workspace and every pane in it. The last workspace stays.
+    pub fn close_workspace(&self, id: WorkspaceId) -> Result<(), CoreError> {
+        let mut workspaces = lock(&self.inner.workspaces);
+        if !workspaces.contains_key(&id) {
+            return Err(CoreError::NoSuchWorkspace(id));
+        }
+        if workspaces.len() == 1 {
+            return Err(CoreError::LastWorkspace);
+        }
+        workspaces.remove(&id);
+        let _ = self.inner.events.send(EngineEvent::WorkspaceRemoved(id));
+        let doomed: Vec<PaneId> = self
+            .panes()
+            .into_iter()
+            .filter(|p| p.workspace == id)
+            .map(|p| p.id)
+            .collect();
+        drop(workspaces);
+        for pane in doomed {
+            if let Err(e) = self.close(pane) {
+                tracing::warn!(%pane, "closing workspace pane: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The workspace a request targets and the cwd it resolves to: the
+    /// request's own, then the workspace's.
+    fn resolve_workspace(
+        workspaces: &MutexGuard<'_, BTreeMap<WorkspaceId, WorkspaceInfo>>,
+        req: &SpawnRequest,
+    ) -> Result<(WorkspaceId, Option<String>), CoreError> {
+        let ws = match req.workspace {
+            Some(id) => workspaces.get(&id).ok_or(CoreError::NoSuchWorkspace(id))?,
+            None => workspaces
+                .values()
+                .next()
+                .ok_or(CoreError::NoSuchWorkspace(WorkspaceId(1)))?,
+        };
+        Ok((ws.id, req.cwd.clone().or_else(|| ws.cwd.clone())))
     }
 
     pub fn panes(&self) -> Vec<PaneInfo> {
@@ -162,6 +255,15 @@ impl Engine {
         } = resolve_command(&req, &config.profiles, config.agent_hooks.as_deref())?;
         let name = req.name.clone().unwrap_or_else(|| req.profile.clone());
 
+        // Held until the pane is registered, so the workspace can't vanish.
+        let workspaces = lock(&self.inner.workspaces);
+        let (workspace, cwd) = Self::resolve_workspace(&workspaces, &req)?;
+        let req = SpawnRequest {
+            cwd,
+            workspace: Some(workspace),
+            ..req
+        };
+
         let worktree = if req.worktree {
             let cwd = match &req.cwd {
                 Some(cwd) => PathBuf::from(cwd),
@@ -175,6 +277,7 @@ impl Engine {
         };
 
         let result = self.start_pane(&req, command, env, name, worktree.clone(), None);
+        drop(workspaces);
         match (&result, typed) {
             (Ok(id), Some(typed)) => self.write(*id, typed)?,
             (Err(_), _) => {
@@ -188,8 +291,19 @@ impl Engine {
     }
 
     /// What it takes to start the current panes again.
-    pub fn saved(&self) -> Vec<SavedPane> {
-        self.pane_list()
+    pub fn saved(&self) -> (Vec<SavedWorkspace>, Vec<SavedPane>) {
+        let infos = self.workspaces();
+        let index: BTreeMap<WorkspaceId, usize> =
+            infos.iter().enumerate().map(|(i, w)| (w.id, i)).collect();
+        let workspaces = infos
+            .into_iter()
+            .map(|w| SavedWorkspace {
+                name: w.name,
+                cwd: w.cwd,
+            })
+            .collect();
+        let panes = self
+            .pane_list()
             .iter()
             .map(|pane| {
                 let st = lock(&pane.state);
@@ -200,20 +314,56 @@ impl Engine {
                     cwd: st.info.cwd.clone(),
                     worktree: pane.worktree.as_ref().map(SavedWorktree::from),
                     agent_session: st.agent_session.clone(),
+                    workspace: index.get(&st.info.workspace).copied().unwrap_or(0),
                 }
             })
-            .collect()
+            .collect();
+        (workspaces, panes)
+    }
+
+    /// Replaces the default workspace with the saved ones, numbered from 1 in
+    /// order, and returns their ids. An empty list keeps the default. Meant
+    /// for startup, before any pane exists.
+    pub fn restore_workspaces(&self, saved: &[SavedWorkspace]) -> Vec<WorkspaceId> {
+        let mut workspaces = lock(&self.inner.workspaces);
+        if saved.is_empty() {
+            return workspaces.keys().copied().collect();
+        }
+        workspaces.clear();
+        let mut ids = Vec::with_capacity(saved.len());
+        for (i, ws) in (1u32..).zip(saved) {
+            let id = WorkspaceId(i);
+            let info = WorkspaceInfo {
+                id,
+                name: ws.name.clone(),
+                cwd: ws.cwd.clone(),
+            };
+            workspaces.insert(id, info);
+            ids.push(id);
+        }
+        self.inner
+            .next_workspace
+            .store(ids.len() as u32 + 1, Ordering::SeqCst);
+        ids
     }
 
     /// Starts a saved pane again, in its old worktree if it had one, resuming
     /// the agent's conversation where possible. If the resumed agent fails at
     /// once, it is replaced by a fresh one under a new id.
-    pub fn restore(&self, saved: &SavedPane) -> Result<PaneId, CoreError> {
+    pub fn restore(&self, saved: &SavedPane, workspace: WorkspaceId) -> Result<PaneId, CoreError> {
         let req = SpawnRequest {
+            workspace: Some(workspace),
             command: saved.command.clone(),
             name: Some(saved.name.clone()),
             cwd: saved.cwd.clone(),
             ..SpawnRequest::profile(&saved.profile)
+        };
+        let workspaces = lock(&self.inner.workspaces);
+        let (workspace, cwd) = Self::resolve_workspace(&workspaces, &req)?;
+        let req = SpawnRequest {
+            cwd,
+            workspace: Some(workspace),
+            ..req
         };
         let config = &self.inner.config;
         let Resolved {
@@ -232,8 +382,9 @@ impl Engine {
         // A failure leaves the worktree alone: it may hold work.
         let name = saved.name.clone();
         let id = self.start_pane(&req, command, env, name, worktree, Some(saved))?;
+        drop(workspaces);
         if resumed {
-            self.watch_resume(id, saved.clone())?;
+            self.watch_resume(id, workspace, saved.clone())?;
         }
         Ok(id)
     }
@@ -246,9 +397,12 @@ impl Engine {
         known: &[PathBuf],
     ) -> Vec<Result<PaneId, CoreError>> {
         let mut results = Vec::new();
+        let workspace = self.workspaces().first().map_or(WorkspaceId(1), |w| w.id);
         for repo in repos {
             match worktree::orphans(repo, known) {
-                Ok(found) => results.extend(found.iter().map(|wt| self.restore(&orphan(wt)))),
+                Ok(found) => {
+                    results.extend(found.iter().map(|wt| self.restore(&orphan(wt), workspace)))
+                }
                 Err(e) => {
                     results.push(Err(CoreError::Worktree(format!("{}: {e}", repo.display()))))
                 }
@@ -258,7 +412,12 @@ impl Engine {
     }
 
     /// Replaces pane `id` with a fresh agent if resuming fails.
-    fn watch_resume(&self, id: PaneId, mut saved: SavedPane) -> std::io::Result<()> {
+    fn watch_resume(
+        &self,
+        id: PaneId,
+        workspace: WorkspaceId,
+        mut saved: SavedPane,
+    ) -> std::io::Result<()> {
         let engine = self.clone();
         saved.agent_session = None;
         std::thread::Builder::new()
@@ -276,7 +435,7 @@ impl Engine {
                     };
                     if code != Some(0) && engine.remove(id).is_ok() {
                         tracing::warn!(pane = %id, "resume failed, starting fresh");
-                        if let Err(e) = engine.restore(&saved) {
+                        if let Err(e) = engine.restore(&saved, workspace) {
                             tracing::error!(name = %saved.name, "restore failed: {e}");
                         }
                     }
@@ -298,6 +457,10 @@ impl Engine {
         restoring: Option<&SavedPane>,
     ) -> Result<PaneId, CoreError> {
         let (program, args) = command.split_first().ok_or(CoreError::EmptyCommand)?;
+        // Callers resolve the workspace under its lock; see `resolve_workspace`.
+        let workspace = req
+            .workspace
+            .ok_or(CoreError::NoSuchWorkspace(WorkspaceId(0)))?;
         let cwd = match &worktree {
             Some(wt) => Some(wt.path.to_string_lossy().into_owned()),
             None => req.cwd.clone(),
@@ -348,6 +511,7 @@ impl Engine {
 
         let info = PaneInfo {
             id,
+            workspace,
             name,
             command: command.clone(),
             cwd,
@@ -670,6 +834,7 @@ fn orphan(wt: &Worktree) -> SavedPane {
         cwd: None,
         worktree: Some(wt.into()),
         agent_session: None,
+        workspace: 0,
     }
 }
 
@@ -817,10 +982,120 @@ mod tests {
             text.push_str(&output_text(std::slice::from_ref(ev), id));
             text.contains("hi2")
         });
-        let saved = engine.saved();
+        let (_, saved) = engine.saved();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].command, ["sh"]);
         assert!(!format!("{saved:?}").contains("echo hi"));
+    }
+
+    #[test]
+    fn spawn_into_workspace_uses_its_cwd() {
+        let engine = Engine::new(EngineConfig::default());
+        let ws = engine.create_workspace(Some("api".into()), Some("/tmp".into()));
+        let id = engine
+            .spawn(SpawnRequest {
+                workspace: Some(ws),
+                ..sh("sleep 5")
+            })
+            .unwrap();
+        let info = engine.panes().into_iter().find(|p| p.id == id).unwrap();
+        assert_eq!(info.workspace, ws);
+        assert_eq!(info.cwd.as_deref(), Some("/tmp"));
+        // The request's cwd wins over the workspace's.
+        let id = engine
+            .spawn(SpawnRequest {
+                workspace: Some(ws),
+                cwd: Some("/".into()),
+                ..sh("sleep 5")
+            })
+            .unwrap();
+        let info = engine.panes().into_iter().find(|p| p.id == id).unwrap();
+        assert_eq!(info.cwd.as_deref(), Some("/"));
+        // No workspace means the lowest id.
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        let info = engine.panes().into_iter().find(|p| p.id == id).unwrap();
+        assert_eq!(info.workspace, WorkspaceId(1));
+        let unknown = SpawnRequest {
+            workspace: Some(WorkspaceId(99)),
+            ..sh("true")
+        };
+        assert!(matches!(
+            engine.spawn(unknown),
+            Err(CoreError::NoSuchWorkspace(_))
+        ));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn close_workspace_kills_its_panes() {
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let ws = engine.create_workspace(None, None);
+        assert_eq!(engine.workspaces().len(), 2);
+        let kept = engine.spawn(sh("sleep 5")).unwrap();
+        let doomed = engine
+            .spawn(SpawnRequest {
+                workspace: Some(ws),
+                ..sh("sleep 5")
+            })
+            .unwrap();
+        engine.close_workspace(ws).unwrap();
+        let ids: Vec<PaneId> = engine.panes().iter().map(|p| p.id).collect();
+        assert_eq!(ids, [kept]);
+        assert_eq!(engine.workspaces().len(), 1);
+        let seen = wait_for(
+            &mut rx,
+            |e| matches!(e, EngineEvent::PaneRemoved(p) if *p == doomed),
+        );
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, EngineEvent::WorkspaceRemoved(w) if *w == ws))
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn restore_workspaces_replaces_main_and_saved_indexes_them() {
+        let engine = Engine::new(EngineConfig::default());
+        assert_eq!(engine.restore_workspaces(&[]), [WorkspaceId(1)]);
+        let saved = [
+            SavedWorkspace {
+                name: "a".into(),
+                cwd: None,
+            },
+            SavedWorkspace {
+                name: "b".into(),
+                cwd: Some("/tmp".into()),
+            },
+        ];
+        let ids = engine.restore_workspaces(&saved);
+        assert_eq!(ids, [WorkspaceId(1), WorkspaceId(2)]);
+        assert_eq!(engine.create_workspace(None, None), WorkspaceId(3));
+        engine
+            .spawn(SpawnRequest {
+                workspace: Some(ids[1]),
+                ..sh("sleep 5")
+            })
+            .unwrap();
+        let (workspaces, panes) = engine.saved();
+        assert_eq!(workspaces[..2], saved);
+        assert_eq!(panes[0].workspace, 1);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn cannot_close_last_workspace() {
+        let engine = Engine::new(EngineConfig::default());
+        assert!(matches!(
+            engine.close_workspace(WorkspaceId(1)),
+            Err(CoreError::LastWorkspace)
+        ));
+        assert!(matches!(
+            engine.close_workspace(WorkspaceId(9)),
+            Err(CoreError::NoSuchWorkspace(_))
+        ));
+        engine.rename_workspace(WorkspaceId(1), "x".into()).unwrap();
+        assert_eq!(engine.workspaces()[0].name, "x");
     }
 
     /// Collects events until `pred` matches or the timeout passes.
@@ -1168,11 +1443,11 @@ mod tests {
         engine.hook(id, HookEvent::Idle, Some("abc".into()))?;
         let before = engine.panes().remove(0);
         assert!(!before.restored);
-        let saved = engine.saved();
+        let (_, saved) = engine.saved();
         engine.shutdown();
 
         let engine = Engine::new(EngineConfig::default());
-        engine.restore(&saved[0])?;
+        engine.restore(&saved[0], WorkspaceId(1))?;
 
         let after = engine.panes().remove(0);
         assert!(after.restored);
@@ -1181,7 +1456,7 @@ mod tests {
             (before.name, before.cwd, before.branch, before.command)
         );
         // Saving again loses nothing, including the conversation id.
-        assert_eq!(engine.saved(), saved);
+        assert_eq!(engine.saved().1, saved);
         engine.shutdown();
         Ok(())
     }
@@ -1199,6 +1474,7 @@ mod tests {
             cwd: None,
             worktree: None,
             agent_session: Some("abc".into()),
+            workspace: 0,
         })
     }
 
@@ -1208,7 +1484,10 @@ mod tests {
         let engine = Engine::new(EngineConfig::default());
         let mut rx = engine.subscribe();
 
-        engine.restore(&saved_claude(dir.path(), "echo \"args:$*\"; sleep 5")?)?;
+        engine.restore(
+            &saved_claude(dir.path(), "echo \"args:$*\"; sleep 5")?,
+            WorkspaceId(1),
+        )?;
 
         let mut text = String::new();
         wait_for(&mut rx, |ev| {
@@ -1228,7 +1507,7 @@ mod tests {
         let mut rx = engine.subscribe();
         let script = "[ \"$1\" = --resume ] && exit 1; echo fresh; sleep 5";
 
-        let first = engine.restore(&saved_claude(dir.path(), script)?)?;
+        let first = engine.restore(&saved_claude(dir.path(), script)?, WorkspaceId(1))?;
 
         let mut text = String::new();
         wait_for(&mut rx, |ev| {
@@ -1241,7 +1520,7 @@ mod tests {
         assert_eq!(panes.len(), 1);
         assert_ne!(panes[0].id, first);
         assert!(panes[0].restored);
-        assert_eq!(engine.saved()[0].agent_session, None);
+        assert_eq!(engine.saved().1[0].agent_session, None);
         engine.shutdown();
         Ok(())
     }
@@ -1251,10 +1530,10 @@ mod tests {
         let repo = crate::worktree::tests::repo()?;
         let engine = Engine::new(EngineConfig::default());
         let id = engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
-        let saved = engine.saved();
+        let (_, saved) = engine.saved();
         engine.discard(id)?;
 
-        let result = engine.restore(&saved[0]);
+        let result = engine.restore(&saved[0], WorkspaceId(1));
 
         assert!(matches!(result, Err(CoreError::Worktree(_))));
         assert!(engine.panes().is_empty());
@@ -1266,7 +1545,7 @@ mod tests {
         let repo = crate::worktree::tests::repo()?;
         let engine = Engine::new(EngineConfig::default());
         engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
-        let saved = engine.saved().remove(0).worktree.ok_or("no worktree")?;
+        let saved = engine.saved().1.remove(0).worktree.ok_or("no worktree")?;
         engine.shutdown();
         let repos = std::slice::from_ref(&saved.repo);
 

@@ -13,7 +13,8 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use octo_client::{ClientError, connect, connect_or_start, server_pid};
 use octo_protocol::{
-    ClientKind, ClientMsg, ENV_PANE_ID, PaneId, PaneInfo, ServerMsg, SpawnRequest, WaitFor, paths,
+    ClientKind, ClientMsg, ENV_PANE_ID, PaneId, PaneInfo, ServerMsg, SpawnRequest, WaitFor,
+    WorkspaceId, WorkspaceInfo, paths,
 };
 use octo_tui::NotifyStyle;
 
@@ -66,10 +67,16 @@ enum Cmd {
         /// Initial task for the agent. Not saved: a restored pane doesn't get it again.
         #[arg(short, long)]
         prompt: Option<String>,
+        /// Workspace id or name to start the pane in (default: the first).
+        #[arg(long)]
+        workspace: Option<String>,
         /// Command to run instead of the profile's.
         #[arg(last = true)]
         command: Vec<String>,
     },
+    /// Manage workspaces.
+    #[command(subcommand)]
+    Workspace(WorkspaceCmd),
     /// List panes.
     Ls {
         /// Print the panes as JSON.
@@ -135,6 +142,36 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum WorkspaceCmd {
+    /// Create a workspace and print its id.
+    New {
+        /// Name (default: its id).
+        name: Option<String>,
+        /// Directory new panes start in.
+        #[arg(long)]
+        cwd: Option<String>,
+    },
+    /// List workspaces.
+    Ls {
+        /// Print the workspaces as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename a workspace.
+    Rename {
+        /// Workspace id or name.
+        ws: String,
+        /// New name.
+        name: String,
+    },
+    /// Close a workspace and every pane in it.
+    Close {
+        /// Workspace id or name.
+        ws: String,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     // Detach from the terminal's session before anything else, so closing
@@ -193,6 +230,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             name,
             worktree,
             prompt,
+            workspace,
             command,
         } => {
             let req = SpawnRequest {
@@ -203,8 +241,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 prompt,
                 ..SpawnRequest::profile(profile)
             };
-            new_pane(&cli.session, &socket, req).await
+            new_pane(&cli.session, &socket, req, workspace.as_deref()).await
         }
+        Cmd::Workspace(cmd) => workspace(&cli.session, &socket, cmd).await,
         Cmd::Ls { json } => list(&socket, json).await,
         Cmd::Send {
             pane,
@@ -473,9 +512,17 @@ fn hooks_enabled(value: Option<&str>) -> bool {
     })
 }
 
-async fn new_pane(session: &str, socket: &Path, req: SpawnRequest) -> Result<()> {
-    let (mut conn, _) =
+async fn new_pane(
+    session: &str,
+    socket: &Path,
+    mut req: SpawnRequest,
+    workspace: Option<&str>,
+) -> Result<()> {
+    let (mut conn, welcome) =
         connect_or_start(socket, ClientKind::Control, || start_daemon(session)).await?;
+    if let Some(ws) = workspace {
+        req.workspace = Some(find_workspace(&welcome.workspaces, ws)?);
+    }
     match conn.request(&ClientMsg::Spawn(req)).await? {
         ServerMsg::Spawned { pane } => {
             println!("{pane}");
@@ -499,21 +546,94 @@ async fn list(socket: &Path, json: bool) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:<4} {:<16} {:<9} {:<5} COMMAND",
-        "ID", "NAME", "STATE", "FOR"
+        "{:<4} {:<16} {:<12} {:<9} {:<5} COMMAND",
+        "ID", "NAME", "WORKSPACE", "STATE", "FOR"
     );
+    let workspace_name = |id| {
+        welcome
+            .workspaces
+            .iter()
+            .find(|w| w.id == id)
+            .map_or_else(|| id.to_string(), |w| w.name.clone())
+    };
     let now = octo_protocol::now_ms();
-    for p in welcome.panes {
+    for p in &welcome.panes {
         println!(
-            "{:<4} {:<16} {:<9} {:<5} {}",
+            "{:<4} {:<16} {:<12} {:<9} {:<5} {}",
             p.id,
             p.name,
+            workspace_name(p.workspace),
             p.state.label(),
             octo_tui::age_label(p.state_since, now),
             p.command.join(" ")
         );
     }
     Ok(())
+}
+
+async fn workspace(session: &str, socket: &Path, cmd: WorkspaceCmd) -> Result<()> {
+    if let WorkspaceCmd::Ls { json } = cmd {
+        let (_, welcome) = match connect(socket, ClientKind::Control).await {
+            Err(ClientError::NotRunning) => {
+                println!("{}", if json { "[]" } else { "no server running" });
+                return Ok(());
+            }
+            other => other?,
+        };
+        if json {
+            println!("{}", serde_json::to_string_pretty(&welcome.workspaces)?);
+            return Ok(());
+        }
+        println!("{:<4} {:<16} {:<6} CWD", "ID", "NAME", "PANES");
+        for w in &welcome.workspaces {
+            let panes = welcome.panes.iter().filter(|p| p.workspace == w.id).count();
+            println!(
+                "{:<4} {:<16} {:<6} {}",
+                w.id,
+                w.name,
+                panes,
+                w.cwd.as_deref().unwrap_or("-")
+            );
+        }
+        return Ok(());
+    }
+    let (mut conn, welcome) =
+        connect_or_start(socket, ClientKind::Control, || start_daemon(session)).await?;
+    let msg = match cmd {
+        WorkspaceCmd::New { name, cwd } => ClientMsg::CreateWorkspace { name, cwd },
+        WorkspaceCmd::Rename { ws, name } => ClientMsg::RenameWorkspace {
+            workspace: find_workspace(&welcome.workspaces, &ws)?,
+            name,
+        },
+        WorkspaceCmd::Close { ws } => ClientMsg::CloseWorkspace {
+            workspace: find_workspace(&welcome.workspaces, &ws)?,
+        },
+        WorkspaceCmd::Ls { .. } => return Ok(()),
+    };
+    match conn.request(&msg).await? {
+        ServerMsg::WorkspaceCreated { workspace } => println!("{workspace}"),
+        ServerMsg::Ok => {}
+        ServerMsg::Error { message } => bail!(message),
+        other => bail!("unexpected reply: {other:?}"),
+    }
+    Ok(())
+}
+
+/// Resolves a workspace id or an exact, unique name.
+fn find_workspace(workspaces: &[WorkspaceInfo], target: &str) -> Result<WorkspaceId> {
+    if let Ok(n) = target.parse::<u32>() {
+        return workspaces
+            .iter()
+            .find(|w| w.id.0 == n)
+            .map(|w| w.id)
+            .with_context(|| format!("no workspace with id {n}"));
+    }
+    let mut matches = workspaces.iter().filter(|w| w.name == target);
+    match (matches.next(), matches.next()) {
+        (Some(w), None) => Ok(w.id),
+        (Some(_), Some(_)) => bail!("several workspaces named {target:?}; use the id"),
+        _ => bail!("no workspace named {target:?}"),
+    }
 }
 
 /// Resolves a pane id or an exact, unique name.
@@ -623,6 +743,7 @@ mod tests {
     fn pane(id: u32, name: &str) -> PaneInfo {
         PaneInfo {
             id: PaneId(id),
+            workspace: octo_protocol::WorkspaceId(1),
             name: name.to_owned(),
             command: vec![],
             cwd: None,
@@ -647,6 +768,24 @@ mod tests {
         assert!(e.contains("no pane"), "{e}");
         let e = find_pane(&panes, "shell").unwrap_err().to_string();
         assert!(e.contains("several panes named"), "{e}");
+    }
+
+    #[test]
+    fn find_workspace_by_id_or_unique_name() {
+        let ws = |id, name: &str| WorkspaceInfo {
+            id: WorkspaceId(id),
+            name: name.to_owned(),
+            cwd: None,
+        };
+        let all = [ws(1, "main"), ws(2, "api"), ws(3, "api")];
+        assert_eq!(find_workspace(&all, "1").unwrap(), WorkspaceId(1));
+        assert_eq!(find_workspace(&all, "main").unwrap(), WorkspaceId(1));
+        let e = find_workspace(&all, "9").unwrap_err().to_string();
+        assert!(e.contains("no workspace"), "{e}");
+        let e = find_workspace(&all, "nope").unwrap_err().to_string();
+        assert!(e.contains("no workspace"), "{e}");
+        let e = find_workspace(&all, "api").unwrap_err().to_string();
+        assert!(e.contains("several workspaces named"), "{e}");
     }
 
     #[test]

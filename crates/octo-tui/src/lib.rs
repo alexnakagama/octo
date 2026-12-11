@@ -114,7 +114,11 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
     let mut tick = tokio::time::interval(TICK);
     let exit = 'main: loop {
         let size = terminal.size()?;
-        let areas = view::layout(Rect::new(0, 0, size.width, size.height), app.show_sidebar);
+        let areas = view::layout(
+            Rect::new(0, 0, size.width, size.height),
+            app.show_sidebar,
+            app.show_bar(),
+        );
         let tiles = view::tile_areas(&app, areas.main);
         let sizes = tiles
             .iter()

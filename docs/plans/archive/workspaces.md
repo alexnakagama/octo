@@ -1,3 +1,5 @@
+Status: done 2026-12-11
+
 # Workspaces
 **Goal:** Named groups of panes inside one session (like tmux windows). Each workspace has its own
 tiles, focus and zoom, and an optional cwd for new agents. Attention and notifications still

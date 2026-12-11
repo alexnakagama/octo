@@ -5,7 +5,10 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use octo_client::Welcome;
-use octo_protocol::{ClientMsg, PaneId, PaneInfo, PaneSize, ServerMsg, Size, SpawnRequest};
+use octo_protocol::{
+    ClientMsg, PaneId, PaneInfo, PaneSize, ServerMsg, Size, SpawnRequest, WorkspaceId,
+    WorkspaceInfo,
+};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -143,6 +146,15 @@ pub enum Mode {
     },
     /// Waiting for a `y` before doing something that can't be undone.
     Confirm(Pending),
+    /// Typing a line of text into [`App::input`].
+    Prompt(PromptFor),
+}
+
+/// What the text typed in [`Mode::Prompt`] is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptFor {
+    /// The new name of a workspace.
+    Rename(WorkspaceId),
 }
 
 /// An action awaiting confirmation.
@@ -150,12 +162,14 @@ pub enum Mode {
 pub enum Pending {
     Merge(PaneId),
     Discard(PaneId),
+    CloseWorkspace(WorkspaceId),
 }
 
 impl Pending {
-    pub fn pane(self) -> PaneId {
+    pub fn pane(self) -> Option<PaneId> {
         match self {
-            Pending::Merge(pane) | Pending::Discard(pane) => pane,
+            Pending::Merge(pane) | Pending::Discard(pane) => Some(pane),
+            Pending::CloseWorkspace(_) => None,
         }
     }
 }
@@ -177,9 +191,20 @@ pub struct PaneEntry {
 }
 
 pub struct App {
+    /// Every pane of the session, in every workspace.
     pub panes: Vec<PaneEntry>,
+    pub workspaces: Vec<WorkspaceInfo>,
+    /// The workspace on screen.
+    pub current: WorkspaceId,
+    /// Focus and zoom remembered for the workspaces that are not on screen.
+    views: HashMap<WorkspaceId, (Option<PaneId>, bool)>,
     pub focused: Option<PaneId>,
     pub mode: Mode,
+    /// The text being typed in [`Mode::Prompt`].
+    pub input: String,
+    /// A workspace we asked for, to switch to once we know it.
+    pending_workspace: Option<WorkspaceId>,
+    awaiting_workspace: bool,
     /// Set while [`Mode::Diff`] is open, or a merge is confirmed from it.
     pub diff: Option<DiffView>,
     pub profiles: Vec<String>,
@@ -230,9 +255,21 @@ impl App {
         } else {
             Mode::Normal
         };
+        let mut workspaces = welcome.workspaces;
+        workspaces.sort_by_key(|w| w.id);
+        let current = workspaces.first().map_or(WorkspaceId(1), |w| w.id);
         App {
-            focused: panes.first().map(|p| p.info.id),
+            focused: panes
+                .iter()
+                .find(|p| p.info.workspace == current)
+                .map(|p| p.info.id),
             panes,
+            input: String::new(),
+            pending_workspace: None,
+            awaiting_workspace: false,
+            workspaces,
+            current,
+            views: HashMap::new(),
             mode,
             diff: None,
             profiles: welcome.profiles,
@@ -257,13 +294,75 @@ impl App {
         self.panes.iter().find(|p| p.info.id == id)
     }
 
+    /// The panes of the current workspace, in id order.
+    pub fn current_panes(&self) -> impl Iterator<Item = &PaneEntry> {
+        self.panes
+            .iter()
+            .filter(|p| p.info.workspace == self.current)
+    }
+
+    /// The focused pane's position among [`App::current_panes`].
     pub fn focused_index(&self) -> Option<usize> {
         let id = self.focused?;
-        self.panes.iter().position(|p| p.info.id == id)
+        self.current_panes().position(|p| p.info.id == id)
+    }
+
+    fn workspace_of(&self, pane: PaneId) -> Option<WorkspaceId> {
+        self.panes
+            .iter()
+            .find(|p| p.info.id == pane)
+            .map(|p| p.info.workspace)
+    }
+
+    /// Shows workspace `id`, restoring the focus and zoom it had when left.
+    pub fn switch_workspace(&mut self, id: WorkspaceId) {
+        if id == self.current || !self.workspaces.iter().any(|w| w.id == id) {
+            return;
+        }
+        if self.mode == Mode::Scroll {
+            let leave = self.leave_scroll();
+            self.queued.extend(leave);
+        }
+        if self.reviewed_pane().is_some() {
+            self.leave_review();
+        }
+        self.views.insert(self.current, (self.focused, self.zoomed));
+        self.load_view(id);
+    }
+
+    /// Makes `id` the current workspace with its remembered focus and zoom.
+    fn load_view(&mut self, id: WorkspaceId) {
+        self.current = id;
+        let (focus, zoomed) = self.views.get(&id).copied().unwrap_or((None, false));
+        self.focused = focus
+            .filter(|f| self.workspace_of(*f) == Some(id))
+            .or_else(|| self.current_panes().next().map(|p| p.info.id));
+        self.zoomed = zoomed;
+    }
+
+    /// Focuses `id`, switching to its workspace first when it is elsewhere.
+    fn focus_pane(&mut self, id: PaneId) {
+        if let Some(ws) = self.workspace_of(id) {
+            self.switch_workspace(ws);
+        }
+        self.focused = Some(id);
     }
 
     pub fn flash(&self) -> Option<&str> {
         self.flash.as_ref().map(|(s, _)| s.as_str())
+    }
+
+    /// Whether the workspace bar is shown: only with 2 or more workspaces.
+    pub fn show_bar(&self) -> bool {
+        self.workspaces.len() >= 2
+    }
+
+    /// Panes of workspace `ws` that need the user.
+    pub fn waiting_in(&self, ws: WorkspaceId) -> usize {
+        self.panes
+            .iter()
+            .filter(|p| p.info.workspace == ws && p.info.state.needs_attention())
+            .count()
     }
 
     pub fn waiting_count(&self) -> usize {
@@ -300,16 +399,15 @@ impl App {
             return Vec::new();
         };
         if self.zoomed {
-            return vec![self.panes[focus].info.id];
+            return self
+                .current_panes()
+                .nth(focus)
+                .map_or(Vec::new(), |p| vec![p.info.id]);
         }
         let n = self.max_tiles.min(fits).max(1);
-        let start = (focus / n * n).min(self.panes.len().saturating_sub(n));
-        self.panes
-            .iter()
-            .skip(start)
-            .take(n)
-            .map(|p| p.info.id)
-            .collect()
+        let ids: Vec<PaneId> = self.current_panes().map(|p| p.info.id).collect();
+        let start = (focus / n * n).min(ids.len().saturating_sub(n));
+        ids.into_iter().skip(start).take(n).collect()
     }
 
     /// Records the sizes wanted for new panes (`default`) and for the visible
@@ -426,10 +524,47 @@ impl App {
                 text,
                 truncated,
             } => self.open_diff(pane, &text, truncated),
+            ServerMsg::WorkspaceAdded(info) | ServerMsg::WorkspaceUpdated(info) => {
+                let id = info.id;
+                match self.workspaces.iter_mut().find(|w| w.id == id) {
+                    Some(w) => *w = info,
+                    None => {
+                        self.workspaces.push(info);
+                        self.workspaces.sort_by_key(|w| w.id);
+                    }
+                }
+                if self.pending_workspace == Some(id) {
+                    self.pending_workspace = None;
+                    self.open_new_workspace(id);
+                }
+            }
+            ServerMsg::WorkspaceRemoved { workspace } => {
+                self.workspaces.retain(|w| w.id != workspace);
+                self.views.remove(&workspace);
+                if self.current == workspace
+                    && let Some(first) = self.workspaces.first().map(|w| w.id)
+                {
+                    if self.mode == Mode::Scroll {
+                        let leave = self.leave_scroll();
+                        self.queued.extend(leave);
+                    }
+                    self.load_view(first);
+                }
+            }
             ServerMsg::Welcome { .. }
             | ServerMsg::Ok
             | ServerMsg::Waited(_)
             | ServerMsg::Captured { .. } => {}
+            ServerMsg::WorkspaceCreated { workspace } => {
+                if !std::mem::take(&mut self.awaiting_workspace) {
+                    return;
+                }
+                if self.workspaces.iter().any(|w| w.id == workspace) {
+                    self.open_new_workspace(workspace);
+                } else {
+                    self.pending_workspace = Some(workspace);
+                }
+            }
         }
     }
 
@@ -451,7 +586,7 @@ impl App {
     fn reviewed_pane(&self) -> Option<PaneId> {
         match self.mode {
             Mode::Diff => self.diff.as_ref().map(|d| d.pane),
-            Mode::Confirm(pending) => Some(pending.pane()),
+            Mode::Confirm(pending) => pending.pane(),
             _ => None,
         }
     }
@@ -476,7 +611,8 @@ impl App {
                 },
             );
         }
-        if self.focused.is_none() || self.pending_focus == Some(id) {
+        let here = self.workspace_of(id) == Some(self.current);
+        if (self.focused.is_none() && here) || self.pending_focus == Some(id) {
             self.focus_new(id);
             self.pending_focus = None;
         }
@@ -485,6 +621,9 @@ impl App {
     /// Moves focus because the server said so, which ends scroll mode and any
     /// review of another pane.
     fn focus_new(&mut self, id: PaneId) {
+        if let Some(ws) = self.workspace_of(id) {
+            self.switch_workspace(ws);
+        }
         if self.reviewed_pane().is_some_and(|pane| pane != id) {
             self.leave_review();
         }
@@ -506,12 +645,13 @@ impl App {
         if self.reviewed_pane() == Some(id) {
             self.leave_review();
         }
+        let here = self.focused_index().filter(|_| self.focused == Some(id));
         self.panes.remove(pos);
         self.notified.remove(&id);
         self.sent_sizes.remove(&id);
-        if self.focused == Some(id) {
-            let next = pos.min(self.panes.len().saturating_sub(1));
-            self.focused = self.panes.get(next).map(|p| p.info.id);
+        if let Some(at) = here {
+            let ids: Vec<PaneId> = self.current_panes().map(|p| p.info.id).collect();
+            self.focused = ids.get(at.min(ids.len().saturating_sub(1))).copied();
         }
         if let Mode::Overview { selected } = self.mode {
             let last = self.panes.len().saturating_sub(1);
@@ -551,7 +691,7 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(&id) = order.get(selected) {
-                    self.focused = Some(id);
+                    self.focus_pane(id);
                 }
                 self.mode = Mode::Normal;
             }
@@ -562,13 +702,13 @@ impl App {
     }
 
     fn focus_offset(&mut self, delta: isize) {
-        let len = self.panes.len();
-        if len == 0 {
+        let ids: Vec<PaneId> = self.current_panes().map(|p| p.info.id).collect();
+        if ids.is_empty() {
             return;
         }
         let cur = self.focused_index().unwrap_or(0);
-        let next = (cur as isize + delta).rem_euclid(len as isize) as usize;
-        self.focused = Some(self.panes[next].info.id);
+        let next = (cur as isize + delta).rem_euclid(ids.len() as isize) as usize;
+        self.focused = Some(ids[next]);
     }
 
     /// Panes that need attention, longest-waiting first (ties by id).
@@ -594,7 +734,7 @@ impl App {
             .focused
             .and_then(|f| list.iter().position(|&id| id == f))
             .map_or(0, |i| (i + 1) % list.len());
-        self.focused = Some(list[next]);
+        self.focus_pane(list[next]);
     }
 
     pub fn on_paste(&mut self, text: String) -> Vec<Action> {
@@ -627,6 +767,57 @@ impl App {
             Mode::Diff => self.on_key_diff(key),
             Mode::Confirm(pending) => self.on_key_confirm(key, pending),
             Mode::Overview { selected } => self.on_key_overview(key, selected),
+            Mode::Prompt(what) => self.on_key_prompt(key, what),
+        }
+    }
+
+    /// Edits [`App::input`]; Enter applies it, Esc drops it.
+    fn on_key_prompt(&mut self, key: KeyEvent, what: PromptFor) -> Vec<Action> {
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Enter => {
+                self.mode = Mode::Normal;
+                let text = std::mem::take(&mut self.input);
+                let text = text.trim();
+                let PromptFor::Rename(workspace) = what;
+                if !text.is_empty() {
+                    return vec![Action::Send(ClientMsg::RenameWorkspace {
+                        workspace,
+                        name: text.to_owned(),
+                    })];
+                }
+            }
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.input.push(c);
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// Shows a workspace we just created and asks what to call it.
+    fn open_new_workspace(&mut self, id: WorkspaceId) {
+        self.switch_workspace(id);
+        self.input.clear();
+        self.mode = Mode::Prompt(PromptFor::Rename(id));
+    }
+
+    /// Switches `delta` workspaces along the list, wrapping.
+    fn workspace_offset(&mut self, delta: isize) {
+        let len = self.workspaces.len() as isize;
+        let Some(at) = self.workspaces.iter().position(|w| w.id == self.current) else {
+            return;
+        };
+        let next = (at as isize + delta).rem_euclid(len.max(1)) as usize;
+        if let Some(id) = self.workspaces.get(next).map(|w| w.id) {
+            self.switch_workspace(id);
         }
     }
 
@@ -643,7 +834,7 @@ impl App {
             match target {
                 Some(Target::OverviewRow(i)) => {
                     if let Some(&id) = self.overview_order().get(i) {
-                        self.focused = Some(id);
+                        self.focus_pane(id);
                     }
                     self.mode = Mode::Normal;
                 }
@@ -656,6 +847,11 @@ impl App {
             return Vec::new();
         }
         match target {
+            Some(Target::Workspace(id)) => {
+                // Leaving scroll mode is queued by `switch_workspace`.
+                self.switch_workspace(id);
+                self.take_actions()
+            }
             Some(Target::Header(id)) if self.focused == Some(id) => {
                 self.zoomed = !self.zoomed;
                 Vec::new()
@@ -860,6 +1056,7 @@ impl App {
         let msg = match pending {
             Pending::Merge(pane) => ClientMsg::Merge { pane },
             Pending::Discard(pane) => ClientMsg::Discard { pane },
+            Pending::CloseWorkspace(workspace) => ClientMsg::CloseWorkspace { workspace },
         };
         vec![Action::Send(msg)]
     }
@@ -922,10 +1119,30 @@ impl App {
             KeyCode::Char('p') | KeyCode::Char('k') | KeyCode::Left | KeyCode::Up => {
                 self.focus_offset(-1);
             }
+            KeyCode::Char('C') => {
+                self.awaiting_workspace = true;
+                return vec![Action::Send(ClientMsg::CreateWorkspace {
+                    name: None,
+                    cwd: None,
+                })];
+            }
+            KeyCode::Char(',') => {
+                self.input.clear();
+                self.mode = Mode::Prompt(PromptFor::Rename(self.current));
+            }
+            KeyCode::Char('&') => {
+                if self.workspaces.len() < 2 {
+                    self.set_flash("can't close the last workspace");
+                } else {
+                    self.mode = Mode::Confirm(Pending::CloseWorkspace(self.current));
+                }
+            }
+            KeyCode::Char('(') => self.workspace_offset(-1),
+            KeyCode::Char(')') => self.workspace_offset(1),
             KeyCode::Char(d @ '1'..='9') => {
                 let idx = usize::from(d as u8 - b'1');
-                if let Some(p) = self.panes.get(idx) {
-                    self.focused = Some(p.info.id);
+                if let Some(id) = self.workspaces.get(idx).map(|w| w.id) {
+                    self.switch_workspace(id);
                 }
             }
             KeyCode::Char('a') => self.focus_next_waiting(),
@@ -981,8 +1198,18 @@ impl App {
             let Some(profile) = app.profiles.get(i) else {
                 return Vec::new();
             };
+            let ws_cwd = app
+                .workspaces
+                .iter()
+                .find(|w| w.id == app.current)
+                .and_then(|w| w.cwd.as_ref());
             let req = SpawnRequest {
-                cwd: app.cwd.clone(),
+                cwd: if ws_cwd.is_some() {
+                    None
+                } else {
+                    app.cwd.clone()
+                },
+                workspace: Some(app.current),
                 worktree,
                 ..SpawnRequest::profile(profile.clone())
             };
@@ -1025,6 +1252,7 @@ mod tests {
     fn info(id: u32, state: AgentState) -> PaneInfo {
         PaneInfo {
             id: PaneId(id),
+            workspace: WorkspaceId(1),
             name: format!("p{id}"),
             command: vec!["sh".into()],
             cwd: None,
@@ -1037,11 +1265,39 @@ mod tests {
         }
     }
 
+    fn ws(id: u32, name: &str) -> WorkspaceInfo {
+        WorkspaceInfo {
+            id: WorkspaceId(id),
+            name: name.into(),
+            cwd: None,
+        }
+    }
+
+    fn in_ws(id: u32, workspace: u32, state: AgentState) -> PaneInfo {
+        PaneInfo {
+            workspace: WorkspaceId(workspace),
+            ..info(id, state)
+        }
+    }
+
+    /// Panes 1, 2 in workspace 1 and 3, 4 in workspace 2.
+    fn two_workspaces() -> App {
+        let mut a = app(vec![
+            info(1, AgentState::Idle),
+            info(2, AgentState::Idle),
+            in_ws(3, 2, AgentState::Idle),
+            in_ws(4, 2, AgentState::Idle),
+        ]);
+        a.on_server(ServerMsg::WorkspaceAdded(ws(2, "two")));
+        a
+    }
+
     fn app(panes: Vec<PaneInfo>) -> App {
         App::new(
             Welcome {
                 server_version: "test".into(),
                 panes,
+                workspaces: vec![ws(1, "main")],
                 profiles: vec!["claude".into(), "shell".into()],
             },
             Some("/repo".into()),
@@ -1049,6 +1305,55 @@ mod tests {
             LayoutOpts::default(),
             false,
         )
+    }
+
+    #[test]
+    fn switch_keeps_focus_per_workspace() {
+        let mut a = two_workspaces();
+        a.focused = Some(PaneId(2));
+        a.zoomed = true;
+        a.switch_workspace(WorkspaceId(2));
+        assert_eq!(a.focused, Some(PaneId(3)));
+        assert!(!a.zoomed);
+        a.focused = Some(PaneId(4));
+        a.switch_workspace(WorkspaceId(1));
+        assert_eq!(a.focused, Some(PaneId(2)));
+        assert!(a.zoomed);
+        a.switch_workspace(WorkspaceId(2));
+        assert_eq!(a.focused, Some(PaneId(4)));
+        a.on_server(ServerMsg::WorkspaceRemoved {
+            workspace: WorkspaceId(2),
+        });
+        assert_eq!(a.current, WorkspaceId(1));
+        assert_eq!(a.focused, Some(PaneId(2)));
+    }
+
+    #[test]
+    fn waiting_jumps_across_workspaces() {
+        let mut a = two_workspaces();
+        a.on_server(ServerMsg::PaneUpdated(in_ws(4, 2, AgentState::Waiting)));
+        a.focus_next_waiting();
+        assert_eq!(a.current, WorkspaceId(2));
+        assert_eq!(a.focused, Some(PaneId(4)));
+        a.switch_workspace(WorkspaceId(1));
+        a.mode = Mode::Overview { selected: 0 };
+        a.on_key(press(KeyCode::Enter));
+        assert_eq!(a.current, WorkspaceId(2));
+        assert_eq!(a.focused, Some(PaneId(4)));
+    }
+
+    #[test]
+    fn visible_only_current() {
+        let mut a = two_workspaces();
+        assert_eq!(a.visible(4), vec![PaneId(1), PaneId(2)]);
+        a.focus_offset(1);
+        a.focus_offset(1);
+        assert_eq!(a.focused, Some(PaneId(1)));
+        a.switch_workspace(WorkspaceId(2));
+        assert_eq!(a.visible(4), vec![PaneId(3), PaneId(4)]);
+        // A pane that appears elsewhere doesn't steal focus.
+        a.on_server(ServerMsg::PaneAdded(info(5, AgentState::Idle)));
+        assert_eq!(a.focused, Some(PaneId(3)));
     }
 
     fn press(code: KeyCode) -> KeyEvent {
@@ -1131,6 +1436,80 @@ mod tests {
         );
         a.on_key(prefix());
         assert_eq!(a.on_key(press(KeyCode::Char('d'))), vec![Action::Detach]);
+    }
+
+    #[test]
+    fn workspace_prefix_commands() {
+        let mut a = two_workspaces();
+        let key = |a: &mut App, c: char| {
+            a.on_key(prefix());
+            a.on_key(press(KeyCode::Char(c)))
+        };
+        key(&mut a, '2');
+        assert_eq!(a.current, WorkspaceId(2));
+        key(&mut a, ')');
+        assert_eq!(a.current, WorkspaceId(1));
+        key(&mut a, '(');
+        assert_eq!(a.current, WorkspaceId(2));
+        key(&mut a, '9');
+        assert_eq!(a.current, WorkspaceId(2));
+
+        // Close asks first.
+        assert!(key(&mut a, '&').is_empty());
+        assert_eq!(
+            a.mode,
+            Mode::Confirm(Pending::CloseWorkspace(WorkspaceId(2)))
+        );
+        assert_eq!(
+            a.on_key(press(KeyCode::Char('y'))),
+            vec![Action::Send(ClientMsg::CloseWorkspace {
+                workspace: WorkspaceId(2)
+            })]
+        );
+
+        // Rename: Enter sends, an empty name keeps the old one.
+        key(&mut a, ',');
+        for c in " dev ".chars() {
+            a.on_key(press(KeyCode::Char(c)));
+        }
+        assert_eq!(
+            a.on_key(press(KeyCode::Enter)),
+            vec![Action::Send(ClientMsg::RenameWorkspace {
+                workspace: WorkspaceId(2),
+                name: "dev".into()
+            })]
+        );
+        key(&mut a, ',');
+        assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+        key(&mut a, ',');
+        a.on_key(press(KeyCode::Char('x')));
+        assert!(a.on_key(press(KeyCode::Esc)).is_empty());
+        assert_eq!(a.mode, Mode::Normal);
+
+        // New: ask the server, then prompt for a name once it exists.
+        assert_eq!(
+            key(&mut a, 'C'),
+            vec![Action::Send(ClientMsg::CreateWorkspace {
+                name: None,
+                cwd: None
+            })]
+        );
+        a.on_server(ServerMsg::WorkspaceCreated {
+            workspace: WorkspaceId(3),
+        });
+        assert_eq!(a.mode, Mode::Normal);
+        a.on_server(ServerMsg::WorkspaceAdded(ws(3, "3")));
+        assert_eq!(a.current, WorkspaceId(3));
+        assert_eq!(a.mode, Mode::Prompt(PromptFor::Rename(WorkspaceId(3))));
+    }
+
+    #[test]
+    fn cannot_close_the_last_workspace() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('&')));
+        assert_eq!(a.mode, Mode::Normal);
+        assert!(a.flash().is_some());
     }
 
     fn ctrl(c: char) -> KeyEvent {

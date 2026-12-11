@@ -108,6 +108,7 @@ fn welcome(engine: &Engine) -> ServerMsg {
     ServerMsg::Welcome {
         server_version: env!("CARGO_PKG_VERSION").to_owned(),
         panes: engine.panes(),
+        workspaces: engine.workspaces(),
         profiles: engine.profiles(),
     }
 }
@@ -167,6 +168,17 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
         }
         ClientMsg::Merge { pane } => return notice(engine.merge(pane)),
         ClientMsg::Discard { pane } => return notice(engine.discard(pane)),
+        ClientMsg::CreateWorkspace { name, cwd } => {
+            return ServerMsg::WorkspaceCreated {
+                workspace: engine.create_workspace(name, cwd),
+            };
+        }
+        ClientMsg::RenameWorkspace { workspace, name } => engine
+            .rename_workspace(workspace, name)
+            .map_err(|e| e.to_string()),
+        ClientMsg::CloseWorkspace { workspace } => {
+            engine.close_workspace(workspace).map_err(|e| e.to_string())
+        }
         ClientMsg::Shutdown => {
             shutdown.notify_one();
             Ok(())
@@ -313,6 +325,13 @@ impl Attached {
             EngineEvent::PaneRemoved(pane) => {
                 self.seqs.remove(&pane);
                 self.send(&ServerMsg::PaneRemoved { pane }).await
+            }
+            EngineEvent::WorkspaceAdded(info) => self.send(&ServerMsg::WorkspaceAdded(info)).await,
+            EngineEvent::WorkspaceUpdated(info) => {
+                self.send(&ServerMsg::WorkspaceUpdated(info)).await
+            }
+            EngineEvent::WorkspaceRemoved(workspace) => {
+                self.send(&ServerMsg::WorkspaceRemoved { workspace }).await
             }
         }
     }

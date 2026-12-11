@@ -10,7 +10,7 @@ use octo_client::{ClientError, Connection, connect};
 use octo_core::profile;
 use octo_protocol::{
     AgentState, ClientKind, ClientMsg, HookEvent, PROTOCOL_VERSION, PaneId, ServerMsg, Size,
-    SpawnRequest, WaitFor,
+    SpawnRequest, WaitFor, WorkspaceId,
 };
 use octo_server::{Notifier, ServerConfig, run};
 
@@ -602,4 +602,100 @@ async fn capture_returns_screen_text() {
         ctl.request(&missing).await.unwrap(),
         ServerMsg::Error { .. }
     ));
+}
+
+fn sh_in(script: &str, workspace: WorkspaceId) -> ClientMsg {
+    ClientMsg::Spawn(SpawnRequest {
+        workspace: Some(workspace),
+        command: vec!["sh".into(), "-c".into(), script.into()],
+        cwd: Some("/".into()),
+        ..SpawnRequest::profile("test")
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workspaces_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("test.sock");
+    let config = ServerConfig {
+        socket_path: socket.clone(),
+        agent_hooks: None,
+        notifier: Notifier::Off,
+        state_path: Some(dir.path().join("state/test.panes.json")),
+        profiles: profile::builtin(),
+    };
+
+    let server = tokio::spawn(run(config.clone()));
+    wait_for(&socket).await;
+    let mut ctl = control(&socket).await;
+    let ServerMsg::WorkspaceCreated { workspace } = ctl
+        .request(&ClientMsg::CreateWorkspace {
+            name: Some("second".into()),
+            cwd: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected WorkspaceCreated")
+    };
+    let ServerMsg::Spawned { .. } = ctl.request(&sh_in("sleep 30", workspace)).await.unwrap()
+    else {
+        panic!("expected Spawned")
+    };
+    assert_eq!(
+        ctl.request(&ClientMsg::Shutdown).await.unwrap(),
+        ServerMsg::Ok
+    );
+    server.await.unwrap().unwrap();
+
+    tokio::spawn(run(config));
+    wait_for(&socket).await;
+    let mut ctl = control(&socket).await;
+    let ServerMsg::Panes(panes) = ctl.request(&ClientMsg::ListPanes).await.unwrap() else {
+        panic!("expected Panes")
+    };
+    assert_eq!(panes.len(), 1, "panes: {panes:?}");
+    assert_eq!(panes[0].workspace, WorkspaceId(2));
+    let (_conn, welcome) = connect(&socket, ClientKind::Attach).await.unwrap();
+    let workspaces = welcome.workspaces;
+    let names: Vec<_> = workspaces.iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(names, ["main", "second"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn close_workspace_removes_its_panes() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let ServerMsg::WorkspaceCreated { workspace } = ctl
+        .request(&ClientMsg::CreateWorkspace {
+            name: None,
+            cwd: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected WorkspaceCreated")
+    };
+    let ServerMsg::Spawned { .. } = ctl.request(&sh_in("sleep 30", workspace)).await.unwrap()
+    else {
+        panic!("expected Spawned")
+    };
+    assert_eq!(
+        ctl.request(&ClientMsg::CloseWorkspace { workspace })
+            .await
+            .unwrap(),
+        ServerMsg::Ok
+    );
+    let ServerMsg::Panes(panes) = ctl.request(&ClientMsg::ListPanes).await.unwrap() else {
+        panic!("expected Panes")
+    };
+    assert!(panes.is_empty(), "panes: {panes:?}");
+    // The last workspace cannot be closed.
+    let reply = ctl
+        .request(&ClientMsg::CloseWorkspace {
+            workspace: WorkspaceId(1),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(reply, ServerMsg::Error { .. }), "{reply:?}");
 }

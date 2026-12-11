@@ -159,6 +159,7 @@ mod tests {
     fn pane(state: AgentState) -> PaneInfo {
         PaneInfo {
             id: PaneId(1),
+            workspace: octo_protocol::WorkspaceId(1),
             name: "claude".to_owned(),
             command: Vec::new(),
             cwd: None,

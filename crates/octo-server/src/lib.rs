@@ -195,8 +195,12 @@ async fn start_persistence(
 /// owns. Returns the repositories to keep searching for such worktrees.
 fn restore_panes(engine: &Engine, path: &Path) -> Result<Vec<PathBuf>, manifest::ManifestError> {
     let saved = manifest::load(path)?;
+    let ids = engine.restore_workspaces(&saved.workspaces);
     for pane in &saved.panes {
-        if let Err(e) = engine.restore(pane) {
+        // An index out of range falls back to the lowest id.
+        let workspace = ids.get(pane.workspace).or(ids.first()).copied();
+        let Some(workspace) = workspace else { continue };
+        if let Err(e) = engine.restore(pane, workspace) {
             tracing::error!(name = %pane.name, "restore failed: {e}");
         }
     }
@@ -238,10 +242,11 @@ async fn save_on_change(
     let mut written = None;
     let mut stopping = false;
     loop {
-        let panes = engine.saved();
+        let (workspaces, panes) = engine.saved();
         merge_repos(&mut repos, &panes);
         let current = Manifest {
             repos: repos.clone(),
+            workspaces,
             panes,
             ..Manifest::default()
         };
@@ -269,7 +274,7 @@ async fn save_on_change(
     }
 }
 
-/// Waits until a pane is added, updated or removed.
+/// Waits until a pane or workspace is added, updated or removed.
 async fn pane_change(events: &mut broadcast::Receiver<EngineEvent>) {
     loop {
         match events.recv().await {
@@ -277,7 +282,10 @@ async fn pane_change(events: &mut broadcast::Receiver<EngineEvent>) {
             Ok(
                 EngineEvent::PaneAdded(_)
                 | EngineEvent::PaneUpdated(_)
-                | EngineEvent::PaneRemoved(_),
+                | EngineEvent::PaneRemoved(_)
+                | EngineEvent::WorkspaceAdded(_)
+                | EngineEvent::WorkspaceUpdated(_)
+                | EngineEvent::WorkspaceRemoved(_),
             )
             | Err(RecvError::Lagged(_)) => return,
             // No more changes can happen; only `stop` is left to wait for.
@@ -306,7 +314,13 @@ async fn notify_while_detached(engine: Engine, notifier: Notifier, attached: Arc
                 watcher.observe(&info, clients, Instant::now());
             }
             Ok(EngineEvent::PaneRemoved(pane)) => watcher.forget(pane),
-            Ok(EngineEvent::Output { .. } | EngineEvent::Snapshot(_)) => {}
+            Ok(
+                EngineEvent::Output { .. }
+                | EngineEvent::Snapshot(_)
+                | EngineEvent::WorkspaceAdded(_)
+                | EngineEvent::WorkspaceUpdated(_)
+                | EngineEvent::WorkspaceRemoved(_),
+            ) => {}
             Err(RecvError::Lagged(n)) => {
                 tracing::debug!("notifier lagged by {n} events, resyncing");
                 watcher.resync(&engine.panes());

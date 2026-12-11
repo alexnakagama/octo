@@ -1,6 +1,6 @@
 //! Layout and drawing. Reads [`App`]; never mutates it.
 
-use octo_protocol::{AgentState, PaneId, PaneInfo, Size};
+use octo_protocol::{AgentState, PaneId, PaneInfo, Size, WorkspaceId};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -18,6 +18,8 @@ const MIN_WIDTH_FOR_SIDEBAR: u16 = SIDEBAR_WIDTH + 40;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub struct Areas {
+    /// The workspace bar, when there is more than one workspace.
+    pub bar: Option<Rect>,
     pub sidebar: Option<Rect>,
     /// Where the tiles go.
     pub main: Rect,
@@ -32,8 +34,14 @@ impl Areas {
     }
 }
 
-pub fn layout(area: Rect, show_sidebar: bool) -> Areas {
-    let [main, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+pub fn layout(area: Rect, show_sidebar: bool, show_bar: bool) -> Areas {
+    let bar_height = u16::from(show_bar && area.height > 2);
+    let [bar, main, status] = Layout::vertical([
+        Constraint::Length(bar_height),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
     let (sidebar, pane) = if show_sidebar && main.width >= MIN_WIDTH_FOR_SIDEBAR {
         let [s, p] =
             Layout::horizontal([Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(1)]).areas(main);
@@ -42,6 +50,7 @@ pub fn layout(area: Rect, show_sidebar: bool) -> Areas {
         (None, main)
     };
     Areas {
+        bar: (bar_height > 0).then_some(bar),
         sidebar,
         main: pane,
         status,
@@ -70,6 +79,8 @@ pub fn tile_areas(app: &App, main: Rect) -> Vec<(PaneId, Rect, Rect)> {
 /// What is under a mouse position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
+    /// An entry of the workspace bar.
+    Workspace(WorkspaceId),
     Sidebar(PaneId),
     Header(PaneId),
     /// A pane's terminal area; `col`/`row` are relative to it.
@@ -99,7 +110,15 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
             .contains(pos)
             .then(|| Target::OverviewRow(usize::from(row - inner.y)));
     }
-    let areas = layout(screen, app.show_sidebar);
+    let areas = layout(screen, app.show_sidebar, app.show_bar());
+    if let Some(bar) = areas.bar
+        && bar.contains(pos)
+    {
+        return bar_entries(app, bar)
+            .into_iter()
+            .find(|(_, r)| r.contains(pos))
+            .map(|(id, _)| Target::Workspace(id));
+    }
     if let Some(sidebar) = areas.sidebar {
         let inner = Block::default().borders(Borders::RIGHT).inner(sidebar);
         if let Some((id, _)) = sidebar_rows(app, inner)
@@ -149,7 +168,10 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 pub fn draw(f: &mut Frame, app: &App) {
-    let areas = layout(f.area(), app.show_sidebar);
+    let areas = layout(f.area(), app.show_sidebar, app.show_bar());
+    if let Some(bar) = areas.bar {
+        draw_bar(f, app, bar);
+    }
     if let Some(sidebar) = areas.sidebar {
         draw_sidebar(f, app, sidebar);
     }
@@ -165,6 +187,56 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
     if let Mode::Overview { selected } = app.mode {
         draw_overview(f, app, selected);
+    }
+}
+
+/// The text of a workspace's bar entry: `N:name`, plus `●k` when `k` of its
+/// panes wait on the user.
+fn bar_label(app: &App, n: usize, ws: &octo_protocol::WorkspaceInfo) -> (String, usize) {
+    let waiting = app.waiting_in(ws.id);
+    let mut label = format!(" {n}:{}", ws.name);
+    if waiting > 0 {
+        label.push_str(&format!(" ●{waiting}"));
+    }
+    label.push(' ');
+    (label, waiting)
+}
+
+/// Where each workspace's entry sits in the bar. The one source for both
+/// drawing and hit-testing; entries that don't fit are dropped.
+fn bar_entries(app: &App, bar: Rect) -> Vec<(WorkspaceId, Rect)> {
+    let mut x = bar.x;
+    let right = bar.x.saturating_add(bar.width);
+    let mut out = Vec::new();
+    for (i, ws) in app.workspaces.iter().enumerate() {
+        let w = bar_label(app, i + 1, ws).0.chars().count() as u16;
+        if x.saturating_add(w) > right {
+            break;
+        }
+        out.push((ws.id, Rect::new(x, bar.y, w, 1)));
+        x += w + 1;
+    }
+    out
+}
+
+fn draw_bar(f: &mut Frame, app: &App, bar: Rect) {
+    f.render_widget(
+        Block::default().style(Style::default().bg(Color::Indexed(235))),
+        bar,
+    );
+    for (id, rect) in bar_entries(app, bar) {
+        let Some((i, ws)) = app.workspaces.iter().enumerate().find(|(_, w)| w.id == id) else {
+            continue;
+        };
+        let (label, waiting) = bar_label(app, i + 1, ws);
+        let style = if id == app.current {
+            Style::default().bg(Color::Cyan).fg(Color::Black).bold()
+        } else if waiting > 0 {
+            Style::default().bg(Color::Indexed(235)).fg(Color::Magenta)
+        } else {
+            Style::default().bg(Color::Indexed(235)).fg(Color::Gray)
+        };
+        f.render_widget(Paragraph::new(Span::styled(label, style)), rect);
     }
 }
 
@@ -191,7 +263,12 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
         let Some(i) = app.panes.iter().position(|p| p.info.id == id) else {
             continue;
         };
-        let mut para = Paragraph::new(sidebar_entry(app, i, width));
+        let n = app
+            .current_panes()
+            .position(|p| p.info.id == id)
+            .unwrap_or(0)
+            + 1;
+        let mut para = Paragraph::new(sidebar_entry(app, i, n, width));
         if focused == Some(id) {
             para = para.style(
                 Style::default()
@@ -215,9 +292,10 @@ fn sidebar_entry_height(app: &App, i: usize) -> u16 {
 /// Where each visible sidebar entry is drawn inside `inner`. The one source for
 /// both drawing and hit-testing. Scrolls just enough to keep the focused entry visible.
 fn sidebar_rows(app: &App, inner: Rect) -> Vec<(PaneId, Rect)> {
-    let heights: Vec<u16> = (0..app.panes.len())
-        .map(|i| sidebar_entry_height(app, i))
+    let idx: Vec<usize> = (0..app.panes.len())
+        .filter(|&i| app.panes[i].info.workspace == app.current)
         .collect();
+    let heights: Vec<u16> = idx.iter().map(|&i| sidebar_entry_height(app, i)).collect();
     let mut start = 0;
     if let Some(sel) = app.focused_index() {
         // Drop entries from the top until the focused one fits.
@@ -230,18 +308,21 @@ fn sidebar_rows(app: &App, inner: Rect) -> Vec<(PaneId, Rect)> {
     let mut rows = Vec::new();
     let mut y = inner.y;
     let bottom = inner.y.saturating_add(inner.height);
-    for i in start..app.panes.len() {
-        let h = heights[i].min(bottom.saturating_sub(y));
+    for k in start..idx.len() {
+        let h = heights[k].min(bottom.saturating_sub(y));
         if h == 0 {
             break;
         }
-        rows.push((app.panes[i].info.id, Rect::new(inner.x, y, inner.width, h)));
+        rows.push((
+            app.panes[idx[k]].info.id,
+            Rect::new(inner.x, y, inner.width, h),
+        ));
         y += h;
     }
     rows
 }
 
-fn sidebar_entry(app: &App, i: usize, width: usize) -> Vec<Line<'static>> {
+fn sidebar_entry(app: &App, i: usize, n: usize, width: usize) -> Vec<Line<'static>> {
     let p = &app.panes[i];
     let (glyph, color) = state_glyph(p.info.state, app.frame);
     let label = p.info.state.label();
@@ -257,7 +338,7 @@ fn sidebar_entry(app: &App, i: usize, width: usize) -> Vec<Line<'static>> {
         .unwrap_or_default();
     pad -= stats.chars().count();
     let mut lines = vec![Line::from(vec![
-        Span::raw(format!(" {} ", i + 1)).dark_gray(),
+        Span::raw(format!(" {n} ")).dark_gray(),
         Span::styled(format!("{glyph} "), Style::default().fg(color)),
         Span::raw(name),
         Span::raw(stats).dark_gray(),
@@ -369,7 +450,7 @@ fn confirm_prompt(app: &App, pending: Pending) -> String {
         .panes
         .iter()
         .map(|p| &p.info)
-        .find(|i| i.id == pending.pane());
+        .find(|i| Some(i.id) == pending.pane());
     let branch = info
         .and_then(|i| i.branch.as_deref())
         .unwrap_or("this worktree");
@@ -381,6 +462,14 @@ fn confirm_prompt(app: &App, pending: Pending) -> String {
         Pending::Merge(_) => format!("{warning}merge {branch} into its base branch? y/n"),
         Pending::Discard(_) => {
             format!("{warning}discard {branch} (deletes uncommitted work)? y/n")
+        }
+        Pending::CloseWorkspace(id) => {
+            let name = app
+                .workspaces
+                .iter()
+                .find(|w| w.id == id)
+                .map_or("this workspace", |w| w.name.as_str());
+            format!("close workspace {name} and kill its agents? y/n")
         }
     }
 }
@@ -398,6 +487,8 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 Span::raw(" "),
                 key("c"),
                 Span::raw(" new  "),
+                key("C"),
+                Span::raw(" workspace  "),
             ];
             // First among the hints, so a narrow terminal doesn't cut them off.
             if app.focused_entry().is_some_and(|e| e.info.branch.is_some()) {
@@ -414,7 +505,11 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 key("n/p"),
                 Span::raw(" next/prev  "),
                 key("1-9"),
-                Span::raw(" focus  "),
+                Span::raw(" workspace  "),
+                key("(/)"),
+                Span::raw(" prev/next ws  "),
+                key("&"),
+                Span::raw(" close ws  "),
                 key("a"),
                 Span::raw(" oldest waiting  "),
                 key("o"),
@@ -497,6 +592,10 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         Mode::Confirm(pending) => vec![Span::styled(
             format!(" {} ", confirm_prompt(app, pending)),
             Style::default().bg(Color::Yellow).fg(Color::Black).bold(),
+        )],
+        Mode::Prompt(_) => vec![Span::styled(
+            format!(" name: {}▏", app.input),
+            Style::default().bg(Color::Cyan).fg(Color::Black).bold(),
         )],
         Mode::Normal => vec![
             Span::raw(" "),
@@ -640,10 +739,10 @@ mod tests {
 
     #[test]
     fn layout_hides_sidebar_when_narrow() {
-        let wide = layout(Rect::new(0, 0, 120, 40), true);
+        let wide = layout(Rect::new(0, 0, 120, 40), true, false);
         assert!(wide.sidebar.is_some());
         assert_eq!(wide.term_size(), Size { rows: 38, cols: 90 });
-        let narrow = layout(Rect::new(0, 0, 50, 20), true);
+        let narrow = layout(Rect::new(0, 0, 50, 20), true, false);
         assert!(narrow.sidebar.is_none());
         assert_eq!(narrow.main.width, 50);
     }
@@ -653,8 +752,14 @@ mod tests {
         let app = App::new(
             Welcome {
                 server_version: "t".into(),
+                workspaces: vec![octo_protocol::WorkspaceInfo {
+                    id: octo_protocol::WorkspaceId(1),
+                    name: "main".into(),
+                    cwd: None,
+                }],
                 panes: vec![PaneInfo {
                     id: PaneId(1),
+                    workspace: octo_protocol::WorkspaceId(1),
                     name: "claude".into(),
                     command: vec!["claude".into()],
                     cwd: None,
@@ -691,8 +796,14 @@ mod tests {
         App::new(
             Welcome {
                 server_version: "t".into(),
+                workspaces: vec![octo_protocol::WorkspaceInfo {
+                    id: octo_protocol::WorkspaceId(1),
+                    name: "main".into(),
+                    cwd: None,
+                }],
                 panes: vec![PaneInfo {
                     id: PaneId(1),
+                    workspace: octo_protocol::WorkspaceId(1),
                     name: "claude".into(),
                     command: vec!["claude".into()],
                     cwd: None,
@@ -811,6 +922,7 @@ mod tests {
         let panes = (1..=n)
             .map(|i| PaneInfo {
                 id: PaneId(i),
+                workspace: octo_protocol::WorkspaceId(1),
                 name: format!("agent-{i}"),
                 command: vec!["sh".into()],
                 cwd: None,
@@ -825,6 +937,11 @@ mod tests {
         App::new(
             Welcome {
                 server_version: "t".into(),
+                workspaces: vec![octo_protocol::WorkspaceInfo {
+                    id: octo_protocol::WorkspaceId(1),
+                    name: "main".into(),
+                    cwd: None,
+                }],
                 panes,
                 profiles: vec![],
             },
@@ -833,6 +950,90 @@ mod tests {
             crate::app::LayoutOpts::default(),
             true,
         )
+    }
+
+    /// `many(n)` with panes 1.. in workspace 1 and a second workspace `two`.
+    fn with_bar() -> App {
+        let mut app = many(2);
+        app.on_server(octo_protocol::ServerMsg::WorkspaceAdded(
+            octo_protocol::WorkspaceInfo {
+                id: WorkspaceId(2),
+                name: "two".into(),
+                cwd: None,
+            },
+        ));
+        app
+    }
+
+    fn row_text(term: &Terminal<TestBackend>, y: u16) -> String {
+        let buf = term.backend().buffer();
+        (0..buf.area.width)
+            .map(|x| buf[(x, y)].symbol().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn bar_hidden_with_one_workspace() {
+        let app = many(2);
+        assert!(
+            layout(Rect::new(0, 0, 120, 20), true, app.show_bar())
+                .bar
+                .is_none()
+        );
+        let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        assert!(!row_text(&term, 0).contains("main"));
+        let app = with_bar();
+        assert!(
+            layout(Rect::new(0, 0, 120, 20), true, app.show_bar())
+                .bar
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn bar_shows_waiting_count() {
+        let mut app = with_bar();
+        let mut waiting = app.panes[0].info.clone();
+        waiting.state = AgentState::Waiting;
+        waiting.workspace = WorkspaceId(2);
+        app.on_server(octo_protocol::ServerMsg::PaneUpdated(waiting));
+        let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let row = row_text(&term, 0);
+        assert!(row.contains("1:main"), "{row}");
+        assert!(row.contains("2:two"), "{row}");
+        assert!(row.contains("2:two ●1"), "{row}");
+        assert!(!row.contains("1:main ●"), "{row}");
+    }
+
+    #[test]
+    fn click_bar_switches() {
+        let mut app = with_bar();
+        let screen = Rect::new(0, 0, 120, 20);
+        // " 1:main " is 8 wide, then a gap, then " 2:two ".
+        assert_eq!(
+            hit(&app, screen, 2, 0),
+            Some(Target::Workspace(WorkspaceId(1)))
+        );
+        assert_eq!(
+            hit(&app, screen, 10, 0),
+            Some(Target::Workspace(WorkspaceId(2)))
+        );
+        assert_eq!(hit(&app, screen, 100, 0), None);
+        // Below the bar the sidebar starts on row 1.
+        assert_eq!(hit(&app, screen, 3, 1), Some(Target::Sidebar(PaneId(1))));
+        let target = hit(&app, screen, 10, 0);
+        let ev = ratatui::crossterm::event::MouseEvent {
+            kind: ratatui::crossterm::event::MouseEventKind::Down(
+                ratatui::crossterm::event::MouseButton::Left,
+            ),
+            column: 10,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.on_mouse(ev, target);
+        assert_eq!(app.current, WorkspaceId(2));
     }
 
     #[test]
