@@ -30,7 +30,7 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 
 - `octo` (no arguments) connects to the session's daemon, starting it if needed
   (`octo server --daemon`, which calls `setsid` so closing the terminal doesn't
-  take it down), then runs the TUI. Detaching (Ctrl-B d) leaves agents running.
+  take it down), then runs the TUI. Detaching (Ctrl-B d) leaves agents running; Ctrl-B q (after a y/n confirmation) stops the daemon and every agent.
 - Socket: `$XDG_RUNTIME_DIR/octo/<session>.sock` (fallback `/tmp/octo-<uid>/`),
   directory 0700, socket 0600. The daemon log is next to it: `<session>.log`.
 - Saved panes: `$XDG_STATE_HOME/octo/<session>.panes.json` (fallback

@@ -172,13 +172,15 @@ pub enum Pending {
     Merge(PaneId),
     Discard(PaneId),
     CloseWorkspace(WorkspaceId),
+    /// Stop the daemon and every agent in it.
+    Quit,
 }
 
 impl Pending {
     pub fn pane(self) -> Option<PaneId> {
         match self {
             Pending::Merge(pane) | Pending::Discard(pane) => Some(pane),
-            Pending::CloseWorkspace(_) => None,
+            Pending::CloseWorkspace(_) | Pending::Quit => None,
         }
     }
 }
@@ -1170,6 +1172,7 @@ impl App {
             Pending::Merge(pane) => ClientMsg::Merge { pane },
             Pending::Discard(pane) => ClientMsg::Discard { pane },
             Pending::CloseWorkspace(workspace) => ClientMsg::CloseWorkspace { workspace },
+            Pending::Quit => ClientMsg::Shutdown,
         };
         vec![Action::Send(msg)]
     }
@@ -1298,6 +1301,7 @@ impl App {
                     self.mode = Mode::Confirm(Pending::Discard(pane));
                 }
             }
+            KeyCode::Char('q') => self.mode = Mode::Confirm(Pending::Quit),
             KeyCode::Char('d') => return vec![Action::Detach],
             _ => {}
         }
@@ -1628,6 +1632,24 @@ mod tests {
 
     fn ctrl(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn prefix_q_asks_then_shuts_the_server_down() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.on_key(prefix());
+        assert!(a.on_key(press(KeyCode::Char('q'))).is_empty());
+        assert_eq!(a.mode, Mode::Confirm(Pending::Quit));
+        assert_eq!(
+            a.on_key(press(KeyCode::Char('y'))),
+            vec![Action::Send(ClientMsg::Shutdown)]
+        );
+        assert_eq!(a.mode, Mode::Normal);
+
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('q')));
+        assert!(a.on_key(press(KeyCode::Char('n'))).is_empty());
+        assert_eq!(a.mode, Mode::Normal);
     }
 
     #[test]

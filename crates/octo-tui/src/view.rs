@@ -544,6 +544,7 @@ fn confirm_prompt(app: &App, pending: Pending) -> String {
                 .map_or("this workspace", |w| w.name.as_str());
             format!("close workspace {name} and kill its agents? y/n")
         }
+        Pending::Quit => "quit octo and stop every agent? y/n".to_owned(),
     }
 }
 
@@ -596,7 +597,9 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 key("["),
                 Span::raw(" scroll  "),
                 key("d"),
-                Span::raw(" detach"),
+                Span::raw(" detach  "),
+                key("q"),
+                Span::raw(" quit"),
             ]);
             spans
         }
