@@ -1,4 +1,4 @@
-//! Where the daemon's socket, logs and saved state live.
+//! Where the daemon's socket, logs, saved state and config file live.
 
 use std::path::PathBuf;
 
@@ -43,6 +43,27 @@ fn state_dir(xdg_state: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
     }
 }
 
+/// The user's config file: `$XDG_CONFIG_HOME/octo/config.toml`, or
+/// `~/.config/octo/config.toml`.
+pub fn config_path() -> PathBuf {
+    config_dir(
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
+    .join("config.toml")
+}
+
+fn config_dir(xdg_config: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
+    // The XDG spec says relative paths must be ignored.
+    if let Some(dir) = xdg_config.filter(|d| d.is_absolute()) {
+        return dir.join("octo");
+    }
+    match home.filter(|d| d.is_absolute()) {
+        Some(home) => home.join(".config/octo"),
+        None => runtime_dir(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,5 +78,18 @@ mod tests {
         let fallback = PathBuf::from("/home/u/.local/state/octo");
         assert_eq!(state_dir(None, home.clone()), fallback);
         assert_eq!(state_dir(Some("".into()), home), fallback);
+    }
+
+    #[test]
+    fn config_dir_prefers_xdg_then_home() {
+        let home = Some(PathBuf::from("/home/u"));
+        assert_eq!(
+            config_dir(Some("/cfg".into()), home.clone()),
+            PathBuf::from("/cfg/octo")
+        );
+        let fallback = PathBuf::from("/home/u/.config/octo");
+        assert_eq!(config_dir(None, home.clone()), fallback);
+        assert_eq!(config_dir(Some("relative".into()), home), fallback);
+        assert_eq!(config_dir(None, None), runtime_dir());
     }
 }

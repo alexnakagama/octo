@@ -150,7 +150,7 @@ fn draw_pane(f: &mut Frame, app: &App, areas: &Areas) {
         let msg = Paragraph::new(vec![
             Line::from("No agents running.").bold(),
             Line::from(""),
-            Line::from("Press Ctrl-Space then c to start one."),
+            Line::from(format!("Press {} then c to start one.", app.prefix)),
         ])
         .centered();
         let y = areas.term.y + areas.term.height / 2;
@@ -247,7 +247,8 @@ fn confirm_prompt(app: &App, pending: Pending) -> String {
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
-    let key = |k: &'static str| Span::styled(k, Style::default().fg(Color::Cyan).bold());
+    let key_style = Style::default().fg(Color::Cyan).bold();
+    let key = |k: &'static str| Span::styled(k, key_style);
     let mut spans: Vec<Span> = match app.mode {
         Mode::Prefix => {
             let mut spans = vec![
@@ -347,7 +348,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         )],
         Mode::Normal => vec![
             Span::raw(" "),
-            key("Ctrl-Space"),
+            Span::styled(app.prefix.to_string(), key_style),
             Span::raw(" commands"),
             Span::raw(format!("  ·  {} agents", app.panes.len())).dark_gray(),
         ],
@@ -420,6 +421,7 @@ mod tests {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::*;
+    use crate::app::Prefix;
 
     #[test]
     fn layout_hides_sidebar_when_narrow() {
@@ -450,6 +452,7 @@ mod tests {
                 profiles: vec!["claude".into()],
             },
             None,
+            Prefix::default(),
         );
         let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
         term.draw(|f| draw(f, &app)).unwrap();
@@ -488,6 +491,7 @@ mod tests {
                 profiles: vec!["claude".into()],
             },
             None,
+            Prefix::default(),
         )
     }
 

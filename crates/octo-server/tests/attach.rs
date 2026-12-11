@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use octo_client::{ClientError, Connection, connect};
+use octo_core::profile;
 use octo_protocol::{
     AgentState, ClientKind, ClientMsg, HookEvent, PROTOCOL_VERSION, PaneId, ServerMsg, Size,
     SpawnRequest,
@@ -25,6 +26,7 @@ async fn start_server_with(notifier: Notifier) -> (tempfile::TempDir, PathBuf) {
         agent_hooks: None,
         notifier,
         state_path: None,
+        profiles: profile::builtin(),
     };
     tokio::spawn(run(config));
     wait_for(&socket).await;
@@ -397,6 +399,7 @@ async fn restore_brings_panes_back_after_a_restart() {
         agent_hooks: None,
         notifier: Notifier::Off,
         state_path: Some(dir.path().join("state/test.panes.json")),
+        profiles: profile::builtin(),
     };
 
     let server = tokio::spawn(run(config.clone()));

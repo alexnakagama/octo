@@ -1,7 +1,7 @@
 //! Agent profiles (ADR 0003): what to run for a named agent.
 //!
-//! Built in for now; a TOML config file can extend this list later without
-//! changing the engine.
+//! The engine takes the list from its config: the built-ins, plus whatever
+//! the caller merged into them.
 
 use std::path::Path;
 
@@ -27,6 +27,8 @@ pub struct AgentProfile {
     pub name: String,
     pub command: Vec<String>,
     pub hooks: AgentHooks,
+    /// Extra environment for the agent. A spawn request's own env wins.
+    pub env: Vec<(String, String)>,
 }
 
 fn profile(name: &str, command: &[&str], hooks: AgentHooks) -> AgentProfile {
@@ -34,6 +36,7 @@ fn profile(name: &str, command: &[&str], hooks: AgentHooks) -> AgentProfile {
         name: name.to_owned(),
         command: command.iter().map(|s| (*s).to_owned()).collect(),
         hooks,
+        env: Vec::new(),
     }
 }
 
@@ -47,8 +50,20 @@ pub fn builtin() -> Vec<AgentProfile> {
     ]
 }
 
-pub fn resolve(name: &str) -> Option<AgentProfile> {
-    builtin().into_iter().find(|p| p.name == name)
+/// Adds `extra` to `base`. A profile with a known name replaces that entry in
+/// place; new names go to the end.
+pub fn merge(mut base: Vec<AgentProfile>, extra: Vec<AgentProfile>) -> Vec<AgentProfile> {
+    for profile in extra {
+        match base.iter_mut().find(|p| p.name == profile.name) {
+            Some(slot) => *slot = profile,
+            None => base.push(profile),
+        }
+    }
+    base
+}
+
+pub fn resolve(profiles: &[AgentProfile], name: &str) -> Option<AgentProfile> {
+    profiles.iter().find(|p| p.name == name).cloned()
 }
 
 /// Extra arguments that make an agent report its state through `octo hook`.
@@ -116,6 +131,25 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn profile_merge_replaces_in_place_and_appends_new_names() {
+        let base = vec![
+            profile("claude", &["claude"], AgentHooks::Claude),
+            profile("codex", &["codex"], AgentHooks::None),
+        ];
+        let extra = vec![
+            profile("aider", &["aider"], AgentHooks::None),
+            profile("claude", &["claude", "--model", "opus"], AgentHooks::Claude),
+        ];
+        let merged = merge(base, extra);
+
+        let names: Vec<&str> = merged.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["claude", "codex", "aider"]);
+        let claude = resolve(&merged, "claude").unwrap();
+        assert_eq!(claude.command, ["claude", "--model", "opus"]);
+        assert!(resolve(&merged, "missing").is_none());
     }
 
     #[test]

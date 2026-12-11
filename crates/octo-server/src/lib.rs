@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use octo_core::manifest::{self, Manifest, SavedPane};
+use octo_core::profile::AgentProfile;
 use octo_core::{Engine, EngineConfig, EngineEvent};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
@@ -39,6 +40,8 @@ pub struct ServerConfig {
     /// Where panes are saved, to be restored at the next start; None disables
     /// both.
     pub state_path: Option<PathBuf>,
+    /// The agents a pane can be spawned from, in menu order.
+    pub profiles: Vec<AgentProfile>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -68,6 +71,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
     let engine = Engine::new(EngineConfig {
         socket_path: Some(path.clone()),
         agent_hooks: config.agent_hooks,
+        profiles: config.profiles,
         ..EngineConfig::default()
     });
     // Before accepting connections, so the first client sees every pane.

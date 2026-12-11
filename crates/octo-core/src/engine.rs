@@ -13,7 +13,7 @@ use tokio::sync::broadcast;
 use crate::agent::{AgentTracker, Heuristics};
 use crate::manifest::{SavedPane, SavedWorktree};
 use crate::pane::{Pane, PaneParts, PaneState};
-use crate::profile;
+use crate::profile::{self, AgentProfile};
 use crate::sync::lock;
 use crate::term::Emulator;
 use crate::worktree::{self, Cleanup, Worktree};
@@ -23,6 +23,9 @@ const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
 
 /// A resumed agent that fails sooner than this is started again from scratch.
 const RESUME_GRACE: Duration = Duration::from_secs(2);
+
+/// Environment variables to set for a pane, as name and value.
+type Env = Vec<(String, String)>;
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -34,6 +37,8 @@ pub struct EngineConfig {
     pub heuristics: Heuristics,
     /// octo executable used by injected agent hooks; None disables them.
     pub agent_hooks: Option<PathBuf>,
+    /// The agents a pane can be spawned from, in menu order.
+    pub profiles: Vec<AgentProfile>,
 }
 
 impl Default for EngineConfig {
@@ -43,6 +48,7 @@ impl Default for EngineConfig {
             event_capacity: 4096,
             heuristics: Heuristics::default(),
             agent_hooks: None,
+            profiles: profile::builtin(),
         }
     }
 }
@@ -123,7 +129,8 @@ impl Engine {
     }
 
     pub fn profiles(&self) -> Vec<String> {
-        profile::builtin().into_iter().map(|p| p.name).collect()
+        let profiles = &self.inner.config.profiles;
+        profiles.iter().map(|p| p.name.clone()).collect()
     }
 
     pub fn panes(&self) -> Vec<PaneInfo> {
@@ -140,7 +147,9 @@ impl Engine {
     }
 
     pub fn spawn(&self, req: SpawnRequest) -> Result<PaneId, CoreError> {
-        let command = resolve_command(&req, self.inner.config.agent_hooks.as_deref())?;
+        let config = &self.inner.config;
+        let (command, env) =
+            resolve_command(&req, &config.profiles, config.agent_hooks.as_deref())?;
         let name = req.name.clone().unwrap_or_else(|| req.profile.clone());
 
         let worktree = if req.worktree {
@@ -155,7 +164,7 @@ impl Engine {
             None
         };
 
-        let result = self.start_pane(&req, command, name, worktree.clone(), None);
+        let result = self.start_pane(&req, command, env, name, worktree.clone(), None);
         if result.is_err()
             && let Some(wt) = &worktree
         {
@@ -192,8 +201,10 @@ impl Engine {
             cwd: saved.cwd.clone(),
             ..SpawnRequest::profile(&saved.profile)
         };
-        let mut command = resolve_command(&req, self.inner.config.agent_hooks.as_deref())?;
-        let resume = resume_command(saved, &command);
+        let config = &self.inner.config;
+        let (mut command, env) =
+            resolve_command(&req, &config.profiles, config.agent_hooks.as_deref())?;
+        let resume = resume_command(saved, &config.profiles, &command);
         let resumed = !resume.is_empty();
         command.extend(resume);
 
@@ -204,7 +215,8 @@ impl Engine {
             .transpose()
             .map_err(|e| CoreError::Worktree(e.to_string()))?;
         // A failure leaves the worktree alone: it may hold work.
-        let id = self.start_pane(&req, command, saved.name.clone(), worktree, Some(saved))?;
+        let name = saved.name.clone();
+        let id = self.start_pane(&req, command, env, name, worktree, Some(saved))?;
         if resumed {
             self.watch_resume(id, saved.clone())?;
         }
@@ -265,6 +277,7 @@ impl Engine {
         &self,
         req: &SpawnRequest,
         command: Vec<String>,
+        env: Env,
         name: String,
         worktree: Option<Worktree>,
         restoring: Option<&SavedPane>,
@@ -298,7 +311,8 @@ impl Engine {
         if let Some(socket) = &self.inner.config.socket_path {
             cmd.env(ENV_SOCKET, socket);
         }
-        for (k, v) in &req.env {
+        // The request comes last, so it wins over the profile.
+        for (k, v) in env.iter().chain(&req.env) {
             cmd.env(k, v);
         }
 
@@ -550,34 +564,40 @@ impl Engine {
     }
 }
 
-/// The command a spawn request runs: its own if it has one, otherwise the
-/// profile's, with state hooks added when `agent_hooks` is set.
+/// The command a spawn request runs and the profile's env. The command is the
+/// request's own if it has one, otherwise the profile's, with state hooks added
+/// when `agent_hooks` is set.
 fn resolve_command(
     req: &SpawnRequest,
+    profiles: &[AgentProfile],
     agent_hooks: Option<&Path>,
-) -> Result<Vec<String>, CoreError> {
-    let command = if req.command.is_empty() {
-        let profile = profile::resolve(&req.profile)
-            .ok_or_else(|| CoreError::UnknownProfile(req.profile.clone()))?;
+) -> Result<(Vec<String>, Env), CoreError> {
+    let profile = profile::resolve(profiles, &req.profile);
+    let (command, env) = if req.command.is_empty() {
+        let profile = profile.ok_or_else(|| CoreError::UnknownProfile(req.profile.clone()))?;
         let mut command = profile.command;
         if let Some(octo) = agent_hooks {
             command.extend(profile::hook_args(profile.hooks, octo));
         }
-        command
+        (command, profile.env)
     } else {
-        req.command.clone()
+        // A custom command doesn't need a known profile, but gets its env.
+        (
+            req.command.clone(),
+            profile.map(|p| p.env).unwrap_or_default(),
+        )
     };
     if command.is_empty() {
         return Err(CoreError::EmptyCommand);
     }
-    Ok(command)
+    Ok((command, env))
 }
 
 /// The arguments that make `command` take up the saved conversation. Empty if
 /// there is none to resume.
-fn resume_command(saved: &SavedPane, command: &[String]) -> Vec<String> {
-    let (Some(session), Some(profile)) = (&saved.agent_session, profile::resolve(&saved.profile))
-    else {
+fn resume_command(saved: &SavedPane, profiles: &[AgentProfile], command: &[String]) -> Vec<String> {
+    let profile = profile::resolve(profiles, &saved.profile);
+    let (Some(session), Some(profile)) = (&saved.agent_session, profile) else {
         return Vec::new();
     };
     // A custom command is only resumed if it runs the profile's program and
@@ -627,10 +647,51 @@ mod tests {
         }
     }
 
+    fn resolve_builtin(req: &SpawnRequest, agent_hooks: Option<&Path>) -> Vec<String> {
+        resolve_command(req, &profile::builtin(), agent_hooks)
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn configured_profile_is_listed_and_spawns_with_its_env() {
+        let custom = AgentProfile {
+            name: "custom".into(),
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                r#"printf '%s %s' "$OCTO_TEST_A" "$OCTO_TEST_B""#.into(),
+            ],
+            hooks: profile::AgentHooks::None,
+            env: vec![
+                ("OCTO_TEST_A".into(), "profile-a".into()),
+                ("OCTO_TEST_B".into(), "profile-b".into()),
+            ],
+        };
+        let engine = Engine::new(EngineConfig {
+            profiles: profile::merge(profile::builtin(), vec![custom]),
+            ..EngineConfig::default()
+        });
+        assert_eq!(engine.profiles(), ["claude", "codex", "shell", "custom"]);
+
+        let mut rx = engine.subscribe();
+        let id = engine
+            .spawn(SpawnRequest {
+                env: vec![("OCTO_TEST_B".into(), "request-b".into())],
+                ..SpawnRequest::profile("custom")
+            })
+            .unwrap();
+        let mut text = String::new();
+        wait_for(&mut rx, |ev| {
+            text.push_str(&output_text(std::slice::from_ref(ev), id));
+            text.contains("profile-a request-b")
+        });
+    }
+
     #[test]
     fn resolve_command_adds_hooks_to_the_claude_profile() {
         let req = SpawnRequest::profile("claude");
-        let command = resolve_command(&req, Some(Path::new("/usr/bin/octo"))).unwrap();
+        let command = resolve_builtin(&req, Some(Path::new("/usr/bin/octo")));
         assert_eq!(command.len(), 3);
         assert_eq!(command[..2], ["claude", "--settings"]);
         assert!(command[2].contains("'/usr/bin/octo' hook Stop"));
@@ -639,7 +700,7 @@ mod tests {
     #[test]
     fn resolve_command_without_hooks_is_the_profile_command() {
         let req = SpawnRequest::profile("claude");
-        assert_eq!(resolve_command(&req, None).unwrap(), ["claude"]);
+        assert_eq!(resolve_builtin(&req, None), ["claude"]);
     }
 
     #[test]
@@ -648,7 +709,7 @@ mod tests {
             command: vec!["claude".into(), "--resume".into()],
             ..SpawnRequest::profile("claude")
         };
-        let command = resolve_command(&req, Some(Path::new("/usr/bin/octo"))).unwrap();
+        let command = resolve_builtin(&req, Some(Path::new("/usr/bin/octo")));
         assert_eq!(command, req.command);
     }
 

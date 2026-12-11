@@ -1,3 +1,5 @@
+Status: done 2026-12-11
+
 # Config file
 **Goal:** one TOML file, `$XDG_CONFIG_HOME/octo/config.toml` (fallback `~/.config/octo/config.toml`), sets the agent profiles, the prefix key, the notifier and the agent-hooks toggle.   **ADR:** to write: `docs/decisions/0009-config-file.md`
 

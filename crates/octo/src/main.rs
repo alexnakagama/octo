@@ -1,5 +1,6 @@
 //! The `octo` command: attach (default), server, new, ls, hook, kill-server.
 
+mod config;
 mod hook;
 
 use std::path::{Path, PathBuf};
@@ -111,9 +112,16 @@ fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<()> {
     let socket = paths::socket_path(&cli.session);
-    match cli.command.unwrap_or(Cmd::Attach) {
-        Cmd::Attach => attach(&cli.session, &socket, cli.notify).await,
-        Cmd::Server { daemon } => server(&cli.session, socket, daemon).await,
+    let command = cli.command.unwrap_or(Cmd::Attach);
+    // A broken config stops everything but the commands that must keep
+    // working without it: agent hooks and stopping the daemon.
+    let config = match command {
+        Cmd::Hook { .. } | Cmd::KillServer { .. } => config::Config::default(),
+        _ => config::load(&paths::config_path())?,
+    };
+    match command {
+        Cmd::Attach => attach(&cli.session, &socket, cli.notify, config).await,
+        Cmd::Server { daemon } => server(&cli.session, socket, daemon, config).await,
         Cmd::New {
             profile,
             name,
@@ -162,7 +170,12 @@ fn start_daemon(session: &str) -> std::io::Result<()> {
         .map(drop)
 }
 
-async fn attach(session: &str, socket: &Path, notify: NotifyStyle) -> Result<()> {
+async fn attach(
+    session: &str,
+    socket: &Path,
+    notify: NotifyStyle,
+    config: config::Config,
+) -> Result<()> {
     if std::env::var_os(ENV_PANE_ID).is_some() {
         bail!("already inside an octo pane; refusing to nest (unset {ENV_PANE_ID} to override)");
     }
@@ -171,6 +184,7 @@ async fn attach(session: &str, socket: &Path, notify: NotifyStyle) -> Result<()>
     let opts = octo_tui::TuiOptions {
         cwd: current_dir(),
         notify,
+        prefix: config.prefix,
     };
     let exit = octo_tui::run(conn, welcome, opts).await?;
     match exit {
@@ -180,7 +194,12 @@ async fn attach(session: &str, socket: &Path, notify: NotifyStyle) -> Result<()>
     Ok(())
 }
 
-async fn server(session: &str, socket: PathBuf, daemon: bool) -> Result<()> {
+async fn server(
+    session: &str,
+    socket: PathBuf,
+    daemon: bool,
+    config: config::Config,
+) -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_env("OCTO_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     if daemon {
@@ -203,22 +222,38 @@ async fn server(session: &str, socket: PathBuf, daemon: bool) -> Result<()> {
     }
     octo_server::run(octo_server::ServerConfig {
         socket_path: socket,
-        agent_hooks: agent_hooks_exe(),
-        notifier: octo_server::Notifier::from_env(std::env::var("OCTO_NOTIFY_CMD").ok().as_deref()),
+        agent_hooks: agent_hooks_exe(config.agent_hooks),
+        notifier: octo_server::Notifier::from_env(
+            notify_cmd(std::env::var("OCTO_NOTIFY_CMD").ok(), config.notify_cmd).as_deref(),
+        ),
         state_path: Some(paths::state_path(session)),
+        profiles: octo_core::profile::merge(octo_core::profile::builtin(), config.profiles),
     })
     .await?;
     Ok(())
 }
 
 /// The executable that injected agent hooks call, unless `OCTO_AGENT_HOOKS`
-/// turns them off.
-fn agent_hooks_exe() -> Option<PathBuf> {
+/// or the config file turns them off. The env var wins.
+fn agent_hooks_exe(config: Option<bool>) -> Option<PathBuf> {
     let value = std::env::var("OCTO_AGENT_HOOKS").ok();
-    if !hooks_enabled(value.as_deref()) {
+    if !hooks_setting(value.as_deref(), config) {
         return None;
     }
     std::env::current_exe().ok()
+}
+
+/// `OCTO_AGENT_HOOKS` if set, else the config file, else on.
+fn hooks_setting(env: Option<&str>, config: Option<bool>) -> bool {
+    match env {
+        Some(_) => hooks_enabled(env),
+        None => config.unwrap_or(true),
+    }
+}
+
+/// `OCTO_NOTIFY_CMD` if set, else the config file's `notify_cmd`.
+fn notify_cmd(env: Option<String>, config: Option<String>) -> Option<String> {
+    env.or(config)
 }
 
 fn hooks_enabled(value: Option<&str>) -> bool {
@@ -331,5 +366,18 @@ mod tests {
         for value in ["off", "0", "false", "OFF", "False"] {
             assert!(!hooks_enabled(Some(value)), "{value}");
         }
+    }
+
+    #[test]
+    fn env_wins_over_the_config_file() {
+        assert!(hooks_setting(None, None));
+        assert!(!hooks_setting(None, Some(false)));
+        assert!(hooks_setting(Some("on"), Some(false)));
+        assert!(!hooks_setting(Some("off"), Some(true)));
+
+        let some = |s: &str| Some(s.to_owned());
+        assert_eq!(notify_cmd(some("a"), some("b")), some("a"));
+        assert_eq!(notify_cmd(None, some("b")), some("b"));
+        assert_eq!(notify_cmd(None, None), None);
     }
 }

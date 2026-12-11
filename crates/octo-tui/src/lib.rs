@@ -8,6 +8,7 @@ mod notify;
 mod view;
 mod widget;
 
+pub use app::Prefix;
 pub use notify::NotifyStyle;
 
 use std::io::{self, Write};
@@ -38,6 +39,8 @@ pub struct TuiOptions {
     pub cwd: Option<String>,
     /// How to tell the user that a pane is waiting.
     pub notify: NotifyStyle,
+    /// The key that starts an octo command.
+    pub prefix: Prefix,
 }
 
 /// Why the TUI stopped.
@@ -99,7 +102,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
         }
     });
 
-    let mut app = App::new(welcome, opts.cwd);
+    let mut app = App::new(welcome, opts.cwd, opts.prefix);
     let mut tick = tokio::time::interval(TICK);
     let exit = 'main: loop {
         let size = terminal.size()?;

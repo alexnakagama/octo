@@ -7,7 +7,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0005](decisions/0005-worktree-per-agent.md) (worktree per agent),
 [0006](decisions/0006-review-and-merge.md) (review and merge),
 [0007](decisions/0007-daemon-notifications.md) (notifications while detached),
-[0008](decisions/0008-session-restore.md) (session restore).
+[0008](decisions/0008-session-restore.md) (session restore),
+[0009](decisions/0009-config-file.md) (config file).
 
 ## Processes
 
@@ -29,6 +30,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 - Saved panes: `$XDG_STATE_HOME/octo/<session>.panes.json` (fallback
   `~/.local/state/octo/`). `octo kill-server` keeps it, so the panes come back at the
   next start; `--forget` deletes it.
+- Config: `$XDG_CONFIG_HOME/octo/config.toml` (fallback `~/.config/octo/config.toml`),
+  read by the `octo` binary at startup ([ADR 0009](decisions/0009-config-file.md)).
 - A client and daemon with different `PROTOCOL_VERSION`s refuse each other.
   `octo kill-server` still works then: it sends the daemon SIGTERM.
 
@@ -108,8 +111,6 @@ and `Discard` answer with a `Notice` or an `Error`
   while the pane is on the alternate screen
   ([ADR 0002](decisions/0002-screen-sync.md#scrollback)).
 - One visible pane at a time (sidebar + focused pane); no tiled layouts.
-- Profiles are built in (`profile.rs`); a TOML config is planned.
-- Prefix key is fixed to Ctrl-Space.
 - A restored pane starts with an empty screen, and only Claude resumes its
   conversation ([ADR 0008](decisions/0008-session-restore.md)).
 - Diff, merge and discard run git synchronously, stalling the client that asked.

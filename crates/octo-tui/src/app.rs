@@ -1,6 +1,7 @@
 //! Client state and input handling. No I/O: events in, [`Action`]s out.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use octo_client::Welcome;
@@ -15,11 +16,75 @@ const FLASH_FOR: Duration = Duration::from_secs(4);
 /// Minimum gap between notifications for one pane; state heuristics can flap.
 const NOTIFY_COOLDOWN: Duration = Duration::from_secs(10);
 
-/// The prefix key: Ctrl-Space. Chosen because agent CLIs rarely bind it
-/// (Ctrl-B and Ctrl-O are used by Claude Code). TODO: make configurable.
-pub fn is_prefix(key: &KeyEvent) -> bool {
-    key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char(' ') | KeyCode::Char('@'))
+/// The key that starts an octo command. The default is Ctrl-Space, chosen
+/// because agent CLIs rarely bind it (Ctrl-B and Ctrl-O are used by Claude
+/// Code).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Prefix {
+    code: KeyCode,
+    modifiers: KeyModifiers,
+}
+
+impl Default for Prefix {
+    fn default() -> Self {
+        Prefix {
+            code: KeyCode::Char(' '),
+            modifiers: KeyModifiers::CONTROL,
+        }
+    }
+}
+
+impl Prefix {
+    /// Parses `C-Space` or `C-<char>`.
+    pub fn parse(s: &str) -> Result<Prefix, String> {
+        let invalid = || format!("invalid prefix `{s}`: expected `C-Space` or `C-<char>`");
+        let name = s.strip_prefix("C-").ok_or_else(invalid)?;
+        let c = if name == "Space" {
+            ' '
+        } else {
+            let mut chars = name.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => c.to_ascii_lowercase(),
+                _ => return Err(invalid()),
+            }
+        };
+        let prefix = Prefix {
+            code: KeyCode::Char(c),
+            ..Prefix::default()
+        };
+        match keys::encode(prefix.key(), false).as_deref() {
+            None => Err(format!("invalid prefix `{s}`: terminals can't send it")),
+            Some(b"\x1b" | b"\r" | b"\t") => Err(format!(
+                "invalid prefix `{s}`: terminals can't tell it from Esc, Enter or Tab"
+            )),
+            Some(_) => Ok(prefix),
+        }
+    }
+
+    /// The key press that sends this prefix to a program.
+    fn key(&self) -> KeyEvent {
+        KeyEvent::new(self.code, self.modifiers)
+    }
+
+    /// Whether `key` is the prefix. Characters are compared by the byte they
+    /// send, because terminals report some under another name (Ctrl-Space as
+    /// Ctrl-@, Ctrl-\ as Ctrl-4).
+    pub fn matches(&self, key: &KeyEvent) -> bool {
+        matches!(key.code, KeyCode::Char(_))
+            && key.modifiers.contains(self.modifiers)
+            && keys::encode(KeyEvent::new(key.code, self.modifiers), false)
+                == keys::encode(self.key(), false)
+    }
+}
+
+impl fmt::Display for Prefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.code {
+            KeyCode::Char(' ') => f.write_str("Ctrl-Space"),
+            KeyCode::Char(c) => write!(f, "Ctrl-{}", c.to_ascii_uppercase()),
+            code => write!(f, "Ctrl-{code}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +156,7 @@ pub struct App {
     /// Set while [`Mode::Diff`] is open, or a merge is confirmed from it.
     pub diff: Option<DiffView>,
     pub profiles: Vec<String>,
+    pub prefix: Prefix,
     pub show_sidebar: bool,
     pub frame: usize,
     flash: Option<(String, Instant)>,
@@ -105,7 +171,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(welcome: Welcome, cwd: Option<String>) -> Self {
+    pub fn new(welcome: Welcome, cwd: Option<String>, prefix: Prefix) -> Self {
         let panes: Vec<PaneEntry> = welcome
             .panes
             .into_iter()
@@ -128,6 +194,7 @@ impl App {
             mode,
             diff: None,
             profiles: welcome.profiles,
+            prefix,
             show_sidebar: true,
             frame: 0,
             flash: None,
@@ -516,7 +583,7 @@ impl App {
     }
 
     fn on_key_normal(&mut self, key: KeyEvent) -> Vec<Action> {
-        if is_prefix(&key) {
+        if self.prefix.matches(&key) {
             self.mode = Mode::Prefix;
             return Vec::new();
         }
@@ -524,7 +591,10 @@ impl App {
             return Vec::new();
         };
         if entry.info.state.is_exited() {
-            self.set_flash("this agent has exited: Ctrl-Space x closes it");
+            self.set_flash(format!(
+                "this agent has exited: {} x closes it",
+                self.prefix
+            ));
             return Vec::new();
         }
         let app_cursor = entry.mirror.screen().application_cursor();
@@ -535,16 +605,12 @@ impl App {
     }
 
     fn on_key_prefix(&mut self, key: KeyEvent) -> Vec<Action> {
-        if is_prefix(&key) {
-            // Prefix twice sends a literal Ctrl-Space.
+        if self.prefix.matches(&key) {
+            // Prefix twice sends the prefix key itself.
             return self
                 .focused
-                .map(|pane| {
-                    vec![Action::Send(ClientMsg::Input {
-                        pane,
-                        data: vec![0],
-                    })]
-                })
+                .zip(keys::encode(self.prefix.key(), false))
+                .map(|(pane, data)| vec![Action::Send(ClientMsg::Input { pane, data })])
                 .unwrap_or_default();
         }
         match key.code {
@@ -674,6 +740,7 @@ mod tests {
                 profiles: vec!["claude".into(), "shell".into()],
             },
             Some("/repo".into()),
+            Prefix::default(),
         )
     }
 
@@ -757,6 +824,67 @@ mod tests {
         );
         a.on_key(prefix());
         assert_eq!(a.on_key(press(KeyCode::Char('d'))), vec![Action::Detach]);
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn default_prefix_is_ctrl_space() {
+        let p = Prefix::default();
+        assert_eq!(Prefix::parse("C-Space"), Ok(p));
+        assert!(p.matches(&ctrl(' ')));
+        assert!(p.matches(&ctrl('@')));
+        assert!(!p.matches(&press(KeyCode::Char(' '))));
+        assert!(!p.matches(&ctrl('a')));
+        assert_eq!(p.to_string(), "Ctrl-Space");
+    }
+
+    #[test]
+    fn parses_prefix_chars() {
+        let p = Prefix::parse("C-a").unwrap();
+        assert_eq!(Prefix::parse("C-A"), Ok(p));
+        assert!(p.matches(&ctrl('a')));
+        assert!(!p.matches(&press(KeyCode::Char('a'))));
+        assert!(!p.matches(&ctrl(' ')));
+        assert_eq!(p.to_string(), "Ctrl-A");
+        // Legacy terminals report Ctrl-\ as Ctrl-4.
+        assert!(Prefix::parse("C-\\").unwrap().matches(&ctrl('4')));
+    }
+
+    #[test]
+    fn rejects_bad_prefixes() {
+        for s in [
+            "", "a", "C-", "C-ab", "M-a", "C-space", "C-é", "C-[", "C-m", "C-M", "C-i",
+        ] {
+            assert!(Prefix::parse(s).is_err(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn custom_prefix_replaces_ctrl_space() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.prefix = Prefix::parse("C-a").unwrap();
+        let send = |data: u8| {
+            vec![Action::Send(ClientMsg::Input {
+                pane: PaneId(1),
+                data: vec![data],
+            })]
+        };
+        assert_eq!(a.on_key(ctrl(' ')), send(0));
+        assert_eq!(a.mode, Mode::Normal);
+        assert!(a.on_key(ctrl('a')).is_empty());
+        assert_eq!(a.mode, Mode::Prefix);
+        assert_eq!(a.on_key(ctrl('a')), send(1), "a double prefix sends it");
+        assert_eq!(a.mode, Mode::Normal);
+
+        a.on_server(ServerMsg::PaneUpdated(info(
+            1,
+            AgentState::Exited { code: Some(0) },
+        )));
+        a.on_key(press(KeyCode::Char('x')));
+        assert_eq!(a.flash(), Some("this agent has exited: Ctrl-A x closes it"));
     }
 
     #[test]

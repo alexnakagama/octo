@@ -148,3 +148,37 @@ started it (usually your first `octo`). After changing it, restart the daemon wi
 Failures only show up in the daemon log. In particular, `notify-send` needs a D-Bus
 session, so a daemon started over SSH or from a TTY may not be able to show desktop
 notifications. A missing notifier program is logged only once.
+
+## Configuration
+
+octo reads `$XDG_CONFIG_HOME/octo/config.toml` (fallback
+`~/.config/octo/config.toml`). Without the file, everything keeps its default.
+
+```toml
+prefix = "C-a"              # C-<char> or C-Space (default)
+notify_cmd = "notify-send"  # same values as OCTO_NOTIFY_CMD
+agent_hooks = true          # false is the same as OCTO_AGENT_HOOKS=off
+
+[[profile]]
+name = "claude"             # same name as a built-in: replaces it
+command = ["claude", "--model", "opus"]
+hooks = "claude"            # "none" (default) or "claude"
+env = { FOO = "bar" }
+
+[[profile]]
+name = "aider"              # new name: added to the end of the menu
+command = ["aider"]
+```
+
+- Profiles are added to the built-ins. A request's own `env` wins over a profile's.
+- Precedence: `OCTO_NOTIFY_CMD` and `OCTO_AGENT_HOOKS` win over the file.
+- `C-[`, `C-m` and `C-i` are not valid prefixes (they are Esc, Enter and Tab).
+- An invalid file (bad TOML, unknown key, empty name or command, duplicate profile,
+  bad prefix) makes `octo` print the error and exit. `octo hook` and
+  `octo kill-server` ignore the file.
+- The file is read once at startup. The daemon uses the profiles, notifier and
+  hooks setting it started with, so after changing them run `octo kill-server`
+  (the panes come back at the next start). A new `prefix` applies the next time you
+  attach.
+- If a saved pane's profile is no longer in the file, that pane isn't restored (the
+  daemon logs it); the others are.
