@@ -427,7 +427,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             d.rect,
         );
     }
-    if fades_background(app) {
+    if fades_background(app, f.area()) {
         let above = Rect {
             height: areas.status.y.saturating_sub(f.area().y),
             ..f.area()
@@ -470,11 +470,92 @@ pub fn draw(f: &mut Frame, app: &App) {
     if app.mode == Mode::PrPreview {
         draw_pr_preview(f, app);
     }
+    if let Some((what, title)) = rename_target(app)
+        && !renames_in_place(app, f.area(), what)
+    {
+        let theme = app.theme();
+        let keys = hints(&theme, &[("enter", "save"), ("esc", "cancel")]);
+        draw_input_dialog(f, &theme, title, &app.input, keys);
+    }
+}
+
+/// The name being typed, and what to call its dialog.
+fn rename_target(app: &App) -> Option<(PromptFor, &'static str)> {
+    match app.mode {
+        Mode::Prompt(what @ PromptFor::Rename(_)) => Some((what, "rename workspace")),
+        Mode::Prompt(what @ PromptFor::RenamePane(_)) => Some((what, "rename agent")),
+        _ => None,
+    }
+}
+
+/// Whether the bar or the sidebar shows the entry being renamed. When neither
+/// can, a dialog asks for the name instead.
+fn renames_in_place(app: &App, screen: Rect, what: PromptFor) -> bool {
+    let areas = layout(screen, app.show_sidebar, app.show_bar());
+    match what {
+        PromptFor::Rename(workspace) => areas
+            .bar
+            .is_some_and(|bar| bar_entries(app, bar).iter().any(|e| e.0 == workspace)),
+        PromptFor::RenamePane(pane) => areas.sidebar.is_some_and(|sidebar| {
+            let inner = sidebar_block().inner(sidebar);
+            sidebar_rows(app, inner).iter().any(|r| r.0 == pane)
+        }),
+        PromptFor::Comment | PromptFor::PullRequest(_) => false,
+    }
+}
+
+/// `key action` pairs, as the status line and the dialogs list them.
+fn hints(theme: &Theme, pairs: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
+    let key_style = Style::default().fg(theme.accent).bold();
+    let mut spans = Vec::new();
+    for (i, &(key, action)) in pairs.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(key, key_style));
+        spans.push(Span::raw(format!(" {action}")));
+    }
+    spans
+}
+
+/// A centered box with one line of input above its keys.
+fn draw_input_dialog(
+    f: &mut Frame,
+    theme: &Theme,
+    title: &str,
+    input: &str,
+    keys: Vec<Span<'static>>,
+) {
+    let mut screen = f.area();
+    screen.height = screen.height.saturating_sub(1);
+    let columns = 60.min(screen.width);
+    let height = 5.min(screen.height);
+    let area = Rect::new(
+        screen.x + (screen.width - columns) / 2,
+        screen.y + (screen.height - height) / 2,
+        columns,
+        height,
+    );
+    let block = overlay_block(theme)
+        .title(format!(" {title} "))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    let room = usize::from(inner.width).saturating_sub(1);
+    let input = Line::from(format!("{}▏", truncate_start(input, room)));
+    f.render_widget(
+        Paragraph::new(vec![input, Line::default(), keys.into()]),
+        inner,
+    );
 }
 
 /// Whether a centered overlay is up. Menus that sit beside what they act on
 /// don't count, and the theme preview needs true colors.
-fn fades_background(app: &App) -> bool {
+fn fades_background(app: &App, screen: Rect) -> bool {
+    if let Some((what, _)) = rename_target(app) {
+        return !renames_in_place(app, screen, what);
+    }
     match app.mode {
         // On the welcome screen the agent list is the screen itself.
         Mode::Spawn { .. } => !app.workspace_empty(),
@@ -551,7 +632,18 @@ fn draw_menu(f: &mut Frame, app: &App, on: MenuFor, selected: usize) {
 
 /// The text of a workspace's bar entry: `N:name`, plus `●k` when `k` of its
 /// panes wait on the user.
-fn bar_label(app: &App, n: usize, ws: &octo_protocol::WorkspaceInfo) -> (String, usize) {
+/// While it is being renamed the entry is the input, cut to fit `room`.
+fn bar_label(
+    app: &App,
+    n: usize,
+    ws: &octo_protocol::WorkspaceInfo,
+    room: usize,
+) -> (String, usize) {
+    if app.mode == Mode::Prompt(PromptFor::Rename(ws.id)) {
+        let head = format!(" {n}:");
+        let input = truncate_start(&app.input, room.saturating_sub(width(&head) + 2));
+        return (format!("{head}{input}▏ "), 0);
+    }
     let waiting = app.waiting_in(ws.id);
     let mut label = format!(" {n}:{}", ws.name);
     if waiting > 0 {
@@ -561,6 +653,9 @@ fn bar_label(app: &App, n: usize, ws: &octo_protocol::WorkspaceInfo) -> (String,
     (label, waiting)
 }
 
+/// The least a bar entry needs to be renamed in place.
+const MIN_RENAME_ROOM: u16 = 12;
+
 /// Where each workspace's entry sits in the bar. The one source for both
 /// drawing and hit-testing; entries that don't fit are dropped.
 fn bar_entries(app: &App, bar: Rect) -> Vec<(WorkspaceId, Rect)> {
@@ -568,7 +663,14 @@ fn bar_entries(app: &App, bar: Rect) -> Vec<(WorkspaceId, Rect)> {
     let right = bar.x.saturating_add(bar.width);
     let mut out = Vec::new();
     for (i, ws) in app.workspaces.iter().enumerate() {
-        let w = bar_label(app, i + 1, ws).0.chars().count() as u16;
+        let room = right.saturating_sub(x);
+        let renaming = app.mode == Mode::Prompt(PromptFor::Rename(ws.id));
+        // Too narrow to type in: the dialog takes over.
+        if renaming && room < MIN_RENAME_ROOM {
+            break;
+        }
+        // Bounded by the bar's width.
+        let w = width(&bar_label(app, i + 1, ws, room.into()).0) as u16;
         if x.saturating_add(w) > right {
             break;
         }
@@ -586,7 +688,7 @@ fn draw_bar(f: &mut Frame, app: &App, bar: Rect) {
         let Some((i, ws)) = app.workspaces.iter().enumerate().find(|(_, w)| w.id == id) else {
             continue;
         };
-        let (label, waiting) = bar_label(app, i + 1, ws);
+        let (label, waiting) = bar_label(app, i + 1, ws, rect.width.into());
         let style = if id == app.current {
             Style::default().bg(theme.accent).fg(theme.on_accent).bold()
         } else if waiting > 0 {
@@ -695,6 +797,40 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
     let p = &app.panes[i];
     let muted = app.theme().muted;
     let (glyph, color) = state_glyph(p.info.state, app.frame, &app.theme());
+    // A full bar marks the focused agent; a thin one, agents that are on screen
+    // in a split but not focused.
+    let focused = app.focused() == Some(p.info.id);
+    let accent = Style::default().fg(app.theme().accent);
+    let bar = focused.then(|| Span::styled("▌", accent));
+    let mark = bar.clone().unwrap_or_else(|| {
+        if app.splits.as_ref().is_some_and(|t| t.contains(p.info.id)) {
+            Span::styled("▎", accent)
+        } else {
+            Span::raw(" ")
+        }
+    });
+    let second = |bar: Option<Span<'static>>| {
+        sidebar_detail(app, &p.info, bar.unwrap_or_else(|| Span::raw(" ")), total)
+    };
+    if app.mode == Mode::Prompt(PromptFor::RenamePane(p.info.id)) {
+        let number = format!("{n} ");
+        // The mark, the number, the glyph and the cursor.
+        let room = total.saturating_sub(width(&number) + 4);
+        let theme = app.theme();
+        let mut lines = vec![Line::from(vec![
+            mark,
+            Span::raw(number).fg(muted),
+            Span::styled(format!("{glyph} "), Style::default().fg(color)),
+            Span::styled(
+                format!("{}▏", truncate_start(&app.input, room)),
+                Style::default().bg(theme.accent).fg(theme.on_accent),
+            ),
+        ])];
+        if height > 1 {
+            lines.push(second(bar));
+        }
+        return lines;
+    }
     // The glyph says enough, except for the states that need the user.
     let label = match p.info.state {
         AgentState::Waiting | AgentState::Exited { .. } => p.info.state.label(),
@@ -728,18 +864,6 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
         .filter(|pr| width(pr) <= pad)
         .unwrap_or_default();
     pad -= width(&pr);
-    // A full bar marks the focused agent; a thin one, agents that are on screen
-    // in a split but not focused.
-    let focused = app.focused() == Some(p.info.id);
-    let accent = Style::default().fg(app.theme().accent);
-    let bar = focused.then(|| Span::styled("▌", accent));
-    let mark = bar.clone().unwrap_or_else(|| {
-        if app.splits.as_ref().is_some_and(|t| t.contains(p.info.id)) {
-            Span::styled("▎", accent)
-        } else {
-            Span::raw(" ")
-        }
-    });
     let mut lines = vec![Line::from(vec![
         mark,
         Span::raw(format!("{n} ")).fg(muted),
@@ -753,12 +877,7 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
         Span::styled(label, Style::default().fg(color)),
     ])];
     if height > 1 {
-        lines.push(sidebar_detail(
-            app,
-            &p.info,
-            bar.unwrap_or_else(|| Span::raw(" ")),
-            total,
-        ));
+        lines.push(second(bar));
     }
     lines
 }
@@ -1340,7 +1459,11 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             key("esc"),
             Span::raw(" cancel"),
         ],
-        Mode::Overview { .. } if app.reply.is_some() => reply_status(app, area.width),
+        Mode::Overview { .. } if app.reply.is_some() => {
+            let mut spans = vec![Span::raw(" ")];
+            spans.extend(reply_keys(app));
+            spans
+        }
         Mode::Overview { .. } | Mode::Navigator { .. } => {
             let overview = matches!(app.mode, Mode::Overview { .. });
             let arrows = if overview && overview_grid(app, f.area()).is_some() {
@@ -1406,12 +1529,17 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             key("esc"),
             Span::raw(" cancel"),
         ],
+        Mode::Prompt(PromptFor::Rename(_) | PromptFor::RenamePane(_)) => {
+            let mut spans = vec![Span::raw(" ")];
+            spans.extend(hints(theme, &[("enter", "save"), ("esc", "cancel")]));
+            spans
+        }
         Mode::Prompt(what) => {
             let label = match what {
-                PromptFor::Rename(_) => "rename workspace",
-                PromptFor::RenamePane(_) => "rename agent",
                 PromptFor::Comment => "comment",
                 PromptFor::PullRequest(_) => "PR title (commits and pushes everything)",
+                // Handled above: they are typed where the name is.
+                PromptFor::Rename(_) | PromptFor::RenamePane(_) => "rename",
             };
             // The end of a long input is where the typing happens.
             let room = usize::from(area.width).saturating_sub(width(label) + 4);
@@ -1455,43 +1583,43 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-/// The status line while a reply is open on an overview card.
-fn reply_status(app: &App, columns: u16) -> Vec<Span<'static>> {
+/// The keys of the open reply.
+fn reply_keys(app: &App) -> Vec<Span<'static>> {
     let theme = app.theme();
-    let Some(reply) = app.reply.as_ref() else {
-        return Vec::new();
-    };
-    let name = app
-        .panes
-        .iter()
-        .find(|p| p.info.id == reply.pane)
-        .map_or("", |p| p.info.name.as_str());
-    let badge = Style::default().bg(theme.accent).fg(theme.on_accent).bold();
-    match reply.kind {
-        ReplyKind::Text => {
-            let label = format!(" reply to {name}: ");
-            // A flash, such as why Enter didn't send, must stay in sight.
-            let flash = app.flash().map_or(0, |msg| width(msg) + 2);
-            let room = usize::from(columns).saturating_sub(width(&label) + flash + 2);
-            vec![Span::styled(
-                format!("{label}{}▏", truncate_start(&app.input, room)),
-                badge,
-            )]
-        }
-        ReplyKind::Keys => {
-            let key_style = Style::default().fg(theme.accent).bold();
-            vec![
-                Span::styled(format!(" answer {name}: "), badge),
-                Span::raw(" "),
-                Span::styled("1/2/3", key_style),
-                Span::raw(" choose  "),
-                Span::styled("d", key_style),
-                Span::raw(" deny  "),
-                Span::styled("esc", key_style),
-                Span::raw(" cancel"),
-            ]
-        }
+    match app.reply.as_ref().map(|r| r.kind) {
+        Some(ReplyKind::Text) => hints(&theme, &[("enter", "send"), ("esc", "cancel")]),
+        Some(ReplyKind::Keys) => hints(
+            &theme,
+            &[("1/2/3", "choose"), ("d", "deny"), ("esc", "cancel")],
+        ),
+        None => Vec::new(),
     }
+}
+
+/// The reply at the foot of its card: a rule, then the input or the keys.
+fn draw_card_reply(f: &mut Frame, app: &App, kind: ReplyKind, area: Rect) {
+    let theme = app.theme();
+    let [rule, row] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    let columns = usize::from(area.width);
+    f.render_widget(
+        Paragraph::new("─".repeat(columns)).style(Style::default().fg(theme.accent)),
+        rule,
+    );
+    let line = match kind {
+        ReplyKind::Text => {
+            // The prompt mark and the cursor.
+            let text = truncate_start(&app.input, columns.saturating_sub(3));
+            Line::from(vec![
+                Span::styled("› ", Style::default().fg(theme.accent).bold()),
+                Span::raw(format!("{text}▏")),
+            ])
+        }
+        ReplyKind::Keys => Line::from(reply_keys(app)),
+    };
+    f.render_widget(
+        Paragraph::new(line).style(Style::default().fg(theme.text)),
+        row,
+    );
 }
 
 /// The status line of the diff view: the comment under the cursor, or else
@@ -1932,6 +2060,17 @@ fn draw_overview(f: &mut Frame, app: &App, selected: usize) {
         }
         return;
     }
+    draw_overview_list(f, app, &order, selected);
+    // The list has no card to type in.
+    if let Some(reply) = &app.reply
+        && let Some(entry) = app.panes.iter().find(|p| p.info.id == reply.pane)
+    {
+        let title = format!("reply to {}", entry.info.name);
+        draw_input_dialog(f, &app.theme(), &title, &app.input, reply_keys(app));
+    }
+}
+
+fn draw_overview_list(f: &mut Frame, app: &App, order: &[PaneId], selected: usize) {
     let area = overview_area(f.area(), order.len());
     let inner_width = usize::from(area.width.saturating_sub(2));
     let now = octo_protocol::now_ms();
@@ -2051,8 +2190,14 @@ fn draw_card(f: &mut Frame, app: &App, entry: &PaneEntry, selected: bool, area: 
         block = block.title_bottom(Line::from(format!(" {text} ")).fg(color));
     }
 
-    let inner = block.inner(area);
+    let mut inner = block.inner(area);
     f.render_widget(block, area);
+    if let Some(reply) = app.reply.as_ref().filter(|r| r.pane == info.id) {
+        let [preview, foot] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(inner);
+        draw_card_reply(f, app, reply.kind, foot);
+        inner = preview;
+    }
     let screen = entry.mirror.live();
     let rows = cards::preview_rows(&screen, inner.height);
     f.render_widget(TermView::new(&screen).rows(&rows), inner);
@@ -2097,7 +2242,7 @@ fn navigator_workspace(app: &App, id: WorkspaceId) -> Line<'static> {
     let Some((i, ws)) = app.workspaces.iter().enumerate().find(|(_, w)| w.id == id) else {
         return Line::default();
     };
-    let (label, _) = bar_label(app, i + 1, ws);
+    let (label, _) = bar_label(app, i + 1, ws, usize::MAX);
     let mut spans = vec![Span::raw(label).fg(app.theme().accent).bold()];
     if id == app.current {
         spans.push(Span::raw("(current) ").fg(app.theme().muted));
@@ -2724,23 +2869,74 @@ mod tests {
     }
 
     #[test]
-    fn reply_status_shows_the_input_or_the_keys() {
+    fn reply_is_typed_in_the_card() {
         let mut app = worktree_app(AgentState::Idle, 1);
         app.panes[0].info.command = vec!["claude".into()];
-        let name = app.panes[0].info.name.clone();
+        app.overview_cols = 1;
         command(&mut app, 'o');
         assert!(screen(&app, 80, 20).contains("r reply"));
-        app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
-        app.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
-        assert!(screen(&app, 80, 20).contains(&format!("reply to {name}: g▏")));
-        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        press(&mut app, KeyCode::Char('r'));
+        press(&mut app, KeyCode::Char('g'));
+        let text = screen(&app, 80, 20);
+        let status = text.lines().last().unwrap();
+        assert!(text.contains("› g▏"), "{text}");
+        assert!(status.contains("enter send  esc cancel"), "{text}");
+        assert!(!status.contains('▏'), "{text}");
+        press(&mut app, KeyCode::Esc);
 
         set_activity(&mut app, octo_protocol::ActivityKind::Permission, "run rm");
-        app.overview_cols = 2;
-        app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        press(&mut app, KeyCode::Char('r'));
         let text = screen(&app, 80, 20);
-        assert!(text.contains(&format!("answer {name}:")));
-        assert!(text.contains("1/2/3 choose  d deny  esc cancel"));
+        let keys = "1/2/3 choose  d deny  esc cancel";
+        assert_eq!(text.matches(keys).count(), 2, "{text}");
+    }
+
+    #[test]
+    fn reply_in_the_list_opens_a_dialog() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.panes[0].info.command = vec!["claude".into()];
+        command(&mut app, 'o');
+        press(&mut app, KeyCode::Char('r'));
+        press(&mut app, KeyCode::Char('g'));
+        // Too short for a card.
+        let text = screen(&app, 80, 7);
+        assert!(text.contains("reply to claude"), "{text}");
+        assert!(text.contains("g▏"), "{text}");
+    }
+
+    #[test]
+    fn agent_is_renamed_in_the_sidebar() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        command(&mut app, 'r');
+        let text = screen(&app, 80, 20);
+        let status = text.lines().last().unwrap();
+        assert!(text.contains("1 ○ claude▏"), "{text}");
+        assert!(status.contains("enter save  esc cancel"), "{text}");
+        assert!(!text.contains("rename agent"), "{text}");
+        // Too narrow for a sidebar.
+        let text = screen(&app, 40, 20);
+        assert!(text.contains("rename agent"), "{text}");
+        assert!(text.contains("claude▏"), "{text}");
+    }
+
+    #[test]
+    fn workspace_is_renamed_in_the_bar() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        // With one workspace there is no bar.
+        command(&mut app, ',');
+        press(&mut app, KeyCode::Char('x'));
+        assert!(screen(&app, 80, 20).contains("rename workspace"));
+        press(&mut app, KeyCode::Esc);
+
+        let mut second = app.workspaces[0].clone();
+        second.id = octo_protocol::WorkspaceId(2);
+        second.name = "other".into();
+        app.workspaces.push(second);
+        command(&mut app, ',');
+        press(&mut app, KeyCode::Char('x'));
+        let text = screen(&app, 80, 20);
+        assert!(text.lines().next().unwrap().contains("1:x▏"), "{text}");
+        assert!(!text.contains("rename workspace"), "{text}");
     }
 
     #[test]

@@ -370,6 +370,8 @@ command = ["aider"]
   for a Rename/Close menu. Close asks for a `y` first (prefix `x` doesn't).
 - Rename an agent with prefix `r` (the prompt starts with its current name) or
   `octo rename <pane> <name>`. The name is saved with the pane and survives a restart.
+  Agents are renamed in the sidebar and workspaces (prefix `,`) in the bar; a dialog
+  asks instead when the entry isn't on screen.
 - Prefix `g` lists every workspace with its agents and shells; Enter (or a click)
   goes to the selected one.
 - Prefix `S` toggles the sidebar between creation order and attention order
