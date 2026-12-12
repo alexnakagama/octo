@@ -539,6 +539,43 @@ async fn open_pr_does_not_block_later_requests() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pr_requests_without_a_pull_request_answer_an_error() {
+    let (_dir, socket) = start_server().await;
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    git(repo.path(), &["config", "user.name", "octo"]);
+    git(repo.path(), &["config", "user.email", "octo@localhost"]);
+    git(repo.path(), &["config", "commit.gpgsign", "false"]);
+    git(
+        repo.path(),
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+    );
+    let spawn = ClientMsg::Spawn(SpawnRequest {
+        command: vec!["sh".into(), "-c".into(), "sleep 30".into()],
+        cwd: Some(repo.path().to_str().unwrap().to_owned()),
+        worktree: true,
+        ..SpawnRequest::profile("test")
+    });
+    let mut ctl = control(&socket).await;
+    let reply = ctl.request(&spawn).await.unwrap();
+    let ServerMsg::Spawned { pane } = reply else {
+        panic!("unexpected reply: {reply:?}");
+    };
+
+    let refused = |m: &ServerMsg| matches!(m, ServerMsg::Error { message } if message.contains("pull request"));
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+    for request in [
+        ClientMsg::CleanUpPr { pane },
+        ClientMsg::PrFeedback { pane },
+    ] {
+        let reply = ctl.request(&request).await.unwrap();
+        assert!(refused(&reply), "{reply:?}");
+        attach.send(&request).await.unwrap();
+        recv_until(&mut attach, refused).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rejects_protocol_mismatch_and_shuts_down() {
     let (_dir, socket) = start_server().await;
 

@@ -30,6 +30,9 @@ pub(crate) struct PaneState {
     pub seq: u64,
     pub tracker: AgentTracker,
     pub info: PaneInfo,
+    /// Counts pushes and changes of `info.pr`, so that the answer to a status
+    /// query started before one is dropped.
+    pub pr_generation: u64,
     /// Agent profile the pane was spawned from.
     pub profile: String,
     /// Command the spawn request asked for; empty means the profile's own.

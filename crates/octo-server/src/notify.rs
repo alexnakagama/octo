@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use octo_protocol::{AgentState, PaneId, PaneInfo};
+use octo_protocol::{AgentState, PaneId, PaneInfo, PrStatus, PrTrouble};
 use tokio::process::Command;
 
 /// Minimum time between two notifications for the same pane.
@@ -17,7 +17,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 const TITLE: &str = "octo";
 
-/// How the daemon tells the user that a pane is waiting.
+/// How the daemon tells the user that a pane needs them.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum Notifier {
     Off,
@@ -46,11 +46,28 @@ impl Notifier {
     }
 }
 
-/// The process that announces that `info` is waiting, if any.
-pub(crate) fn command(notifier: &Notifier, info: &PaneInfo) -> Option<Command> {
-    let body = match &info.activity {
-        Some(activity) => format!("{}: {}", info.name, activity.text),
-        None => format!("{} is waiting", info.name),
+/// Why a pane is being announced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reason {
+    Waiting,
+    Pr(PrTrouble),
+}
+
+/// The process that announces that `info` needs the user, if any.
+pub(crate) fn command(notifier: &Notifier, info: &PaneInfo, reason: Reason) -> Option<Command> {
+    let body = match reason {
+        Reason::Waiting => match &info.activity {
+            Some(activity) => format!("{}: {}", info.name, activity.text),
+            None => format!("{} is waiting", info.name),
+        },
+        Reason::Pr(trouble) => {
+            let what = match trouble {
+                PrTrouble::ChecksFailed => "CI failed",
+                PrTrouble::ChangesRequested => "changes requested",
+            };
+            let number = info.pr.as_ref()?.number;
+            format!("{}: {what} on PR #{number}", info.name)
+        }
     };
     match notifier {
         Notifier::Off => None,
@@ -118,29 +135,37 @@ pub(crate) async fn fire(mut cmd: Command) {
 /// Decides which pane updates deserve a notification.
 #[derive(Debug, Default)]
 pub(crate) struct Watcher {
-    last: HashMap<PaneId, AgentState>,
+    last: HashMap<PaneId, (AgentState, Option<PrStatus>)>,
     notified: HashMap<PaneId, Instant>,
 }
 
 impl Watcher {
-    /// Records the pane's state. True if it just started waiting, nobody is
-    /// attached and the pane wasn't notified recently.
-    pub(crate) fn observe(&mut self, info: &PaneInfo, attached: usize, now: Instant) -> bool {
-        let previous = self.last.insert(info.id, info.state);
-        let started_waiting =
-            info.state.needs_attention() && !previous.is_some_and(AgentState::needs_attention);
-        if !started_waiting || attached > 0 {
-            return false;
+    /// Records the pane's state. Returns why to announce it, if it just
+    /// started waiting or its pull request just got into trouble and nobody
+    /// is attached. Waiting is not announced again within [`COOLDOWN`].
+    pub(crate) fn observe(
+        &mut self,
+        info: &PaneInfo,
+        attached: usize,
+        now: Instant,
+    ) -> Option<Reason> {
+        let previous = self.last.insert(info.id, (info.state, info.pr_status));
+        if attached > 0 {
+            return None;
         }
-        if self
+        let started_waiting = info.state.needs_attention()
+            && !previous.is_some_and(|(state, _)| state.needs_attention());
+        let cooling = self
             .notified
             .get(&info.id)
-            .is_some_and(|&at| now.duration_since(at) < COOLDOWN)
-        {
-            return false;
+            .is_some_and(|&at| now.duration_since(at) < COOLDOWN);
+        if started_waiting && !cooling {
+            self.notified.insert(info.id, now);
+            return Some(Reason::Waiting);
         }
-        self.notified.insert(info.id, now);
-        true
+        let before = previous.and_then(|(_, status)| status);
+        let trouble = info.pr_status?.new_trouble(before.as_ref())?;
+        Some(Reason::Pr(trouble))
     }
 
     pub(crate) fn forget(&mut self, pane: PaneId) {
@@ -150,7 +175,10 @@ impl Watcher {
 
     /// Takes the current states as known, without notifying about them.
     pub(crate) fn resync(&mut self, panes: &[PaneInfo]) {
-        self.last = panes.iter().map(|p| (p.id, p.state)).collect();
+        self.last = panes
+            .iter()
+            .map(|p| (p.id, (p.state, p.pr_status)))
+            .collect();
         self.notified.retain(|id, _| self.last.contains_key(id));
     }
 }
@@ -158,6 +186,7 @@ impl Watcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use octo_protocol::{PrChecks, PrState, PullRequest};
 
     fn pane(state: AgentState) -> PaneInfo {
         PaneInfo {
@@ -172,6 +201,7 @@ mod tests {
             changes: None,
             base: None,
             pr: None,
+            pr_status: None,
             restored: false,
             state_since: 0,
             activity: None,
@@ -181,7 +211,7 @@ mod tests {
     #[test]
     fn custom_command_gets_the_pane_in_its_env() {
         let notifier = Notifier::Command("true".to_owned());
-        let cmd = command(&notifier, &pane(AgentState::Waiting)).unwrap();
+        let cmd = command(&notifier, &pane(AgentState::Waiting), Reason::Waiting).unwrap();
         let cmd = cmd.as_std();
         assert_eq!(cmd.get_program(), "sh");
         let env: HashMap<_, _> = cmd
@@ -193,7 +223,7 @@ mod tests {
         assert_eq!(env["OCTO_NOTIFY_STATE"], "waiting");
         assert_eq!(env["OCTO_NOTIFY_TITLE"], "octo");
         assert_eq!(env["OCTO_NOTIFY_BODY"], "claude is waiting");
-        assert!(command(&Notifier::Off, &pane(AgentState::Waiting)).is_none());
+        assert!(command(&Notifier::Off, &pane(AgentState::Waiting), Reason::Waiting).is_none());
     }
 
     #[test]
@@ -204,7 +234,7 @@ mod tests {
             text: "Allow Bash: ls".to_owned(),
         });
         let notifier = Notifier::Command("true".to_owned());
-        let cmd = command(&notifier, &info).unwrap();
+        let cmd = command(&notifier, &info, Reason::Waiting).unwrap();
         let body = cmd
             .as_std()
             .get_envs()
@@ -217,41 +247,119 @@ mod tests {
     fn notifies_on_the_change_to_waiting_only() {
         let mut watcher = Watcher::default();
         let start = Instant::now();
-        assert!(!watcher.observe(&pane(AgentState::Working), 0, start));
-        assert!(watcher.observe(&pane(AgentState::Waiting), 0, start));
+        assert_eq!(watcher.observe(&pane(AgentState::Working), 0, start), None);
+        assert_eq!(
+            watcher.observe(&pane(AgentState::Waiting), 0, start),
+            Some(Reason::Waiting)
+        );
         let later = start + COOLDOWN * 2;
-        assert!(!watcher.observe(&pane(AgentState::Waiting), 0, later));
+        assert_eq!(watcher.observe(&pane(AgentState::Waiting), 0, later), None);
+    }
+
+    fn with_checks(state: AgentState, checks: PrChecks) -> PaneInfo {
+        PaneInfo {
+            pr: Some(PullRequest {
+                number: 7,
+                url: "https://github.com/o/r/pull/7".to_owned(),
+                branch: "work".to_owned(),
+            }),
+            pr_status: Some(PrStatus {
+                state: PrState::Open,
+                checks,
+                changes_requested: false,
+                approved: false,
+            }),
+            ..pane(state)
+        }
+    }
+
+    #[test]
+    fn pr_trouble_is_announced_once_and_skips_the_cooldown() {
+        let mut watcher = Watcher::default();
+        let now = Instant::now();
+        let failed = Some(Reason::Pr(PrTrouble::ChecksFailed));
+        let waiting = with_checks(AgentState::Waiting, PrChecks::Pending);
+        assert_eq!(watcher.observe(&waiting, 0, now), Some(Reason::Waiting));
+        let failing = with_checks(AgentState::Waiting, PrChecks::Failing);
+        assert_eq!(watcher.observe(&failing, 0, now), failed);
+        assert_eq!(watcher.observe(&failing, 0, now), None);
+    }
+
+    #[test]
+    fn pr_trouble_is_quiet_while_attached_or_after_a_resync() {
+        let failing = with_checks(AgentState::Idle, PrChecks::Failing);
+        let mut watcher = Watcher::default();
+        let now = Instant::now();
+        assert_eq!(watcher.observe(&failing, 1, now), None);
+        assert_eq!(watcher.observe(&failing, 0, now), None);
+
+        let mut watcher = Watcher::default();
+        watcher.resync(std::slice::from_ref(&failing));
+        assert_eq!(watcher.observe(&failing, 0, now), None);
+    }
+
+    #[test]
+    fn pr_trouble_body_names_the_pull_request() {
+        let notifier = Notifier::Command("true".to_owned());
+        let info = with_checks(AgentState::Idle, PrChecks::Failing);
+        for (trouble, expected) in [
+            (PrTrouble::ChecksFailed, "claude: CI failed on PR #7"),
+            (
+                PrTrouble::ChangesRequested,
+                "claude: changes requested on PR #7",
+            ),
+        ] {
+            let cmd = command(&notifier, &info, Reason::Pr(trouble)).unwrap();
+            let body = cmd
+                .as_std()
+                .get_envs()
+                .find(|(k, _)| *k == "OCTO_NOTIFY_BODY")
+                .and_then(|(_, v)| v?.to_str().map(str::to_owned));
+            assert_eq!(body.as_deref(), Some(expected));
+        }
     }
 
     #[test]
     fn attached_client_suppresses() {
         let mut watcher = Watcher::default();
         let now = Instant::now();
-        assert!(!watcher.observe(&pane(AgentState::Waiting), 1, now));
+        assert_eq!(watcher.observe(&pane(AgentState::Waiting), 1, now), None);
         // Detaching later is not an edge.
-        assert!(!watcher.observe(&pane(AgentState::Waiting), 0, now));
+        assert_eq!(watcher.observe(&pane(AgentState::Waiting), 0, now), None);
     }
 
     #[test]
     fn cooldown_limits_repeats() {
         let mut watcher = Watcher::default();
         let start = Instant::now();
-        assert!(watcher.observe(&pane(AgentState::Waiting), 0, start));
+        assert_eq!(
+            watcher.observe(&pane(AgentState::Waiting), 0, start),
+            Some(Reason::Waiting)
+        );
         let soon = start + COOLDOWN / 2;
-        assert!(!watcher.observe(&pane(AgentState::Working), 0, soon));
-        assert!(!watcher.observe(&pane(AgentState::Waiting), 0, soon));
+        assert_eq!(watcher.observe(&pane(AgentState::Working), 0, soon), None);
+        assert_eq!(watcher.observe(&pane(AgentState::Waiting), 0, soon), None);
         let later = start + COOLDOWN;
-        assert!(!watcher.observe(&pane(AgentState::Working), 0, later));
-        assert!(watcher.observe(&pane(AgentState::Waiting), 0, later));
+        assert_eq!(watcher.observe(&pane(AgentState::Working), 0, later), None);
+        assert_eq!(
+            watcher.observe(&pane(AgentState::Waiting), 0, later),
+            Some(Reason::Waiting)
+        );
     }
 
     #[test]
     fn forget_drops_state_and_cooldown() {
         let mut watcher = Watcher::default();
         let now = Instant::now();
-        assert!(watcher.observe(&pane(AgentState::Waiting), 0, now));
+        assert_eq!(
+            watcher.observe(&pane(AgentState::Waiting), 0, now),
+            Some(Reason::Waiting)
+        );
         watcher.forget(PaneId(1));
-        assert!(watcher.observe(&pane(AgentState::Waiting), 0, now));
+        assert_eq!(
+            watcher.observe(&pane(AgentState::Waiting), 0, now),
+            Some(Reason::Waiting)
+        );
     }
 
     #[test]
@@ -259,7 +367,7 @@ mod tests {
         let mut watcher = Watcher::default();
         let now = Instant::now();
         watcher.resync(&[pane(AgentState::Waiting)]);
-        assert!(!watcher.observe(&pane(AgentState::Waiting), 0, now));
+        assert_eq!(watcher.observe(&pane(AgentState::Waiting), 0, now), None);
     }
 
     #[test]

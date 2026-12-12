@@ -55,15 +55,15 @@ pub(crate) async fn serve(
                         until,
                         change,
                     } => wait(&engine, pane, until, change).await,
-                    ClientMsg::OpenPr { pane, title } => {
+                    msg if waits_on_network(&msg) => {
                         let (tx, rx) = oneshot::channel();
-                        let started = open_pr(&engine, pane, title, |reply| {
+                        let started = off_connection(&engine, msg, |reply| {
                             // Fails only if this connection is gone.
                             let _ = tx.send(reply);
                         });
                         match started {
                             Ok(()) => rx.await.unwrap_or_else(|_| ServerMsg::Error {
-                                message: "opening the pull request failed".to_owned(),
+                                message: "the request to GitHub failed".to_owned(),
                             }),
                             Err(e) => no_thread(&e),
                         }
@@ -189,7 +189,9 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
             };
         }
         ClientMsg::Discard { pane } => return notice(engine.discard(pane)),
-        ClientMsg::OpenPr { .. } => Err("open_pr is answered off the connection".to_owned()),
+        ClientMsg::OpenPr { .. } | ClientMsg::PrFeedback { .. } | ClientMsg::CleanUpPr { .. } => {
+            Err(OFF_CONNECTION.to_owned())
+        }
         ClientMsg::Update { pane } => {
             return match engine.update(pane) {
                 Err(CoreError::Conflict { files }) => ServerMsg::UpdateConflict { pane, files },
@@ -272,25 +274,50 @@ async fn wait(engine: &Engine, pane: PaneId, until: Vec<WaitFor>, change: bool) 
     }
 }
 
-/// Pushes and opens the pull request on a thread of its own: it waits on the
-/// network, which must stall neither the client nor a tokio worker. Unlike
-/// `spawn_blocking`, the thread does not hold up daemon shutdown.
-fn open_pr(
+const OFF_CONNECTION: &str = "this request is answered off the connection";
+
+/// True for the requests that [`off_connection`] answers.
+fn waits_on_network(msg: &ClientMsg) -> bool {
+    matches!(
+        msg,
+        ClientMsg::OpenPr { .. } | ClientMsg::PrFeedback { .. } | ClientMsg::CleanUpPr { .. }
+    )
+}
+
+/// Answers a request on a thread of its own: it waits on the network, which
+/// must stall neither the client nor a tokio worker. Unlike `spawn_blocking`,
+/// the thread does not hold up daemon shutdown.
+fn off_connection(
     engine: &Engine,
-    pane: PaneId,
-    title: Option<String>,
+    msg: ClientMsg,
     reply: impl FnOnce(ServerMsg) + Send + 'static,
 ) -> std::io::Result<()> {
     let engine = engine.clone();
     std::thread::Builder::new()
-        .name("open-pr".to_owned())
-        .spawn(move || reply(notice(engine.open_pr(pane, title.as_deref()))))?;
+        .name("github".to_owned())
+        .spawn(move || reply(ask_github(&engine, msg)))?;
     Ok(())
+}
+
+fn ask_github(engine: &Engine, msg: ClientMsg) -> ServerMsg {
+    match msg {
+        ClientMsg::OpenPr { pane, title } => notice(engine.open_pr(pane, title.as_deref())),
+        ClientMsg::PrFeedback { pane } => match engine.pr_feedback(pane) {
+            Ok(feedback) => ServerMsg::PrFeedback { pane, feedback },
+            Err(e) => ServerMsg::Error {
+                message: e.to_string(),
+            },
+        },
+        ClientMsg::CleanUpPr { pane } => notice(engine.clean_up_pr(pane)),
+        _ => ServerMsg::Error {
+            message: OFF_CONNECTION.to_owned(),
+        },
+    }
 }
 
 fn no_thread(e: &std::io::Error) -> ServerMsg {
     ServerMsg::Error {
-        message: format!("cannot open the pull request: {e}"),
+        message: format!("cannot start the request: {e}"),
     }
 }
 
@@ -336,9 +363,9 @@ impl Attached {
                 msg = requests.recv() => {
                     let Some(msg) = msg else { return Ok(()) };
                     let reply = match msg {
-                        ClientMsg::OpenPr { pane, title } => {
+                        msg if waits_on_network(&msg) => {
                             let late = late.clone();
-                            let started = open_pr(&self.engine, pane, title, move |reply| {
+                            let started = off_connection(&self.engine, msg, move |reply| {
                                 // Fails only if this connection is gone.
                                 let _ = late.blocking_send(reply);
                             });

@@ -136,6 +136,101 @@ pub struct PullRequest {
     pub branch: String,
 }
 
+/// Whether a pull request is still open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrState {
+    Open,
+    Merged,
+    Closed,
+}
+
+/// The combined result of a pull request's checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrChecks {
+    /// The head commit has no checks.
+    None,
+    /// At least one check hasn't finished.
+    Pending,
+    Passing,
+    /// Every check finished and at least one failed.
+    Failing,
+}
+
+/// Where a pull request stands, as last asked of GitHub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrStatus {
+    pub state: PrState,
+    pub checks: PrChecks,
+    /// A reviewer asked for changes on the current head commit.
+    pub changes_requested: bool,
+    pub approved: bool,
+}
+
+/// Something on a pull request that needs the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrTrouble {
+    ChecksFailed,
+    ChangesRequested,
+}
+
+impl PrStatus {
+    fn checks_failed(&self) -> bool {
+        self.state == PrState::Open && self.checks == PrChecks::Failing
+    }
+
+    fn wants_changes(&self) -> bool {
+        self.state == PrState::Open && self.changes_requested
+    }
+
+    /// The trouble to show. Only open pull requests have any.
+    pub fn trouble(&self) -> Option<PrTrouble> {
+        if self.checks_failed() {
+            Some(PrTrouble::ChecksFailed)
+        } else if self.wants_changes() {
+            Some(PrTrouble::ChangesRequested)
+        } else {
+            None
+        }
+    }
+
+    /// The trouble that has appeared since `before`.
+    pub fn new_trouble(&self, before: Option<&PrStatus>) -> Option<PrTrouble> {
+        if self.checks_failed() && !before.is_some_and(PrStatus::checks_failed) {
+            Some(PrTrouble::ChecksFailed)
+        } else if self.wants_changes() && !before.is_some_and(PrStatus::wants_changes) {
+            Some(PrTrouble::ChangesRequested)
+        } else {
+            None
+        }
+    }
+}
+
+/// What a pull request's checks and reviewers complain about. All of it is
+/// text written by others, so it can't be trusted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrFeedback {
+    pub failures: Vec<CheckFailure>,
+    pub reviews: Vec<ReviewNote>,
+}
+
+/// A check that failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckFailure {
+    pub name: String,
+    pub url: String,
+    /// End of the failed steps' output; only GitHub Actions has it.
+    pub log: Option<String>,
+}
+
+/// A reviewer's remark, about a line if it has a `path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewNote {
+    pub author: String,
+    pub path: Option<String>,
+    pub line: Option<u32>,
+    pub body: String,
+}
+
 /// Identifies a workspace (a named group of panes) for the lifetime of a daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct WorkspaceId(pub u32);
@@ -183,12 +278,28 @@ pub struct PaneInfo {
     pub base: Option<BaseStatus>,
     /// The pull request opened from the worktree, if any.
     pub pr: Option<PullRequest>,
+    /// `None` until the server has asked GitHub about `pr`.
+    pub pr_status: Option<PrStatus>,
     /// The pane was brought back from a previous daemon's saved state.
     pub restored: bool,
     /// When `state` last changed, in Unix epoch milliseconds (see [`now_ms`](crate::now_ms)).
     pub state_since: u64,
     /// What the agent is doing right now, as last reported by its hooks.
     pub activity: Option<Activity>,
+}
+
+impl PaneInfo {
+    /// Whether the pane is waiting for the user, or its pull request is in
+    /// trouble and no agent is busy with it.
+    pub fn needs_attention(&self) -> bool {
+        match self.state {
+            AgentState::Working | AgentState::Exited { .. } => false,
+            AgentState::Waiting => true,
+            AgentState::Starting | AgentState::Idle => {
+                self.pr_status.and_then(|status| status.trouble()).is_some()
+            }
+        }
+    }
 }
 
 /// Request to start a new pane.
@@ -312,6 +423,17 @@ pub enum ClientMsg {
         pane: PaneId,
         title: Option<String>,
     },
+    /// Ask what a pane's pull request's checks and reviewers complain about.
+    /// The reply is [`ServerMsg::PrFeedback`] or [`ServerMsg::Error`].
+    PrFeedback {
+        pane: PaneId,
+    },
+    /// Close the pane and delete its worktree and branch once its pull request
+    /// is merged and nothing would be lost. The reply is
+    /// [`ServerMsg::Notice`] or [`ServerMsg::Error`].
+    CleanUpPr {
+        pane: PaneId,
+    },
     /// Block until the pane reaches one of the `until` states; the reply is
     /// [`ServerMsg::Waited`]. With `change`, the pane must first leave the
     /// state it was in when the wait began.
@@ -397,6 +519,11 @@ pub enum ServerMsg {
     Notice {
         message: String,
     },
+    /// Reply to [`ClientMsg::PrFeedback`].
+    PrFeedback {
+        pane: PaneId,
+        feedback: PrFeedback,
+    },
     /// Reply to [`ClientMsg::Update`]: the conflicts are left in the worktree.
     UpdateConflict {
         pane: PaneId,
@@ -434,5 +561,82 @@ mod wait_tests {
         assert!(WaitFor::Exited.matches(&AgentState::Exited { code: None }));
         assert!(!WaitFor::Idle.matches(&AgentState::Waiting));
         assert!(!WaitFor::Waiting.matches(&AgentState::Starting));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(checks: PrChecks, changes_requested: bool) -> PrStatus {
+        PrStatus {
+            state: PrState::Open,
+            checks,
+            changes_requested,
+            approved: false,
+        }
+    }
+
+    #[test]
+    fn only_open_prs_have_trouble_and_failed_checks_win() {
+        let both = status(PrChecks::Failing, true);
+        assert_eq!(both.trouble(), Some(PrTrouble::ChecksFailed));
+        assert_eq!(
+            status(PrChecks::Pending, true).trouble(),
+            Some(PrTrouble::ChangesRequested)
+        );
+        assert_eq!(status(PrChecks::Passing, false).trouble(), None);
+        for state in [PrState::Merged, PrState::Closed] {
+            assert_eq!(PrStatus { state, ..both }.trouble(), None);
+        }
+    }
+
+    #[test]
+    fn each_trouble_is_new_on_its_own_edge() {
+        let failing = status(PrChecks::Failing, false);
+        let changes = status(PrChecks::Passing, true);
+        let both = status(PrChecks::Failing, true);
+        assert_eq!(failing.new_trouble(None), Some(PrTrouble::ChecksFailed));
+        assert_eq!(failing.new_trouble(Some(&failing)), None);
+        assert_eq!(
+            both.new_trouble(Some(&failing)),
+            Some(PrTrouble::ChangesRequested)
+        );
+        assert_eq!(
+            both.new_trouble(Some(&changes)),
+            Some(PrTrouble::ChecksFailed)
+        );
+        assert_eq!(failing.new_trouble(Some(&both)), None);
+    }
+
+    #[test]
+    fn a_pane_in_trouble_needs_attention_unless_its_agent_is_busy_or_gone() {
+        let mut pane = PaneInfo {
+            id: PaneId(1),
+            workspace: WorkspaceId(1),
+            name: "claude".into(),
+            command: Vec::new(),
+            cwd: None,
+            state: AgentState::Idle,
+            title: None,
+            branch: None,
+            changes: None,
+            base: None,
+            pr: None,
+            pr_status: None,
+            restored: false,
+            state_since: 0,
+            activity: None,
+        };
+        assert!(!pane.needs_attention());
+        pane.pr_status = Some(status(PrChecks::Failing, false));
+        assert!(pane.needs_attention());
+        pane.state = AgentState::Working;
+        assert!(!pane.needs_attention());
+        pane.state = AgentState::Exited { code: Some(0) };
+        assert!(!pane.needs_attention());
+        pane.state = AgentState::Waiting;
+        pane.pr_status = None;
+        assert!(pane.needs_attention());
     }
 }

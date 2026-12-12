@@ -8,17 +8,43 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use octo_protocol::PullRequest;
+use octo_protocol::{
+    CheckFailure, PrChecks, PrFeedback, PrState, PrStatus, PullRequest, ReviewNote,
+};
 use serde::Deserialize;
 
 use crate::worktree::{self, Worktree, WorktreeError, git};
 
 const PUSH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Limits on what [`feedback`] collects.
+const MAX_FAILURES: usize = 5;
+const MAX_LOG_LINES: usize = 150;
+const MAX_LOG_BYTES: usize = 12 * 1024;
+const MAX_THREADS: usize = 50;
 /// How often a running command is checked on.
 const POLL: Duration = Duration::from_millis(10);
 /// Most names tried for the branch on the remote.
 const MAX_BRANCH_NAMES: u32 = 100;
+/// `gh pr view --json` leaves out the commit a review was made on.
+const STATUS_QUERY: &str = "\
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      state
+      headRefOid
+      latestOpinionatedReviews(first: 50, writersOnly: true) {
+        nodes { state commit { oid } }
+      }
+      commits(last: 1) {
+        nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+          ... on CheckRun { status conclusion }
+          ... on StatusContext { state }
+        } } } } }
+      }
+    }
+  }
+}";
 
 /// What the local step leaves for the network step.
 #[derive(Debug, Clone)]
@@ -195,6 +221,377 @@ pub(crate) fn push_again(
     }
     push(wt, p, &pr.branch)?;
     Ok(true)
+}
+
+/// Asks GitHub where a pull request stands. Also returns its head commit.
+pub(crate) fn status(
+    gh: &Path,
+    wt: &Worktree,
+    pr: &PullRequest,
+) -> Result<(PrStatus, String), WorktreeError> {
+    let found: StatusData = query(gh, wt, pr, STATUS_QUERY)?;
+    let found = found.repository.pull_request;
+    let state = match found.state.as_str() {
+        "OPEN" => PrState::Open,
+        "MERGED" => PrState::Merged,
+        "CLOSED" => PrState::Closed,
+        other => return Err(unexpected(other)),
+    };
+    let reviews = &found.latest_opinionated_reviews.nodes;
+    // A review of an older commit is answered by the push that followed it.
+    let changes_requested = reviews.iter().any(|review| {
+        review.state == "CHANGES_REQUESTED"
+            && review
+                .commit
+                .as_ref()
+                .is_some_and(|c| c.oid == found.head_ref_oid)
+    });
+    let approved = reviews.iter().any(|r| r.state == "APPROVED")
+        && !reviews.iter().any(|r| r.state == "CHANGES_REQUESTED");
+    let contexts: Vec<&Context> = found
+        .commits
+        .nodes
+        .iter()
+        .filter_map(|node| node.commit.status_check_rollup.as_ref())
+        .flat_map(|rollup| &rollup.contexts.nodes)
+        .collect();
+    let status = PrStatus {
+        state,
+        checks: combine(&contexts),
+        changes_requested,
+        approved,
+    };
+    Ok((status, found.head_ref_oid))
+}
+
+fn combine(contexts: &[&Context]) -> PrChecks {
+    let is = |wanted| contexts.iter().any(|c| c.result() == wanted);
+    if contexts.is_empty() {
+        PrChecks::None
+    } else if is(PrChecks::Pending) {
+        PrChecks::Pending
+    } else if is(PrChecks::Failing) {
+        PrChecks::Failing
+    } else {
+        PrChecks::Passing
+    }
+}
+
+#[derive(Deserialize)]
+struct StatusData {
+    repository: StatusRepository,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StatusRepository {
+    pull_request: StatusPr,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StatusPr {
+    state: String,
+    head_ref_oid: String,
+    latest_opinionated_reviews: Nodes<Review>,
+    commits: Nodes<CommitNode>,
+}
+
+#[derive(Deserialize)]
+struct Nodes<T> {
+    nodes: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct Review {
+    state: String,
+    commit: Option<Oid>,
+}
+
+#[derive(Deserialize)]
+struct Oid {
+    oid: String,
+}
+
+#[derive(Deserialize)]
+struct CommitNode {
+    commit: Commit,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Commit {
+    status_check_rollup: Option<Rollup>,
+}
+
+#[derive(Deserialize)]
+struct Rollup {
+    contexts: Nodes<Context>,
+}
+
+/// A `CheckRun` has `status` and `conclusion`, a `StatusContext` has `state`.
+/// The names and URLs are only asked for by [`feedback`].
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Context {
+    name: Option<String>,
+    context: Option<String>,
+    details_url: Option<String>,
+    target_url: Option<String>,
+    status: Option<String>,
+    conclusion: Option<String>,
+    state: Option<String>,
+}
+
+impl Context {
+    fn result(&self) -> PrChecks {
+        if let Some(state) = self.state.as_deref() {
+            return match state {
+                "SUCCESS" => PrChecks::Passing,
+                "PENDING" | "EXPECTED" => PrChecks::Pending,
+                _ => PrChecks::Failing,
+            };
+        }
+        if self.status.as_deref() != Some("COMPLETED") {
+            return PrChecks::Pending;
+        }
+        match self.conclusion.as_deref() {
+            Some("SUCCESS" | "SKIPPED" | "NEUTRAL") => PrChecks::Passing,
+            _ => PrChecks::Failing,
+        }
+    }
+}
+
+/// Runs a GraphQL query about one pull request, with its `owner`, `name` and
+/// `number` taken from its URL.
+fn query<T: for<'de> Deserialize<'de>>(
+    gh: &Path,
+    wt: &Worktree,
+    pr: &PullRequest,
+    text: &str,
+) -> Result<T, WorktreeError> {
+    let parts = pr
+        .url
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').collect::<Vec<_>>());
+    let Some([host, owner, name, "pull", number]) = parts.as_deref() else {
+        return Err(WorktreeError::Refused(format!(
+            "not a pull request URL: {}",
+            pr.url
+        )));
+    };
+    #[derive(Deserialize)]
+    struct Response<T> {
+        data: T,
+    }
+    let answer = run_gh(
+        gh,
+        wt,
+        &[
+            "api",
+            "graphql",
+            "--hostname",
+            host,
+            "-f",
+            &format!("query={text}"),
+            "-f",
+            &format!("owner={owner}"),
+            "-f",
+            &format!("name={name}"),
+            "-F",
+            &format!("number={number}"),
+        ],
+        "",
+    )?;
+    serde_json::from_str::<Response<T>>(&answer)
+        .map(|response| response.data)
+        .map_err(|_| unexpected(&answer))
+}
+
+const FEEDBACK_QUERY: &str = "\
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      headRefOid
+      latestOpinionatedReviews(first: 50, writersOnly: true) {
+        nodes { state body author { login } commit { oid } }
+      }
+      reviewThreads(first: 100) {
+        nodes { isResolved comments(first: 10) { nodes { author { login } body path line } } }
+      }
+      commits(last: 1) {
+        nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+          ... on CheckRun { name status conclusion detailsUrl }
+          ... on StatusContext { context state targetUrl }
+        } } } } }
+      }
+    }
+  }
+}";
+
+/// Collects the failed checks and unanswered review remarks of a pull request.
+pub(crate) fn feedback(
+    gh: &Path,
+    wt: &Worktree,
+    pr: &PullRequest,
+) -> Result<PrFeedback, WorktreeError> {
+    let found: FeedbackData = query(gh, wt, pr, FEEDBACK_QUERY)?;
+    let found = found.repository.pull_request;
+    let failures = found
+        .commits
+        .nodes
+        .iter()
+        .filter_map(|node| node.commit.status_check_rollup.as_ref())
+        .flat_map(|rollup| &rollup.contexts.nodes)
+        .filter(|c| c.result() == PrChecks::Failing)
+        .take(MAX_FAILURES)
+        .map(|c| {
+            let url = c.details_url.as_ref().or(c.target_url.as_ref());
+            let url = url.cloned().unwrap_or_default();
+            CheckFailure {
+                name: c
+                    .name
+                    .as_ref()
+                    .or(c.context.as_ref())
+                    .cloned()
+                    .unwrap_or_default(),
+                log: job_log(gh, wt, pr, &url),
+                url,
+            }
+        })
+        .collect();
+    let requested = found
+        .latest_opinionated_reviews
+        .nodes
+        .into_iter()
+        .filter(|review| {
+            review.state == "CHANGES_REQUESTED"
+                && review
+                    .commit
+                    .as_ref()
+                    .is_some_and(|c| c.oid == found.head_ref_oid)
+                && !review.body.trim().is_empty()
+        })
+        .map(|review| note(review.author, None, None, review.body));
+    let threads = found
+        .review_threads
+        .nodes
+        .into_iter()
+        .filter(|thread| !thread.is_resolved)
+        .take(MAX_THREADS)
+        .flat_map(|thread| thread.comments.nodes)
+        .map(|c| note(c.author, c.path, c.line, c.body));
+    Ok(PrFeedback {
+        failures,
+        reviews: requested.chain(threads).collect(),
+    })
+}
+
+fn note(
+    author: Option<Author>,
+    path: Option<String>,
+    line: Option<u32>,
+    body: String,
+) -> ReviewNote {
+    ReviewNote {
+        // A deleted account has no author.
+        author: author.map_or_else(|| "ghost".to_string(), |a| a.login),
+        path,
+        line,
+        body,
+    }
+}
+
+/// The end of a GitHub Actions job's failed steps, if `url` is such a job of
+/// the pull request's repository and its log can be had.
+fn job_log(gh: &Path, wt: &Worktree, pr: &PullRequest, url: &str) -> Option<String> {
+    let (repository, _) = pr.url.split_once("/pull/")?;
+    let run = url
+        .strip_prefix(repository)?
+        .strip_prefix("/actions/runs/")?;
+    let (_, job) = run.split_once("/job/")?;
+    let job: u64 = job.split(['?', '#']).next()?.parse().ok()?;
+    let repository = repository.split_once("://")?.1;
+    let job = job.to_string();
+    let log = run_gh(
+        gh,
+        wt,
+        &[
+            "run",
+            "view",
+            "--repo",
+            repository,
+            "--job",
+            &job,
+            "--log-failed",
+        ],
+        "",
+    )
+    .inspect_err(|e| tracing::debug!("no log for job {job}: {e}"))
+    .ok()?;
+    (!log.is_empty()).then(|| tail(&log).to_string())
+}
+
+/// The last lines of a log, within both limits.
+fn tail(log: &str) -> &str {
+    let log = log.trim_end();
+    let mut start = log.len().saturating_sub(MAX_LOG_BYTES);
+    while !log.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &log[start..];
+    match tail.rmatch_indices('\n').nth(MAX_LOG_LINES - 1) {
+        Some((newline, _)) => &tail[newline + 1..],
+        None => tail,
+    }
+}
+
+#[derive(Deserialize)]
+struct FeedbackData {
+    repository: FeedbackRepository,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FeedbackRepository {
+    pull_request: FeedbackPr,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FeedbackPr {
+    head_ref_oid: String,
+    latest_opinionated_reviews: Nodes<Opinion>,
+    review_threads: Nodes<Thread>,
+    commits: Nodes<CommitNode>,
+}
+
+#[derive(Deserialize)]
+struct Opinion {
+    state: String,
+    body: String,
+    author: Option<Author>,
+    commit: Option<Oid>,
+}
+
+#[derive(Deserialize)]
+struct Author {
+    login: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Thread {
+    is_resolved: bool,
+    comments: Nodes<Comment>,
+}
+
+#[derive(Deserialize)]
+struct Comment {
+    author: Option<Author>,
+    body: String,
+    path: Option<String>,
+    line: Option<u32>,
 }
 
 /// The first of `branch`, `branch-2`, … that the remote doesn't have, or has at
@@ -391,17 +788,21 @@ pub(crate) mod tests {
             Ok(fixture)
         }
 
-        /// The stand-in logs its arguments, and answers from the files `list`
-        /// and `state` in its directory.
+        /// The stand-in logs its arguments, and answers from the files `list`,
+        /// `state`, `graphql` and `joblog` in its directory.
         fn write_gh(&self) -> TestResult {
             let dir = self.gh_dir.path().display();
             let script = format!(
                 r#"#!/bin/sh
 echo "$@" >> '{dir}/log'
-case "$2" in
+case "$1 $2" in
+'api graphql') cat '{dir}/graphql' ;;
+'run view') cat '{dir}/joblog' ;;
+*) case "$2" in
 list) cat '{dir}/list' 2>/dev/null || echo '[]' ;;
 view) printf '{{"state":"%s"}}' "$(cat '{dir}/state' 2>/dev/null || echo OPEN)" ;;
 create) cat > '{dir}/body'; echo https://github.com/o/r/pull/7 ;;
+esac ;;
 esac
 "#
             );
@@ -438,6 +839,168 @@ esac
             let reference = format!("refs/heads/{branch}");
             git_run(self.remote.path(), &["rev-parse", "--verify", &reference])
         }
+    }
+
+    /// An answer to the status query.
+    pub(crate) fn graphql(state: &str, head: &str, reviews: &str, checks: &str) -> String {
+        format!(
+            r#"{{"data":{{"repository":{{"pullRequest":{{"state":"{state}","headRefOid":"{head}",
+            "latestOpinionatedReviews":{{"nodes":[{reviews}]}},
+            "commits":{{"nodes":[{{"commit":{{"statusCheckRollup":{{"contexts":{{"nodes":[{checks}]}}}}}}}}]}}}}}}}}}}"#
+        )
+    }
+
+    fn pull_request() -> PullRequest {
+        PullRequest {
+            number: 7,
+            url: "https://github.com/o/r/pull/7".to_string(),
+            branch: "octo/claude".to_string(),
+        }
+    }
+
+    #[test]
+    fn status_asks_the_host_in_the_url() -> TestResult {
+        let f = Fixture::new()?;
+        f.set("graphql", &graphql("MERGED", "abc", "", ""))?;
+        let wt = f.worktree()?;
+
+        let (found, head) = status(&f.gh(), &wt, &pull_request())?;
+
+        assert_eq!(found.state, PrState::Merged);
+        assert_eq!(found.checks, PrChecks::None);
+        assert_eq!(head, "abc");
+        let log = f.log();
+        assert!(log.contains("api graphql --hostname github.com"), "{log}");
+        assert!(log.contains("owner=o -f name=r -F number=7"), "{log}");
+        Ok(())
+    }
+
+    #[test]
+    fn status_combines_the_checks() -> TestResult {
+        let passed = r#"{"status":"COMPLETED","conclusion":"SUCCESS"}"#;
+        let skipped = r#"{"status":"COMPLETED","conclusion":"SKIPPED"}"#;
+        let neutral = r#"{"status":"COMPLETED","conclusion":"NEUTRAL"}"#;
+        let failed = r#"{"status":"COMPLETED","conclusion":"FAILURE"}"#;
+        let running = r#"{"status":"IN_PROGRESS","conclusion":null}"#;
+        let context = |state: &str| format!(r#"{{"state":"{state}"}}"#);
+        let f = Fixture::new()?;
+        let wt = f.worktree()?;
+        for (checks, expected) in [
+            (
+                [passed, skipped, neutral, &context("SUCCESS")].join(","),
+                PrChecks::Passing,
+            ),
+            ([passed, failed].join(","), PrChecks::Failing),
+            ([failed, running].join(","), PrChecks::Pending),
+            (context("ERROR"), PrChecks::Failing),
+            (context("PENDING"), PrChecks::Pending),
+        ] {
+            f.set("graphql", &graphql("OPEN", "abc", "", &checks))?;
+            let (found, _) = status(&f.gh(), &wt, &pull_request())?;
+            assert_eq!(found.checks, expected, "{checks}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn status_drops_changes_requested_on_an_older_commit() -> TestResult {
+        let f = Fixture::new()?;
+        let wt = f.worktree()?;
+        let changes = r#"{"state":"CHANGES_REQUESTED","commit":{"oid":"abc"}}"#;
+        for (head, expected) in [("abc", true), ("def", false)] {
+            f.set("graphql", &graphql("OPEN", head, changes, ""))?;
+            let (found, _) = status(&f.gh(), &wt, &pull_request())?;
+            assert_eq!(found.changes_requested, expected);
+            assert!(!found.approved);
+        }
+        let approval = r#"{"state":"APPROVED","commit":{"oid":"abc"}}"#;
+        f.set("graphql", &graphql("OPEN", "abc", approval, ""))?;
+        assert!(status(&f.gh(), &wt, &pull_request())?.0.approved);
+        Ok(())
+    }
+
+    #[test]
+    fn feedback_collects_failures_and_unresolved_remarks() -> TestResult {
+        let job = "https://github.com/o/r/actions/runs/1/job/22";
+        let checks = format!(
+            r#"{{"name":"test","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"{job}"}},
+            {{"context":"ci/other","state":"ERROR","targetUrl":"https://ci.example/1"}},
+            {{"name":"lint","status":"COMPLETED","conclusion":"SUCCESS"}}"#
+        );
+        let reviews = r#"{"state":"CHANGES_REQUESTED","body":"please fix","author":{"login":"ana"},"commit":{"oid":"abc"}},
+            {"state":"CHANGES_REQUESTED","body":"old","author":{"login":"bo"},"commit":{"oid":"000"}}"#;
+        let threads = r#"{"isResolved":false,"comments":{"nodes":[{"author":null,"body":"typo","path":"a.rs","line":3}]}},
+            {"isResolved":true,"comments":{"nodes":[{"author":{"login":"ana"},"body":"done","path":"a.rs","line":9}]}}"#;
+        let f = Fixture::new()?;
+        f.set(
+            "graphql",
+            &graphql("OPEN", "abc", reviews, &checks).replace(
+                r#""commits""#,
+                &format!(r#""reviewThreads":{{"nodes":[{threads}]}},"commits""#),
+            ),
+        )?;
+        f.set("joblog", "boom\n")?;
+        let wt = f.worktree()?;
+
+        let found = feedback(&f.gh(), &wt, &pull_request())?;
+
+        let failure = |name: &str, url: &str, log: Option<&str>| CheckFailure {
+            name: name.to_string(),
+            url: url.to_string(),
+            log: log.map(str::to_string),
+        };
+        assert_eq!(
+            found.failures,
+            [
+                failure("test", job, Some("boom")),
+                failure("ci/other", "https://ci.example/1", None),
+            ]
+        );
+        let remarks: Vec<_> = found
+            .reviews
+            .iter()
+            .map(|r| {
+                (
+                    r.author.as_str(),
+                    r.path.as_deref(),
+                    r.line,
+                    r.body.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            remarks,
+            [
+                ("ana", None, None, "please fix"),
+                ("ghost", Some("a.rs"), Some(3), "typo"),
+            ]
+        );
+        assert!(
+            f.log()
+                .contains("run view --repo github.com/o/r --job 22 --log-failed"),
+            "{}",
+            f.log()
+        );
+
+        // A log that can't be had is left out.
+        std::fs::remove_file(f.gh_dir.path().join("joblog"))?;
+        assert_eq!(
+            feedback(&f.gh(), &wt, &pull_request())?.failures[0].log,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn feedback_keeps_the_end_of_a_long_log() {
+        let lines: String = (0..1000).map(|n| format!("{n}\n")).collect();
+        let kept = tail(&lines);
+        assert_eq!(kept.lines().count(), MAX_LOG_LINES);
+        assert!(kept.starts_with("850\n") && kept.ends_with("999"));
+
+        // Two bytes each, and an odd length, so the limit falls inside one.
+        let wide = format!("{}x", "é".repeat(MAX_LOG_BYTES));
+        assert_eq!(tail(&wide).len(), MAX_LOG_BYTES - 1);
     }
 
     fn refusal(wt: &Worktree) -> String {

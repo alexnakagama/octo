@@ -19,6 +19,7 @@ pub use age::age_label;
 pub use app::{Prefix, SidebarOrder};
 pub use notify::NotifyStyle;
 pub use theme::Theme;
+pub use view::pr_label;
 
 use std::io::{self, Write};
 use std::time::Duration;
@@ -136,6 +137,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
             app.show_bar(),
         );
         app.overview_cols = view::overview_cols(&app, Rect::new(0, 0, size.width, size.height));
+        app.preview_size = view::pr_preview_size(Rect::new(0, 0, size.width, size.height));
         let tiles = view::tile_areas(&app, areas.main);
         let sizes = tiles
             .iter()

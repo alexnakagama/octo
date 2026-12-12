@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use octo_protocol::{
     Activity, AgentState, BaseStatus, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId, PaneInfo,
-    PaneSize, PullRequest, Size, SpawnRequest, WorkspaceId, WorkspaceInfo,
+    PaneSize, PrFeedback, PrState, PullRequest, Size, SpawnRequest, WorkspaceId, WorkspaceInfo,
 };
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::broadcast;
@@ -556,6 +556,7 @@ impl Engine {
             changes: None,
             base: None,
             pr: restoring.and_then(|saved| saved.pr.clone()),
+            pr_status: None,
             restored: restoring.is_some(),
             state_since: octo_protocol::now_ms(),
             activity: None,
@@ -570,6 +571,7 @@ impl Engine {
                 AgentTracker::new(self.inner.config.heuristics)
             },
             info: info.clone(),
+            pr_generation: 0,
             profile: req.profile.clone(),
             requested_command: req.command.clone(),
             // Kept until the agent reports again, in case we restart first.
@@ -757,7 +759,9 @@ impl Engine {
                     known.number
                 ));
             }
-            format!("pushed to PR #{}: {}", known.number, known.url)
+            let done = format!("pushed to PR #{}: {}", known.number, known.url);
+            self.set_pr(&target, Some(known));
+            done
         } else {
             let title = title.unwrap_or_default();
             let (opened, created) =
@@ -775,7 +779,8 @@ impl Engine {
         })
     }
 
-    /// Records the pane's pull request, unless the pane is gone.
+    /// Records the pane's pull request after a push, and forgets its status,
+    /// which the push has outdated. Does nothing if the pane is gone.
     fn set_pr(&self, pane: &Pane, pr: Option<PullRequest>) {
         // Holding the map keeps this update ahead of any `PaneRemoved`.
         let panes = lock(&self.inner.panes);
@@ -783,13 +788,71 @@ impl Engine {
             return;
         }
         let mut st = lock(&pane.state);
-        if st.info.pr != pr {
+        st.pr_generation += 1;
+        let outdated = st.info.pr_status.take().is_some();
+        if outdated || st.info.pr != pr {
             st.info.pr = pr;
             let _ = self
                 .inner
                 .events
                 .send(EngineEvent::PaneUpdated(st.info.clone()));
         }
+    }
+
+    /// Fetches what is wrong with a pane's pull request. Uses the network, so
+    /// it blocks.
+    pub fn pr_feedback(&self, pane: PaneId) -> Result<PrFeedback, CoreError> {
+        let target = self.pane(pane)?;
+        let wt = worktree_of(&target)?;
+        let pr = pr_of(&target)?;
+        pr::feedback(&self.inner.config.gh, wt, &pr).map_err(worktree_error)
+    }
+
+    /// Closes a pane whose pull request was merged, and removes its worktree
+    /// and branch. Returns a notice.
+    ///
+    /// GitHub is asked again, so this blocks. Refused unless everything in the
+    /// worktree is part of the merged pull request.
+    pub fn clean_up_pr(&self, pane: PaneId) -> Result<String, CoreError> {
+        let refuse = |reason: String| Err(CoreError::Worktree(reason));
+        let target = self.pane(pane)?;
+        let wt = worktree_of(&target)?;
+        let pr = pr_of(&target)?;
+        // A push under way could add to what is about to be deleted.
+        let Some(_publishing) = Publishing::start(&self.inner.publishing, pane) else {
+            return refuse("this pane is being pushed or cleaned up".to_string());
+        };
+        refuse_busy(lock(&target.state).info.state)?;
+        let (status, pr_head) =
+            pr::status(&self.inner.config.gh, wt, &pr).map_err(worktree_error)?;
+        if status.state != PrState::Merged {
+            return refuse(format!("PR #{} is not merged", pr.number));
+        }
+
+        let _merging = lock(&self.inner.merging);
+        // It may have been merged, discarded or put to work while we waited.
+        self.pane(pane)?;
+        refuse_busy(lock(&target.state).info.state)?;
+        if !worktree::is_clean(&wt.path).map_err(worktree_error)? {
+            return refuse("the worktree has uncommitted changes".to_string());
+        }
+        let head = worktree::git(&wt.path, ["rev-parse", "HEAD"]).map_err(worktree_error)?;
+        if !worktree::is_ancestor(&wt.path, &head, &pr_head) {
+            return refuse(format!(
+                "the worktree has commits that PR #{} doesn't",
+                pr.number
+            ));
+        }
+        self.remove(pane)?;
+        let done = format!("removed {} after PR #{} was merged", wt.branch, pr.number);
+        Ok(match worktree::cleanup_merged(wt, &head) {
+            Cleanup::Removed => done,
+            Cleanup::RemovedKeptBranch => format!("{done}; kept the branch"),
+            Cleanup::KeptDirty => format!(
+                "closed the pane; kept worktree {} (uncommitted changes)",
+                wt.path.display()
+            ),
+        })
     }
 
     /// Closes a pane and deletes its worktree and branch, **including any work
@@ -800,6 +863,56 @@ impl Engine {
         self.remove(pane)?;
         worktree::discard(wt).map_err(|e| CoreError::Worktree(e.to_string()))?;
         Ok(format!("discarded {}", wt.branch))
+    }
+
+    /// Asks GitHub where every unmerged pull request stands. Runs `gh`, so it
+    /// blocks.
+    pub fn refresh_prs(&self) {
+        for pane in self.pane_list() {
+            self.poll_pr(&pane);
+        }
+    }
+
+    /// Polls one pane's pull request, keeping the old status if that fails.
+    fn poll_pr(&self, pane: &Pane) {
+        let Some(wt) = &pane.worktree else {
+            return;
+        };
+        if lock(&self.inner.publishing).contains(&pane.id) {
+            return;
+        }
+        let (pr, generation) = {
+            let st = lock(&pane.state);
+            let merged = st
+                .info
+                .pr_status
+                .is_some_and(|s| s.state == PrState::Merged);
+            match &st.info.pr {
+                Some(pr) if !merged => (pr.clone(), st.pr_generation),
+                _ => return,
+            }
+        };
+        // No lock is held while `gh` runs.
+        let status = match pr::status(&self.inner.config.gh, wt, &pr) {
+            Ok((status, _)) => status,
+            Err(e) => {
+                tracing::debug!(pane = %pane.id, "PR not polled: {e}");
+                return;
+            }
+        };
+        // Holding the map keeps this update ahead of any `PaneRemoved`.
+        let panes = lock(&self.inner.panes);
+        if !panes.contains_key(&pane.id) {
+            return;
+        }
+        let mut st = lock(&pane.state);
+        if st.pr_generation == generation && st.info.pr_status != Some(status) {
+            st.info.pr_status = Some(status);
+            let _ = self
+                .inner
+                .events
+                .send(EngineEvent::PaneUpdated(st.info.clone()));
+        }
     }
 
     /// Re-measures every worktree's changes and where it stands against its
@@ -1047,6 +1160,14 @@ fn worktree_of(pane: &Pane) -> Result<&Worktree, CoreError> {
     pane.worktree
         .as_ref()
         .ok_or_else(|| CoreError::Worktree("pane has no worktree".to_string()))
+}
+
+fn pr_of(pane: &Pane) -> Result<PullRequest, CoreError> {
+    lock(&pane.state)
+        .info
+        .pr
+        .clone()
+        .ok_or_else(|| CoreError::Worktree("pane has no pull request".to_string()))
 }
 
 fn worktree_error(e: WorktreeError) -> CoreError {
@@ -1818,6 +1939,144 @@ mod tests {
         assert_eq!(engine.panes()[0].pr, None);
         assert_eq!(engine.saved().1[0].pr, None);
         engine.shutdown();
+        Ok(())
+    }
+
+    fn pr_checks(engine: &Engine) -> Option<octo_protocol::PrChecks> {
+        engine.panes()[0].pr_status.map(|status| status.checks)
+    }
+
+    #[test]
+    fn refresh_prs_publishes_changes_and_stops_at_merged() -> TestResult {
+        use octo_protocol::PrChecks;
+
+        let f = crate::pr::tests::Fixture::new()?;
+        let engine = Engine::new(EngineConfig {
+            gh: f.gh(),
+            ..EngineConfig::default()
+        });
+        let id = engine.spawn(in_worktree(f.repo.path(), "sleep 5"))?;
+        let path = PathBuf::from(engine.panes()[0].cwd.clone().ok_or("no cwd")?);
+        std::fs::write(path.join("one.txt"), "one\n")?;
+        let answer = |state, checks| crate::pr::tests::graphql(state, "abc", "", checks);
+        let failed = r#"{"state":"FAILURE"}"#;
+        // Without a pull request there is nothing to ask.
+        f.set("graphql", &answer("OPEN", failed))?;
+        engine.refresh_prs();
+        assert_eq!(pr_checks(&engine), None);
+        engine.open_pr(id, Some("Title"))?;
+        let mut rx = engine.subscribe();
+        let mut published = move || {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|ev| matches!(ev, EngineEvent::PaneUpdated(_)))
+                .count()
+        };
+
+        engine.refresh_prs();
+        engine.refresh_prs();
+        assert_eq!(published(), 1);
+        assert_eq!(pr_checks(&engine), Some(PrChecks::Failing));
+
+        // A failed poll keeps the old status.
+        f.set("graphql", "not json")?;
+        engine.refresh_prs();
+        assert_eq!(pr_checks(&engine), Some(PrChecks::Failing));
+
+        // A push outdates it.
+        engine.open_pr(id, None)?;
+        assert_eq!(pr_checks(&engine), None);
+
+        f.set("graphql", &answer("MERGED", ""))?;
+        engine.refresh_prs();
+        f.set("graphql", &answer("OPEN", failed))?;
+        engine.refresh_prs();
+        assert_eq!(pr_checks(&engine), Some(PrChecks::None));
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_prs_drops_an_answer_older_than_a_push() -> TestResult {
+        let f = crate::pr::tests::Fixture::new()?;
+        let engine = Engine::new(EngineConfig {
+            gh: f.gh(),
+            ..EngineConfig::default()
+        });
+        let id = engine.spawn(in_worktree(f.repo.path(), "sleep 5"))?;
+        let path = PathBuf::from(engine.panes()[0].cwd.clone().ok_or("no cwd")?);
+        std::fs::write(path.join("one.txt"), "one\n")?;
+        engine.open_pr(id, Some("Title"))?;
+        // The stand-in blocks on the pipe until the answer is written.
+        let pipe = f.gh_dir.path().join("graphql");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()?
+                .success()
+        );
+
+        std::thread::scope(|scope| -> TestResult {
+            scope.spawn(|| engine.refresh_prs());
+            // Opens only once `gh` is reading.
+            let mut answer = std::fs::OpenOptions::new().write(true).open(&pipe)?;
+            let pushed = engine.open_pr(id, None);
+            let old = crate::pr::tests::graphql("OPEN", "abc", "", "");
+            std::io::Write::write_all(&mut answer, old.as_bytes())?;
+            pushed?;
+            Ok(())
+        })?;
+
+        assert_eq!(engine.panes()[0].pr_status, None);
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn clean_up_pr_removes_only_what_was_merged() -> TestResult {
+        use crate::worktree::tests::run;
+
+        let f = crate::pr::tests::Fixture::new()?;
+        let engine = Engine::new(EngineConfig {
+            gh: f.gh(),
+            ..EngineConfig::default()
+        });
+        let id = engine.spawn(in_worktree(f.repo.path(), "sleep 5"))?;
+        let path = PathBuf::from(engine.panes()[0].cwd.clone().ok_or("no cwd")?);
+        let refused = || match engine.clean_up_pr(id) {
+            Err(CoreError::Worktree(m)) => m,
+            other => format!("{other:?}"),
+        };
+        let answer = |state, head: &str| crate::pr::tests::graphql(state, head, "", "");
+        assert_eq!(refused(), "pane has no pull request");
+
+        std::fs::write(path.join("one.txt"), "one\n")?;
+        engine.open_pr(id, Some("Title"))?;
+        let pushed = run(&path, &["rev-parse", "HEAD"])?;
+        f.set("graphql", &answer("OPEN", &pushed))?;
+        assert_eq!(refused(), "PR #7 is not merged");
+
+        f.set("graphql", &answer("MERGED", &pushed))?;
+        engine.hook(id, HookEvent::Working, None, None)?;
+        assert_eq!(refused(), "the agent is working");
+        engine.hook(id, HookEvent::Idle, None, None)?;
+
+        std::fs::write(path.join("two.txt"), "two\n")?;
+        assert_eq!(refused(), "the worktree has uncommitted changes");
+        run(&path, &["add", "two.txt"])?;
+        run(&path, &["commit", "--quiet", "-m", "two"])?;
+        assert_eq!(refused(), "the worktree has commits that PR #7 doesn't");
+        f.set("graphql", &answer("MERGED", &"0".repeat(40)))?;
+        assert_eq!(refused(), "the worktree has commits that PR #7 doesn't");
+        run(&path, &["reset", "--quiet", "--hard", &pushed])?;
+
+        f.set("graphql", &answer("MERGED", &pushed))?;
+        assert_eq!(
+            engine.clean_up_pr(id)?,
+            "removed octo/test after PR #7 was merged"
+        );
+        assert!(engine.panes().is_empty());
+        assert!(!path.exists());
+        assert_eq!(run(f.repo.path(), &["branch", "--list", "octo/test"])?, "");
         Ok(())
     }
 

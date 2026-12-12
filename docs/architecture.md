@@ -22,7 +22,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0024](decisions/0024-review-comments.md) (review comments),
 [0025](decisions/0025-update-from-base.md) (update from base),
 [0026](decisions/0026-overview-cards.md) (overview cards),
-[0027](decisions/0027-open-pr.md) (pull requests).
+[0027](decisions/0027-open-pr.md) (pull requests),
+[0028](decisions/0028-pr-tracking.md) (pull request tracking).
 
 ## Processes
 
@@ -132,6 +133,15 @@ about conflicts, are composed in the client and sent to the agent as ordinary `I
 the PR with `gh`; it can take minutes, so its `Notice` or `Error` arrives after the
 replies to later requests ([ADR 0027](decisions/0027-open-pr.md)).
 
+**Pull request tracking.** Every 60 s the daemon asks GitHub (`gh api graphql`) where
+each unmerged PR stands, and sends `PaneUpdated` when `PaneInfo.pr_status` changes. A
+push clears the status and drops the answer to an older query. New failed checks or
+requested changes notify once, and put the pane in the attention queue unless its agent
+is working or has exited (`PaneInfo::needs_attention`). `PrFeedback` returns the
+failing logs and review comments, which the client turns into a prompt, shows, and
+sends as `Input`. `CleanUpPr` removes a merged PR's pane, worktree and branch if
+nothing would be lost ([ADR 0028](decisions/0028-pr-tracking.md)).
+
 **Scripting.** `octo wait` sends `Wait` on a Control connection. The server subscribes
 to engine events before reading the pane's state, then answers `Waited` when the
 state matches (`--change` first requires leaving the starting state). `Capture`
@@ -146,9 +156,10 @@ running until the state matches or the pane goes away
   connection (frame reads aren't cancel-safe); one tick task; one task that
   measures worktree changes on a blocking thread; one task that saves the panes;
   unless notifications are off, one task that watches for panes to notify about, plus
-  a short-lived task per notifier process. A resumed pane also gets a thread that
-  watches it for 2 s, to start it fresh if resuming fails. Each `OpenPr` gets a thread
-  of its own, which shutdown doesn't wait for.
+  a short-lived task per notifier process; one task that polls pull requests, on a new
+  thread each time. A resumed pane also gets a thread that watches it for 2 s, to start
+  it fresh if resuming fails. Each `OpenPr`, `PrFeedback` and `CleanUpPr` gets a thread
+  of its own. Shutdown doesn't wait for these `gh` threads.
 - Client: one input thread (crossterm `read`), one server-reader task, and the main
   `select!` loop.
 
@@ -170,8 +181,11 @@ running until the state matches or the pane goes away
   ([ADR 0006](decisions/0006-review-and-merge.md)).
 - Updating is manual, uses the local base branch (no fetch) and has no abort key
   ([ADR 0025](decisions/0025-update-from-base.md)).
-- Pull requests need `gh`, don't work from forks, and aren't tracked after they're
-  opened ([ADR 0027](decisions/0027-open-pr.md)).
+- Pull requests need `gh` and don't work from forks
+  ([ADR 0027](decisions/0027-open-pr.md)).
+- PR status is polled once a minute, unknown after a push until the next poll, and not
+  saved. Logs come only from GitHub Actions, and cleanup doesn't fetch
+  ([ADR 0028](decisions/0028-pr-tracking.md)).
 - The diff view is a snapshot; `R` fetches it again.
 - Unsent review comments are lost on detach
   ([ADR 0024](decisions/0024-review-comments.md)).

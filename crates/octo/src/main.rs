@@ -558,8 +558,8 @@ async fn list(socket: &Path, json: bool) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:<4} {:<16} {:<12} {:<9} {:<5} {:<30} COMMAND",
-        "ID", "NAME", "WORKSPACE", "STATE", "FOR", "DOING"
+        "{:<4} {:<16} {:<12} {:<9} {:<5} {:<12} {:<30} COMMAND",
+        "ID", "NAME", "WORKSPACE", "STATE", "FOR", "PR", "DOING"
     );
     let workspace_name = |id| {
         welcome
@@ -588,12 +588,13 @@ fn ls_row(p: &PaneInfo, workspace: &str, now: u64) -> String {
         None => "-".to_owned(),
     };
     format!(
-        "{:<4} {:<16} {:<12} {:<9} {:<5} {:<30} {}",
+        "{:<4} {:<16} {:<12} {:<9} {:<5} {:<12} {:<30} {}",
         p.id,
         p.name,
         workspace,
         p.state.label(),
         octo_tui::age_label(p.state_since, now),
+        octo_tui::pr_label(p).unwrap_or_else(|| "-".to_owned()),
         doing,
         p.command.join(" ")
     )
@@ -790,6 +791,7 @@ mod tests {
             changes: None,
             base: None,
             pr: None,
+            pr_status: None,
             restored: false,
             state_since: 0,
             activity: None,
@@ -809,6 +811,23 @@ mod tests {
         let row = ls_row(&p, "main", 0);
         assert!(row.contains(&format!("{}…", "x".repeat(29))));
         assert!(!row.contains(&"x".repeat(30)));
+    }
+
+    #[test]
+    fn ls_row_shows_the_pr_and_its_status() {
+        let mut p = pane(1, "claude");
+        p.pr = Some(octo_protocol::PullRequest {
+            number: 7,
+            url: "https://github.com/o/r/pull/7".to_owned(),
+            branch: "work".to_owned(),
+        });
+        p.pr_status = Some(octo_protocol::PrStatus {
+            state: octo_protocol::PrState::Merged,
+            checks: octo_protocol::PrChecks::Passing,
+            changes_requested: false,
+            approved: true,
+        });
+        assert!(ls_row(&p, "main", 0).contains(" #7 merged "));
     }
 
     #[test]

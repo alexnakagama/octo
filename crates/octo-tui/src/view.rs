@@ -1,6 +1,8 @@
 //! Layout and drawing. Reads [`App`]; never mutates it.
 
-use octo_protocol::{AgentState, PaneId, PaneInfo, Size, WorkspaceId};
+use octo_protocol::{
+    AgentState, PaneId, PaneInfo, PrChecks, PrState, PrTrouble, Size, WorkspaceId,
+};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -16,7 +18,7 @@ use crate::app::{
     SplitChoice,
 };
 use crate::cards::{self, Grid};
-use crate::review::{Comment, RowKind};
+use crate::review::{self, Comment, RowKind};
 use crate::split::{Dir, Divider, MIN_TILE};
 use crate::theme::Theme;
 use crate::widget::TermView;
@@ -284,6 +286,40 @@ fn state_glyph(state: AgentState, frame: usize, theme: &Theme) -> (&'static str,
     }
 }
 
+/// The pane's pull request as `#7` plus a mark for where it stands: `…` checks
+/// pending, `✓` passing, `✗` failing, `±` changes requested, `merged`, `closed`.
+pub fn pr_label(info: &PaneInfo) -> Option<String> {
+    let number = info.pr.as_ref()?.number;
+    let mark = match info.pr_status {
+        None => "",
+        Some(s) => match s.state {
+            PrState::Merged => " merged",
+            PrState::Closed => " closed",
+            // Failed checks come first, as in `PrStatus::trouble`.
+            PrState::Open if s.checks == PrChecks::Failing => "✗",
+            PrState::Open if s.changes_requested => "±",
+            PrState::Open => match s.checks {
+                PrChecks::Pending => "…",
+                PrChecks::Passing => "✓",
+                PrChecks::None | PrChecks::Failing => "",
+            },
+        },
+    };
+    Some(format!("#{number}{mark}"))
+}
+
+fn pr_color(info: &PaneInfo, theme: &Theme) -> Color {
+    match info.pr_status {
+        Some(s) if s.state == PrState::Open => match s.trouble() {
+            Some(PrTrouble::ChecksFailed) => theme.error,
+            Some(PrTrouble::ChangesRequested) => theme.waiting,
+            None if s.checks == PrChecks::Passing => theme.ok,
+            None => theme.muted,
+        },
+        _ => theme.muted,
+    }
+}
+
 /// The terminal columns `s` takes.
 fn width(s: &str) -> usize {
     Span::raw(s).width()
@@ -431,6 +467,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Mode::Confirm(pending) = app.mode {
         draw_confirm(f, app, pending);
     }
+    if app.mode == Mode::PrPreview {
+        draw_pr_preview(f, app);
+    }
 }
 
 /// Whether a centered overlay is up. Menus that sit beside what they act on
@@ -442,7 +481,8 @@ fn fades_background(app: &App) -> bool {
         Mode::Confirm(_)
         | Mode::SplitPick { .. }
         | Mode::Overview { .. }
-        | Mode::Navigator { .. } => true,
+        | Mode::Navigator { .. }
+        | Mode::PrPreview => true,
         _ => false,
     }
 }
@@ -683,14 +723,11 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
         String::new()
     };
     pad -= base.chars().count();
-    let pr = p
-        .info
-        .pr
-        .as_ref()
-        .map(|pr| format!(" #{}", pr.number))
-        .filter(|pr| pr.len() <= pad)
+    let pr = pr_label(&p.info)
+        .map(|pr| format!(" {pr}"))
+        .filter(|pr| width(pr) <= pad)
         .unwrap_or_default();
-    pad -= pr.len();
+    pad -= width(&pr);
     // A full bar marks the focused agent; a thin one, agents that are on screen
     // in a split but not focused.
     let focused = app.focused() == Some(p.info.id);
@@ -709,7 +746,7 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
         Span::styled(format!("{glyph} "), Style::default().fg(color)),
         Span::raw(name),
         Span::raw(base).fg(base_color),
-        Span::raw(pr).fg(muted),
+        Span::raw(pr).fg(pr_color(&p.info, &app.theme())),
         Span::raw(added).fg(app.theme().ok),
         Span::raw(removed).fg(app.theme().error),
         Span::raw(" ".repeat(pad + 1)),
@@ -1078,6 +1115,23 @@ fn confirm_text(app: &App, pending: Pending) -> ConfirmText {
             "discard",
             theme.error,
         ),
+        Pending::CleanUpPr(_) => {
+            let number = info.and_then(|i| i.pr.as_ref()).map(|pr| pr.number);
+            (
+                "clean up merged PR".to_owned(),
+                vec![
+                    branch_line,
+                    number.map_or_else(
+                        || "The PR is merged.".to_owned(),
+                        |n| format!("PR #{n} is merged."),
+                    ),
+                    "Deletes the worktree and branch,".to_owned(),
+                    "then closes the agent.".to_owned(),
+                ],
+                "clean up",
+                theme.accent,
+            )
+        }
         Pending::Update(_) => (
             format!("update from {}", truncate_start(base_name, CONFIRM_WIDTH)),
             vec![
@@ -1139,9 +1193,12 @@ fn confirm_text(app: &App, pending: Pending) -> ConfirmText {
             theme.error,
         ),
     };
-    // Both close the agent, and its drafts go with it.
-    if let Pending::Merge(pane) | Pending::Discard(pane) = pending {
-        if let Some(pr) = info.and_then(|i| i.pr.as_ref()) {
+    // All of these close the agent, and its drafts go with it.
+    if let Pending::Merge(pane) | Pending::Discard(pane) | Pending::CleanUpPr(pane) = pending {
+        let open = |i: &&PaneInfo| i.pr_status.is_none_or(|s| s.state == PrState::Open);
+        if !matches!(pending, Pending::CleanUpPr(_))
+            && let Some(pr) = info.filter(open).and_then(|i| i.pr.as_ref())
+        {
             lines.push(format!("PR #{} stays open on GitHub.", pr.number));
         }
         match app.drafts.get(&pane).map_or(0, Vec::len) {
@@ -1217,6 +1274,51 @@ fn draw_confirm(f: &mut Frame, app: &App, pending: Pending) {
     f.render_widget(Paragraph::new(keys), last.intersection(inner));
 }
 
+/// The preview's box: centered, above the status line.
+fn preview_area(screen: Rect) -> Rect {
+    let width = (screen.width * 4 / 5).max(40).min(screen.width);
+    let height = screen.height.saturating_sub(3).max(3).min(screen.height);
+    Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + screen.height.saturating_sub(height + 1) / 2,
+        width,
+        height,
+    )
+}
+
+/// Columns and rows of text the preview shows on this screen.
+pub fn pr_preview_size(screen: Rect) -> (u16, u16) {
+    let area = preview_area(screen);
+    // A border and a space on each side; a border above and below.
+    (area.width.saturating_sub(4), area.height.saturating_sub(2))
+}
+
+fn draw_pr_preview(f: &mut Frame, app: &App) {
+    let Some(preview) = &app.pr_preview else {
+        return;
+    };
+    let area = preview_area(f.area());
+    let (cols, height) = pr_preview_size(f.area());
+    let rows = review::wrap(&preview.text, cols.into());
+    let first = preview.scroll.min(rows.len().saturating_sub(height.into()));
+    let last = rows.len().min(first + usize::from(height));
+    let title = format!(
+        " send to agent: PR #{}  {}-{last}/{} ",
+        preview.number,
+        first + 1,
+        rows.len()
+    );
+    let lines: Vec<Line> = rows[first..last]
+        .iter()
+        .map(|row| Line::from(row.as_str()))
+        .collect();
+    let block = overlay_block(&app.theme())
+        .title(title)
+        .padding(Padding::horizontal(1));
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let theme = &app.theme();
     let key_style = Style::default().fg(theme.accent).bold();
@@ -1254,6 +1356,15 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             Span::raw(" focus  "),
             key("esc"),
             Span::raw(" close"),
+        ],
+        Mode::PrPreview => vec![
+            Span::raw(" "),
+            key("↑/↓"),
+            Span::raw(" scroll  "),
+            key("enter"),
+            Span::raw(" send  "),
+            key("esc"),
+            Span::raw(" cancel"),
         ],
         Mode::Scroll => {
             let (offset, len) = app.focused_entry().map_or((0, 0), |e| {
@@ -1435,6 +1546,7 @@ fn key_groups(review: bool) -> Vec<KeyGroup> {
                 ("m", "merge"),
                 ("u", "update"),
                 ("P", "pull request"),
+                ("f", "PR follow-up"),
                 ("X", "discard"),
             ],
         ));
@@ -1864,10 +1976,10 @@ fn draw_card(f: &mut Frame, app: &App, entry: &PaneEntry, selected: bool, area: 
         stats.push_span(Span::raw(format!(" +{}", c.insertions)).fg(theme.ok));
         stats.push_span(Span::raw(format!(" −{} ", c.deletions)).fg(theme.error));
     }
-    if let Some(pr) = &info.pr {
+    if let Some(pr) = pr_label(info) {
         // The stats win over the number when both don't fit.
         let gap = if stats.spans.is_empty() { " " } else { "" };
-        let number = Span::raw(format!(" #{}{gap}", pr.number)).fg(theme.muted);
+        let number = Span::raw(format!(" {pr}{gap}")).fg(pr_color(info, &theme));
         if stats.width() + number.width() <= room {
             stats.spans.insert(0, number);
         }
@@ -1981,13 +2093,13 @@ fn navigator_pane(app: &App, id: PaneId, width: usize) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use octo_client::Welcome;
-    use octo_protocol::{DiffStat, PaneId, ServerMsg};
+    use octo_protocol::{DiffStat, PaneId, PrStatus, ServerMsg};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::*;
-    use crate::app::Prefix;
+    use crate::app::{PrPreview, Prefix};
 
     #[test]
     fn layout_hides_sidebar_when_narrow() {
@@ -2045,6 +2157,7 @@ mod tests {
                     changes: None,
                     base: None,
                     pr: None,
+                    pr_status: None,
                     restored: false,
                     state_since: 0,
                     activity: None,
@@ -2095,6 +2208,7 @@ mod tests {
                     }),
                     base: None,
                     pr: None,
+                    pr_status: None,
                     restored: false,
                     state_since: 0,
                     activity: None,
@@ -2399,6 +2513,106 @@ mod tests {
         app.panes[0].info.changes = None;
         let text = screen(&app, 100, 24);
         assert!(text.contains(" #7 "), "{text}");
+    }
+
+    fn pr_status(state: PrState, checks: PrChecks, changes: bool) -> Option<PrStatus> {
+        Some(PrStatus {
+            state,
+            checks,
+            changes_requested: changes,
+            approved: false,
+        })
+    }
+
+    #[test]
+    fn pr_status_is_marked_without_relying_on_color() {
+        let mut app = worktree_app(AgentState::Idle, 12);
+        app.panes[0].info.pr = pull_request(7);
+        for (status, label) in [
+            (None, "#7 "),
+            (pr_status(PrState::Open, PrChecks::None, false), "#7 "),
+            (pr_status(PrState::Open, PrChecks::Pending, false), "#7…"),
+            (pr_status(PrState::Open, PrChecks::Passing, false), "#7✓"),
+            (pr_status(PrState::Open, PrChecks::Failing, true), "#7✗"),
+            (pr_status(PrState::Open, PrChecks::Passing, true), "#7±"),
+            (
+                pr_status(PrState::Merged, PrChecks::Passing, false),
+                "#7 merged",
+            ),
+            (
+                pr_status(PrState::Closed, PrChecks::Failing, false),
+                "#7 closed",
+            ),
+        ] {
+            app.panes[0].info.pr_status = status;
+            let side = render(&app);
+            assert!(side.contains(label), "{label}: {side}");
+            app.mode = Mode::Overview { selected: 0 };
+            let card = screen(&app, 100, 24);
+            assert!(card.contains(label), "{label}: {card}");
+            app.mode = Mode::Normal;
+        }
+    }
+
+    #[test]
+    fn merge_dialog_drops_the_pr_line_once_it_is_merged_or_closed() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.panes[0].info.pr = pull_request(7);
+        app.mode = Mode::Confirm(Pending::Discard(PaneId(1)));
+        for (state, stays) in [
+            (PrState::Open, true),
+            (PrState::Merged, false),
+            (PrState::Closed, false),
+        ] {
+            app.panes[0].info.pr_status = pr_status(state, PrChecks::None, false);
+            let text = screen(&app, 80, 24);
+            assert_eq!(text.contains("stays open"), stays, "{text}");
+        }
+    }
+
+    #[test]
+    fn pr_preview_shows_the_text_and_its_keys() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.pr_preview = Some(PrPreview {
+            pane: PaneId(1),
+            number: 7,
+            text: (1..=40).map(|n| format!("row-{n:02}\n")).collect(),
+            scroll: 0,
+        });
+        app.mode = Mode::PrPreview;
+        let text = screen(&app, 80, 24);
+        assert!(text.contains("send to agent: PR #7"), "{text}");
+        assert!(
+            text.contains("row-01") && !text.contains("row-40"),
+            "{text}"
+        );
+        assert!(text.contains("enter send"), "{text}");
+        app.pr_preview.as_mut().unwrap().scroll = usize::MAX;
+        assert!(screen(&app, 80, 24).contains("row-40"));
+    }
+
+    #[test]
+    fn clean_up_dialog_names_the_branch_and_unsent_comments() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.panes[0].info.pr = pull_request(7);
+        app.panes[0].info.pr_status = pr_status(PrState::Merged, PrChecks::Passing, false);
+        app.drafts.insert(
+            PaneId(1),
+            vec![Comment {
+                path: "a".into(),
+                lines: None,
+                quote: Vec::new(),
+                text: "note".into(),
+                rows: (0, 0),
+                outdated: false,
+            }],
+        );
+        app.mode = Mode::Confirm(Pending::CleanUpPr(PaneId(1)));
+        let text = screen(&app, 80, 24);
+        assert!(text.contains("octo/x"), "{text}");
+        assert!(text.contains("PR #7 is merged."), "{text}");
+        assert!(text.contains("1 unsent comment will be lost"), "{text}");
+        assert!(!text.contains("stays open"), "{text}");
     }
 
     #[test]
@@ -3025,6 +3239,7 @@ mod tests {
                 changes: None,
                 base: None,
                 pr: None,
+                pr_status: None,
                 restored: false,
                 state_since: 0,
                 activity: None,

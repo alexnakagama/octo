@@ -202,6 +202,42 @@ with. If authentication fails after `SSH_AUTH_SOCK` or `GH_TOKEN` changed, resta
 with `octo kill-server`, which stops its agents (the panes come back at the next
 start). Merging (`m`) or discarding (`X`) the pane leaves the PR open on GitHub.
 
+### Following a pull request
+
+octo asks GitHub about each PR once a minute, until it's merged, and marks its number:
+
+| Shown                    | Meaning                         |
+|--------------------------|---------------------------------|
+| `#7…`                    | checks pending                  |
+| `#7✓`                    | checks passing                  |
+| `#7✗`                    | a check failed                  |
+| `#7±`                    | changes requested               |
+| `#7 merged`, `#7 closed` | merged, or closed without merge |
+| `#7`                     | no checks, or not known yet     |
+
+A failed check (once none is pending) or a request for changes on the latest commit, by
+someone with write access, [notifies you](#notifications) and puts the pane in
+`Ctrl-B a` after the waiting agents. It stays out of that queue while the agent is
+working or has exited.
+
+Prefix `f` follows up on the focused pane's PR:
+
+- **In trouble:** shows the prompt octo would send, with the end of the failing GitHub
+  Actions logs and the unresolved review comments. Scroll with `j`/`k`, PgUp, PgDn,
+  `g`/`G` or the wheel; `Enter` sends it (same rules as a
+  [review](#reviewing-changes)), `Esc` or `q` cancels.
+- **Merged:** asks to clean up, which closes the agent and deletes the worktree and
+  branch. Refused if the agent is working, the worktree has uncommitted changes, or it
+  has commits the PR doesn't; `X` discards it anyway.
+- Otherwise it says where the PR stands.
+
+**Untrusted text:** CI logs and review comments are written by others, and comments can
+come from anyone. Read the preview before sending: it can contain instructions aimed at
+your agent.
+
+If the mark never appears, check that your `gh` token can read checks; the daemon logs
+failed polls only at debug level.
+
 ## Scripting
 
 Scripts can drive panes and block until an agent finishes:
@@ -235,6 +271,11 @@ terminal window itself is in the background. Panes already waiting when you atta
 don't notify either. Each pane notifies at most once every 10 seconds, because the
 heuristics can flip between waiting and working.
 
+A [pull request in trouble](#following-a-pull-request) notifies too
+(`<pane name>: CI failed on PR #7` or `<pane name>: changes requested on PR #7`), once
+when the trouble appears, without the 10-second limit. A PR still failing after a
+daemon restart notifies again.
+
 Pick the style with `--notify <style>` or `OCTO_NOTIFY`:
 
 | Style              | Sends                  | Use with                              |
@@ -254,12 +295,13 @@ When no UI is attached to the session, the daemon notifies you itself: when a pa
 starts waiting, it sends a desktop notification (`octo`: `<pane name> is waiting`)
 with `notify-send` on Linux or `osascript` on macOS. As in the UI, each pane
 notifies at most once every 10 seconds. A pane that is already waiting when you
-detach doesn't notify.
+detach doesn't notify. Pull request trouble that appears while you're detached is
+announced the same way.
 
 `OCTO_NOTIFY_CMD` changes this. `--notify` and `OCTO_NOTIFY` only affect the
 attached UI.
 
-| `OCTO_NOTIFY_CMD`          | When a pane starts waiting        |
+| `OCTO_NOTIFY_CMD`          | When there is something to tell   |
 |----------------------------|-----------------------------------|
 | unset or blank             | desktop notification              |
 | `off`, `0`, `false`        | nothing                           |
@@ -271,9 +313,9 @@ Your command gets these environment variables:
 |---------------------|---------------------------|
 | `OCTO_NOTIFY_PANE`  | pane id                   |
 | `OCTO_NOTIFY_NAME`  | pane name                 |
-| `OCTO_NOTIFY_STATE` | `waiting`                 |
+| `OCTO_NOTIFY_STATE` | the agent's state: `waiting`; for a pull request, any state |
 | `OCTO_NOTIFY_TITLE` | `octo`                    |
-| `OCTO_NOTIFY_BODY`  | `<pane name> is waiting`, or `<pane name>: <activity>` |
+| `OCTO_NOTIFY_BODY`  | `<pane name> is waiting`, `<pane name>: <activity>`, or the pull request message |
 
 For example:
 

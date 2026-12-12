@@ -28,6 +28,9 @@ const TICK: Duration = Duration::from_millis(250);
 /// How often the changes in agent worktrees are re-measured.
 const CHANGES_TICK: Duration = Duration::from_secs(2);
 
+/// How often GitHub is asked about the panes' pull requests.
+const PR_TICK: Duration = Duration::from_secs(60);
+
 /// How long pane changes are collected before they are saved together.
 const SAVE_DELAY: Duration = Duration::from_millis(100);
 
@@ -111,6 +114,8 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
         })
     };
 
+    let pull_requests = tokio::spawn(poll_pull_requests(engine.clone()));
+
     let notifications = (config.notifier != Notifier::Off).then(|| {
         tokio::spawn(notify_while_detached(
             engine.clone(),
@@ -147,6 +152,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
     tracing::info!("server shutting down");
     ticker.abort();
     changes.abort();
+    pull_requests.abort();
     if let Some(task) = notifications {
         task.abort();
     }
@@ -160,6 +166,35 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
     engine.shutdown();
     let _ = std::fs::remove_file(&path);
     Ok(())
+}
+
+/// Keeps the status of the panes' pull requests current. Each poll waits on
+/// the network, so it gets a thread of its own: unlike `spawn_blocking`, that
+/// does not hold up daemon shutdown.
+async fn poll_pull_requests(engine: Engine) {
+    let mut interval = tokio::time::interval(PR_TICK);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let (done, finished) = oneshot::channel();
+        let engine = engine.clone();
+        let started = std::thread::Builder::new()
+            .name("poll-prs".to_owned())
+            .spawn(move || {
+                engine.refresh_prs();
+                // Fails only if the daemon is shutting down.
+                let _ = done.send(());
+            });
+        // Awaited, so a slow network never has two polls running.
+        match started {
+            Ok(_) => {
+                if finished.await.is_err() {
+                    tracing::warn!("polling pull requests failed");
+                }
+            }
+            Err(e) => tracing::warn!("cannot poll pull requests: {e}"),
+        }
+    }
 }
 
 /// Restores the panes saved at `path`, then keeps the file up to date until
@@ -294,7 +329,8 @@ async fn pane_change(events: &mut broadcast::Receiver<EngineEvent>) {
     }
 }
 
-/// Runs the notifier when a pane starts waiting and no client is attached.
+/// Runs the notifier when a pane starts waiting, or its pull request gets into
+/// trouble, and no client is attached.
 async fn notify_while_detached(engine: Engine, notifier: Notifier, attached: Arc<AtomicUsize>) {
     let mut events = engine.subscribe();
     let mut watcher = notify::Watcher::default();
@@ -302,8 +338,8 @@ async fn notify_while_detached(engine: Engine, notifier: Notifier, attached: Arc
         match events.recv().await {
             Ok(EngineEvent::PaneUpdated(info)) => {
                 let clients = attached.load(Ordering::Relaxed);
-                if watcher.observe(&info, clients, Instant::now())
-                    && let Some(cmd) = notify::command(&notifier, &info)
+                if let Some(reason) = watcher.observe(&info, clients, Instant::now())
+                    && let Some(cmd) = notify::command(&notifier, &info, reason)
                 {
                     tokio::spawn(notify::fire(cmd));
                 }

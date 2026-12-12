@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use octo_client::Welcome;
 use octo_protocol::{
-    ActivityKind, AgentState, BaseStatus, ClientMsg, PaneId, PaneInfo, PaneSize, ServerMsg, Size,
-    SpawnRequest, WorkspaceId, WorkspaceInfo,
+    ActivityKind, AgentState, BaseStatus, ClientMsg, PaneId, PaneInfo, PaneSize, PrChecks,
+    PrFeedback, PrState, PrTrouble, ServerMsg, Size, SpawnRequest, WorkspaceId, WorkspaceInfo,
 };
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -168,6 +168,19 @@ pub enum Mode {
     ThemePick {
         selected: usize,
     },
+    /// Reading what would be sent about a pull request, held in
+    /// [`App::pr_preview`].
+    PrPreview,
+}
+
+/// A pull request's feedback, as it would be pasted into the pane's agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrPreview {
+    pub pane: PaneId,
+    pub number: u64,
+    pub text: String,
+    /// Index of the first visible row of the wrapped text.
+    pub scroll: usize,
 }
 
 /// One row of the navigator. The selection is kept as a row, not an index, so
@@ -217,6 +230,8 @@ pub enum PromptFor {
 pub enum Pending {
     Merge(PaneId),
     Discard(PaneId),
+    /// Close the agent and delete the worktree of a merged pull request.
+    CleanUpPr(PaneId),
     /// Merge the base branch into the worktree, after a merge hit conflicts.
     Update(PaneId),
     /// Hand the worktree's conflicts to its agent.
@@ -232,6 +247,7 @@ impl Pending {
         match self {
             Pending::Merge(pane)
             | Pending::Discard(pane)
+            | Pending::CleanUpPr(pane)
             | Pending::Update(pane)
             | Pending::Resolve(pane)
             | Pending::ClosePane(pane) => Some(pane),
@@ -417,6 +433,9 @@ pub struct App {
     /// Cards side by side in the overview, 1 for its list; the run loop sets
     /// it from the screen size.
     pub overview_cols: usize,
+    /// Columns and rows of text the preview shows, as last drawn.
+    pub preview_size: (u16, u16),
+    pub pr_preview: Option<PrPreview>,
     flash: Option<(String, Instant)>,
     /// The size each pane was last asked to be.
     sent_sizes: HashMap<PaneId, Size>,
@@ -488,6 +507,8 @@ impl App {
             zoomed: false,
             frame: 0,
             overview_cols: 1,
+            preview_size: (80, 20),
+            pr_preview: None,
             flash: None,
             sent_sizes: HashMap::new(),
             sent_default: None,
@@ -680,14 +701,14 @@ impl App {
     pub fn waiting_in(&self, ws: WorkspaceId) -> usize {
         self.panes
             .iter()
-            .filter(|p| p.info.workspace == ws && p.info.state.needs_attention())
+            .filter(|p| p.info.workspace == ws && p.info.needs_attention())
             .count()
     }
 
     pub fn waiting_count(&self) -> usize {
         self.panes
             .iter()
-            .filter(|p| p.info.state.needs_attention())
+            .filter(|p| p.info.needs_attention())
             .count()
     }
 
@@ -826,31 +847,42 @@ impl App {
         std::mem::take(&mut self.queued)
     }
 
-    /// Applies a pane update, notifying if an unfocused pane started waiting.
+    /// Applies a pane update, notifying if an unfocused pane started waiting
+    /// or its pull request got into trouble.
     fn update(&mut self, info: PaneInfo) {
         let id = info.id;
         let Some(e) = self.entry_mut(id) else {
             return;
         };
         let started_waiting = !e.info.state.needs_attention() && info.state.needs_attention();
+        let before = e.info.pr_status;
+        let trouble = info
+            .pr_status
+            .and_then(|status| status.new_trouble(before.as_ref()));
         e.info = info;
-        if !started_waiting || self.focused == Some(id) {
+        if self.focused == Some(id) {
             return;
         }
-        if self
+        let cooling = self
             .notified
             .get(&id)
-            .is_some_and(|at| at.elapsed() < NOTIFY_COOLDOWN)
-        {
-            return;
-        }
-        let Some(body) = self
-            .entry_mut(id)
-            .map(|e| format!("{} is waiting", e.info.name))
-        else {
+            .is_some_and(|at| at.elapsed() < NOTIFY_COOLDOWN);
+        let Some(info) = self.panes.iter().map(|p| &p.info).find(|i| i.id == id) else {
             return;
         };
-        self.notified.insert(id, Instant::now());
+        // Trouble appears once, so it needs no cooldown.
+        let body = if started_waiting && !cooling {
+            self.notified.insert(id, Instant::now());
+            format!("{} is waiting", info.name)
+        } else if let (Some(trouble), Some(pr)) = (trouble, &info.pr) {
+            let what = match trouble {
+                PrTrouble::ChecksFailed => "CI failed",
+                PrTrouble::ChangesRequested => "changes requested",
+            };
+            format!("{}: {what} on PR #{}", info.name, pr.number)
+        } else {
+            return;
+        };
         self.set_flash(body.clone());
         self.queued.push(Action::Notify {
             title: "octo".into(),
@@ -862,7 +894,7 @@ impl App {
         self.apply(msg);
         // A pane that lost the focus, was removed or got covered by the diff
         // is no longer being selected in.
-        let covered = self.diff.is_some();
+        let covered = self.diff.is_some() || self.pr_preview.is_some();
         let focused = self.focused;
         if self
             .selection
@@ -989,6 +1021,7 @@ impl App {
             | ServerMsg::Ok
             | ServerMsg::Waited(_)
             | ServerMsg::Captured { .. } => {}
+            ServerMsg::PrFeedback { pane, feedback } => self.open_pr_preview(pane, &feedback),
             ServerMsg::WorkspaceCreated { workspace } => {
                 if !std::mem::take(&mut self.awaiting_workspace) {
                     return;
@@ -1036,12 +1069,117 @@ impl App {
         }
     }
 
-    /// The pane the diff view or the confirmation prompt is about.
+    /// Shows the feedback we asked for, unless the user has since moved on.
+    fn open_pr_preview(&mut self, pane: PaneId, feedback: &PrFeedback) {
+        if feedback.failures.is_empty() && feedback.reviews.is_empty() {
+            self.set_flash("no failed check or review comment to send");
+            return;
+        }
+        if self.mode != Mode::Normal || self.focused != Some(pane) {
+            return;
+        }
+        let Some(pr) = self.focused_entry().and_then(|e| e.info.pr.as_ref()) else {
+            return;
+        };
+        self.pr_preview = Some(PrPreview {
+            pane,
+            number: pr.number,
+            text: review::pr_prompt(pr, feedback),
+            scroll: 0,
+        });
+        self.mode = Mode::PrPreview;
+    }
+
+    fn scroll_pr_preview(&mut self, delta: isize) {
+        let (cols, rows) = self.preview_size;
+        if let Some(preview) = &mut self.pr_preview {
+            let last = review::wrap(&preview.text, cols.into())
+                .len()
+                .saturating_sub(rows.into());
+            preview.scroll = preview
+                .scroll
+                .min(last)
+                .saturating_add_signed(delta)
+                .min(last);
+        }
+    }
+
+    fn on_key_pr_preview(&mut self, key: KeyEvent) -> Vec<Action> {
+        let page = isize::try_from(self.preview_size.1.max(1)).unwrap_or(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.leave_review(),
+            KeyCode::Enter => return self.send_pr_preview(),
+            KeyCode::Down | KeyCode::Char('j') => self.scroll_pr_preview(1),
+            KeyCode::Up | KeyCode::Char('k') => self.scroll_pr_preview(-1),
+            KeyCode::PageDown => self.scroll_pr_preview(page),
+            KeyCode::PageUp => self.scroll_pr_preview(-page),
+            KeyCode::Home | KeyCode::Char('g') => self.scroll_pr_preview(isize::MIN),
+            KeyCode::End | KeyCode::Char('G') => self.scroll_pr_preview(isize::MAX),
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// Pastes the previewed text into its agent. A refusal keeps the preview.
+    fn send_pr_preview(&mut self) -> Vec<Action> {
+        let Some(preview) = self.pr_preview.take() else {
+            return Vec::new();
+        };
+        let Some(paste) = self.paste_to_agent(preview.pane, &preview.text) else {
+            self.pr_preview = Some(preview);
+            return Vec::new();
+        };
+        match &mut self.pending_enter {
+            Some((to, _, what)) if *to == preview.pane => *what = "PR feedback",
+            _ => self.set_flash("PR feedback pasted, press Enter to send"),
+        }
+        self.leave_review();
+        vec![paste]
+    }
+
+    /// Acts on the focused pane's pull request: fetches what is wrong with it,
+    /// offers to clean up after a merge, or else says where it stands.
+    fn follow_up_pr(&mut self) -> Vec<Action> {
+        let Some(entry) = self.focused_entry() else {
+            return Vec::new();
+        };
+        let pane = entry.info.id;
+        let status = entry.info.pr_status;
+        let Some(number) = entry.info.pr.as_ref().map(|pr| pr.number) else {
+            self.set_flash("this agent has no pull request");
+            return Vec::new();
+        };
+        if status.and_then(|s| s.trouble()).is_some() {
+            self.set_flash("fetching PR feedback…");
+            return vec![Action::Send(ClientMsg::PrFeedback { pane })];
+        }
+        if status.is_some_and(|s| s.state == PrState::Merged) {
+            self.mode = Mode::Confirm(Pending::CleanUpPr(pane));
+            return Vec::new();
+        }
+        let state = match status {
+            None => "status not known yet",
+            Some(s) => match (s.state, s.checks) {
+                // Handled above.
+                (PrState::Merged, _) => "merged",
+                (PrState::Closed, _) => "closed",
+                (PrState::Open, PrChecks::Pending) => "checks pending",
+                (PrState::Open, _) if s.approved => "approved",
+                (PrState::Open, PrChecks::Passing) => "checks passing",
+                (PrState::Open, _) => "open",
+            },
+        };
+        self.set_flash(format!("PR #{number}: {state}"));
+        Vec::new()
+    }
+
+    /// The pane the diff view, the preview or the confirmation prompt is about.
     fn reviewed_pane(&self) -> Option<PaneId> {
         match self.mode {
             Mode::Diff | Mode::Prompt(PromptFor::Comment) => self.diff.as_ref().map(|d| d.pane),
             Mode::Prompt(PromptFor::PullRequest(pane)) => Some(pane),
             Mode::Confirm(pending) => pending.pane(),
+            Mode::PrPreview => self.pr_preview.as_ref().map(|p| p.pane),
             _ => None,
         }
     }
@@ -1049,6 +1187,7 @@ impl App {
     fn leave_review(&mut self) {
         self.mode = Mode::Normal;
         self.diff = None;
+        self.pr_preview = None;
     }
 
     fn upsert(&mut self, info: PaneInfo) {
@@ -1358,20 +1497,25 @@ impl App {
         self.show(ids[next]);
     }
 
-    /// Panes that need attention: permission prompts first, then longest-waiting
-    /// first (ties by id).
+    /// Panes that need attention: permission prompts, then other waiting agents,
+    /// then pull requests in trouble; longest in its state first (ties by id).
     fn waiting_by_age(&self) -> Vec<PaneId> {
         let mut v: Vec<_> = self
             .panes
             .iter()
-            .filter(|p| p.info.state.needs_attention())
+            .filter(|p| p.info.needs_attention())
             .map(|p| {
                 let permission = p
                     .info
                     .activity
                     .as_ref()
                     .is_some_and(|a| a.kind == octo_protocol::ActivityKind::Permission);
-                (!permission, p.info.state_since, p.info.id)
+                let class = match p.info.state {
+                    AgentState::Waiting if permission => 0,
+                    AgentState::Waiting => 1,
+                    _ => 2,
+                };
+                (class, p.info.state_since, p.info.id)
             })
             .collect();
         v.sort();
@@ -1442,6 +1586,7 @@ impl App {
             Mode::Prompt(what) => self.on_key_prompt(key, what),
             Mode::Menu { on, selected } => self.on_key_menu(key, on, selected),
             Mode::ThemePick { selected } => self.on_key_theme_pick(key, selected),
+            Mode::PrPreview => self.on_key_pr_preview(key),
         }
     }
 
@@ -1680,6 +1825,15 @@ impl App {
         // see it.
         if let Some(actions) = self.on_selecting(&ev) {
             return actions;
+        }
+        if self.mode == Mode::PrPreview {
+            let lines = WHEEL_LINES;
+            match ev.kind {
+                MouseEventKind::ScrollUp => self.scroll_pr_preview(-lines),
+                MouseEventKind::ScrollDown => self.scroll_pr_preview(lines),
+                _ => {}
+            }
+            return Vec::new();
         }
         if let Some((index, area)) = self.drag {
             match ev.kind {
@@ -2096,6 +2250,7 @@ impl App {
             Pending::Update(pane) => ClientMsg::Update { pane },
             Pending::Merge(pane) => ClientMsg::Merge { pane },
             Pending::Discard(pane) => ClientMsg::Discard { pane },
+            Pending::CleanUpPr(pane) => ClientMsg::CleanUpPr { pane },
             Pending::ClosePane(pane) => ClientMsg::Close { pane },
             Pending::CloseWorkspace(workspace) => ClientMsg::CloseWorkspace { workspace },
             Pending::Quit => ClientMsg::Shutdown,
@@ -2322,6 +2477,7 @@ impl App {
                     self.mode = Mode::Prompt(PromptFor::PullRequest(pane));
                 }
             }
+            KeyCode::Char('f') => return self.follow_up_pr(),
             KeyCode::Char('X') => {
                 if let Some(pane) = self.focused_worktree() {
                     self.mode = Mode::Confirm(Pending::Discard(pane));
@@ -2456,7 +2612,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use octo_protocol::{AgentState, PullRequest};
+    use octo_protocol::{AgentState, CheckFailure, PrStatus, PullRequest};
 
     use super::*;
     use crate::split::Dir;
@@ -2474,6 +2630,7 @@ mod tests {
             changes: None,
             base: None,
             pr: None,
+            pr_status: None,
             restored: false,
             state_since: 0,
             activity: None,
@@ -3421,6 +3578,214 @@ mod tests {
             vec![waiting_notification(2)]
         );
         assert_eq!(a.flash(), Some("p2 is waiting"));
+    }
+
+    fn failing_pr(id: u32, state: AgentState) -> PaneInfo {
+        PaneInfo {
+            pr: Some(PullRequest {
+                number: 7,
+                url: "https://github.com/o/r/pull/7".into(),
+                branch: "work".into(),
+            }),
+            pr_status: Some(PrStatus {
+                state: PrState::Open,
+                checks: PrChecks::Failing,
+                changes_requested: false,
+                approved: false,
+            }),
+            ..info(id, state)
+        }
+    }
+
+    #[test]
+    fn attention_covers_pr_trouble_after_waiting_agents() {
+        let mut permission = info(4, AgentState::Waiting);
+        permission.state_since = 9;
+        permission.activity = Some(octo_protocol::Activity {
+            kind: ActivityKind::Permission,
+            text: "Allow Bash".into(),
+        });
+        let a = app(vec![
+            failing_pr(1, AgentState::Idle),
+            failing_pr(2, AgentState::Working),
+            info(3, AgentState::Waiting),
+            permission,
+        ]);
+        assert_eq!(a.overview_order(), [4, 3, 1, 2].map(PaneId));
+        assert_eq!(a.waiting_count(), 3);
+        assert_eq!(a.waiting_in(WorkspaceId(1)), 3);
+    }
+
+    #[test]
+    fn new_pr_trouble_asks_for_attention_once() {
+        let mut a = app(vec![
+            info(1, AgentState::Idle),
+            info(2, AgentState::Waiting),
+        ]);
+        a.on_server(ServerMsg::PaneUpdated(failing_pr(2, AgentState::Waiting)));
+        assert_eq!(
+            a.take_actions(),
+            vec![Action::Notify {
+                title: "octo".into(),
+                body: "p2: CI failed on PR #7".into(),
+            }]
+        );
+        a.on_server(ServerMsg::PaneUpdated(failing_pr(2, AgentState::Waiting)));
+        assert!(a.take_actions().is_empty());
+    }
+
+    fn feedback(pane: u32, log: &str) -> ServerMsg {
+        ServerMsg::PrFeedback {
+            pane: PaneId(pane),
+            feedback: PrFeedback {
+                failures: vec![CheckFailure {
+                    name: "test".into(),
+                    url: "https://ci/1".into(),
+                    log: Some(log.into()),
+                }],
+                reviews: Vec::new(),
+            },
+        }
+    }
+
+    /// An app whose only pane has a failing pull request and takes pastes.
+    fn pr_app() -> App {
+        let mut a = app(vec![failing_pr(1, AgentState::Idle)]);
+        a.on_server(ServerMsg::Output {
+            pane: PaneId(1),
+            seq: 1,
+            data: b"\x1b[?2004h".to_vec(),
+        });
+        a
+    }
+
+    fn follow_up(a: &mut App) -> Vec<Action> {
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('f')))
+    }
+
+    #[test]
+    fn pr_follow_up_previews_and_sends_exactly_the_text() {
+        let mut a = pr_app();
+        assert_eq!(
+            follow_up(&mut a),
+            vec![Action::Send(ClientMsg::PrFeedback { pane: PaneId(1) })]
+        );
+        a.on_server(feedback(1, "boom\x1b[201~evil"));
+        assert_eq!(a.mode, Mode::PrPreview);
+        let text = a.pr_preview.as_ref().unwrap().text.clone();
+        assert!(text.contains("> boom[201~evil"), "{text}");
+        assert!(a.on_paste("typed".into()).is_empty());
+        let data = format!("\x1b[200~{text}\x1b[201~").into_bytes();
+        assert_eq!(
+            a.on_key(press(KeyCode::Enter)),
+            vec![Action::Send(ClientMsg::Input {
+                pane: PaneId(1),
+                data
+            })]
+        );
+        assert_eq!(a.mode, Mode::Normal);
+        assert!(a.pr_preview.is_none());
+    }
+
+    #[test]
+    fn pr_preview_stays_open_on_a_refusal_and_closes_on_esc() {
+        // No bracketed paste.
+        let mut a = app(vec![failing_pr(1, AgentState::Idle)]);
+        a.on_server(feedback(1, "boom"));
+        assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+        assert_eq!(a.mode, Mode::PrPreview);
+        assert!(a.flash().unwrap().starts_with("can't send"));
+        a.on_key(press(KeyCode::Esc));
+        assert_eq!(a.mode, Mode::Normal);
+        assert!(a.pr_preview.is_none());
+    }
+
+    #[test]
+    fn pr_preview_scrolls_within_the_text() {
+        let mut a = pr_app();
+        a.preview_size = (80, 5);
+        a.on_server(feedback(1, &"line\n".repeat(20)));
+        let scroll = |a: &App| a.pr_preview.as_ref().unwrap().scroll;
+        a.on_key(press(KeyCode::Char('k')));
+        assert_eq!(scroll(&a), 0);
+        a.on_key(press(KeyCode::Char('G')));
+        let last = scroll(&a);
+        assert!(last > 0);
+        a.on_key(press(KeyCode::Char('j')));
+        assert_eq!(scroll(&a), last);
+        a.on_key(press(KeyCode::Char('g')));
+        assert_eq!(scroll(&a), 0);
+    }
+
+    #[test]
+    fn pr_reply_is_dropped_after_moving_on_and_empty_feedback_flashes() {
+        let mut a = app(vec![
+            failing_pr(1, AgentState::Idle),
+            info(2, AgentState::Idle),
+        ]);
+        a.on_server(feedback(2, "boom"));
+        assert_eq!(a.mode, Mode::Normal);
+        a.on_server(ServerMsg::PrFeedback {
+            pane: PaneId(1),
+            feedback: PrFeedback {
+                failures: Vec::new(),
+                reviews: Vec::new(),
+            },
+        });
+        assert_eq!(a.mode, Mode::Normal);
+        assert!(a.flash().unwrap().contains("no failed check"));
+    }
+
+    #[test]
+    fn pr_follow_up_without_trouble_says_where_it_stands() {
+        let mut pane = failing_pr(1, AgentState::Idle);
+        pane.pr_status.as_mut().unwrap().checks = PrChecks::Pending;
+        let mut a = app(vec![pane]);
+        assert!(follow_up(&mut a).is_empty());
+        assert_eq!(a.flash(), Some("PR #7: checks pending"));
+
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        assert!(follow_up(&mut a).is_empty());
+        assert_eq!(a.flash(), Some("this agent has no pull request"));
+    }
+
+    #[test]
+    fn pr_merged_offers_clean_up_after_a_y() {
+        let mut pane = failing_pr(1, AgentState::Idle);
+        pane.pr_status.as_mut().unwrap().state = PrState::Merged;
+        let mut a = app(vec![pane]);
+        assert!(follow_up(&mut a).is_empty());
+        assert_eq!(a.mode, Mode::Confirm(Pending::CleanUpPr(PaneId(1))));
+        assert!(a.on_key(press(KeyCode::Esc)).is_empty());
+        assert_eq!(a.mode, Mode::Normal);
+        follow_up(&mut a);
+        assert_eq!(
+            a.on_key(press(KeyCode::Char('y'))),
+            vec![Action::Send(ClientMsg::CleanUpPr { pane: PaneId(1) })]
+        );
+    }
+
+    #[test]
+    fn pr_not_merged_offers_no_clean_up() {
+        for (state, checks) in [
+            (PrState::Closed, PrChecks::Failing),
+            (PrState::Open, PrChecks::Pending),
+            (PrState::Open, PrChecks::Passing),
+        ] {
+            let mut pane = failing_pr(1, AgentState::Idle);
+            let status = pane.pr_status.as_mut().unwrap();
+            (status.state, status.checks) = (state, checks);
+            let mut a = app(vec![pane]);
+            assert!(follow_up(&mut a).is_empty());
+            assert_eq!(a.mode, Mode::Normal);
+            assert!(a.flash().unwrap().starts_with("PR #7: "));
+        }
+        let mut pane = failing_pr(1, AgentState::Idle);
+        pane.pr_status = None;
+        let mut a = app(vec![pane]);
+        follow_up(&mut a);
+        assert_eq!(a.flash(), Some("PR #7: status not known yet"));
     }
 
     #[test]

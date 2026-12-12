@@ -1,3 +1,4 @@
+Status: done 2026-12-12
 # PR tracking
 **Goal:** follow a PR after octo opens it: show CI/review/merged status, ask for attention on trouble, hand failures to the agent after a preview, clean up after a merge.   **ADR:** to write (0028); amends [0027](../../decisions/0027-open-pr.md)
 ## Decisions

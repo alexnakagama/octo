@@ -3,6 +3,7 @@
 Status: Accepted
 Date: 2026-12-12
 Amends: [ADR 0006](0006-review-and-merge.md)
+Amended by: [ADR 0028](0028-pr-tracking.md) (the PR is followed after it is opened)
 
 ## Context
 
