@@ -71,6 +71,8 @@ pub(crate) struct Pane {
     pub closed: AtomicBool,
     /// Set if the pane runs in a worktree created for it.
     pub worktree: Option<Worktree>,
+    /// Process id of the child, if the PTY library could tell.
+    pub pid: Option<u32>,
     input: SyncSender<Vec<u8>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
@@ -98,6 +100,7 @@ impl Pane {
             state: Mutex::new(parts.state),
             closed: AtomicBool::new(false),
             worktree: parts.worktree,
+            pid: parts.child.process_id(),
             input,
             killer: Mutex::new(parts.child.clone_killer()),
             master: Mutex::new(parts.master),

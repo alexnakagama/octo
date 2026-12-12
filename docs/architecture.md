@@ -31,7 +31,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0034](decisions/0034-new-agent-dialog.md) (new agent dialog),
 [0035](decisions/0035-status-line-and-logo.md) (status line and living logo),
 [0036](decisions/0036-scrollback-search.md) (scrollback search),
-[0037](decisions/0037-diff-file-panel.md) (diff file panel and viewed marks).
+[0037](decisions/0037-diff-file-panel.md) (diff file panel and viewed marks),
+[0038](decisions/0038-workspace-folder.md) (workspace folder).
 
 ## Processes
 
@@ -122,6 +123,11 @@ lists every workspace with its panes and goes to the one you pick; `Ctrl-B :` fi
 agents, workspaces and commands by name ([ADR 0031](decisions/0031-command-palette.md)). Workspaces are saved
 with the panes (manifest v2)
 ([ADR 0015](decisions/0015-workspaces.md)).
+
+**Folders.** On the same tick as agent state, the engine reads `/proc/<pid>/cwd` of
+each running shell and sends `PaneUpdated` when `PaneInfo.cwd` changes. A workspace
+created without a name is renamed after the git repository found there, which sends
+`WorkspaceUpdated` ([ADR 0038](decisions/0038-workspace-folder.md)).
 
 **Save and restore.** Before accepting connections, the daemon starts every saved
 pane again, reattaching its worktree and, for Claude, resuming the conversation

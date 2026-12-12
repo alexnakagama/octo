@@ -5,6 +5,7 @@
 
 pub mod agent;
 mod engine;
+mod folder;
 pub mod manifest;
 mod pane;
 mod pr;

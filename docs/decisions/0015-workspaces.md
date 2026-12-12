@@ -1,6 +1,7 @@
 # ADR 0015: Workspaces (named groups of panes in one session)
 
-Status: Accepted
+Status: Accepted, amended by [ADR 0038](0038-workspace-folder.md) (spawn folder, automatic
+names)
 Date: 2026-12-11
 
 ## Context

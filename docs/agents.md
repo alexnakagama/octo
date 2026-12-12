@@ -93,11 +93,20 @@ To start with no panes at all, stop the daemon with `octo kill-server --forget`.
 ### Initial prompt and `octo send`
 
 In the TUI, `Ctrl-B c` (and the welcome screen, and "new …" in the split picker)
-opens a form with a task, an agent, a name and a worktree toggle. Enter starts the
-agent on the task; Ctrl-N starts it and keeps the form open for the next one. Ctrl-J
-(or Alt-Enter, Shift-Enter) adds a line to the task, Tab and ↑/↓ change field, ←/→
-change the agent, Space toggles the worktree and Esc cancels. The name is suggested
-from the task until you edit it ([ADR 0034](decisions/0034-new-agent-dialog.md)).
+opens a form with a task, an agent, a name, a folder and a worktree toggle. Enter
+starts the agent on the task; Ctrl-N starts it and keeps the form open for the next
+one. Ctrl-J (or Alt-Enter, Shift-Enter) adds a line to the task, Tab and ↑/↓ change
+field, ←/→ change the agent, Space toggles the worktree and Esc cancels. The name is
+suggested from the task until you edit it
+([ADR 0034](decisions/0034-new-agent-dialog.md)).
+
+The folder is where the agent starts: the focused pane's, else the workspace's, else
+the one octo was launched from. A shell's folder follows its `cd` (Linux only), so
+you can `cd` to a project and press `Ctrl-B c`. From an agent in its own worktree you
+get the main repository. You can edit the folder: `~` is your home directory, a
+relative path is inside the default, and Ctrl-U empties the field (or the name). A
+folder that doesn't exist is an error
+([ADR 0038](decisions/0038-workspace-folder.md)).
 
 From the command line, `octo new claude -p "fix the failing test"` starts the agent
 already working on a task. `-p` is octo's own flag and is not passed on to the agent.
@@ -407,6 +416,10 @@ command = ["aider"]
   `octo rename <pane> <name>`. The name is saved with the pane and survives a restart.
   Agents are renamed in the sidebar and workspaces (prefix `,`) in the bar; a dialog
   asks instead when the entry isn't on screen.
+- A workspace created without a name takes the name of the git repository its panes
+  are in, and follows a shell's `cd` into another one. Renaming it stops that. `main`
+  and workspaces you named are never renamed
+  ([ADR 0038](decisions/0038-workspace-folder.md)).
 - Prefix `g` lists every workspace with its agents and shells; Enter (or a click)
   goes to the selected one.
 - Prefix `:` opens the command palette: type to filter agents, workspaces and

@@ -5,6 +5,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use octo_client::Welcome;
+use octo_protocol::paths;
 use octo_protocol::{
     Activity, ActivityKind, AgentState, BaseStatus, ClientMsg, PaneId, PaneInfo, PaneSize,
     PrChecks, PrFeedback, PrState, PrTrouble, ServerMsg, Size, SpawnRequest, WorkspaceId,
@@ -636,6 +637,8 @@ pub struct App {
     /// When each pane last raised a notification.
     notified: HashMap<PaneId, Instant>,
     cwd: Option<String>,
+    /// The user's home directory, `~` in the new agent form.
+    pub home: Option<String>,
     /// A divider being dragged: its split index and the split's area.
     drag: Option<(usize, Rect)>,
     /// Text being selected with the mouse.
@@ -698,6 +701,7 @@ impl App {
             queued: Vec::new(),
             notified: HashMap::new(),
             cwd,
+            home: std::env::var("HOME").ok().filter(|h| !h.is_empty()),
             drag: None,
             selection: None,
             search: None,
@@ -1313,7 +1317,10 @@ impl App {
         let Some(form) = self.sent_spawns.pop_front() else {
             return;
         };
-        let blank = |f: &SpawnForm| f.task.is_empty() && f.name.is_none();
+        // A folder that Ctrl-N left in place was not typed since.
+        let blank = |f: &SpawnForm| {
+            f.task.is_empty() && f.name.is_none() && (f.folder.is_none() || f.folder == form.folder)
+        };
         if self.mode == Mode::Normal || self.spawn.as_ref().is_some_and(blank) {
             self.spawn = Some(form);
             self.mode = Mode::Spawn;
@@ -3105,9 +3112,39 @@ impl App {
         if self.profiles.is_empty() {
             self.set_flash("the server offers no agent profiles");
         } else {
-            self.spawn = Some(SpawnForm::new(profile, self.spawn_worktree, split));
+            self.spawn = Some(SpawnForm::new(
+                profile,
+                self.spawn_worktree,
+                split,
+                self.default_folder(),
+            ));
             self.mode = Mode::Spawn;
         }
+    }
+
+    /// Where a new agent starts unless the form says otherwise: the focused
+    /// pane's folder, else the workspace's, else the one octo was launched
+    /// from.
+    fn default_folder(&self) -> Option<String> {
+        let pane = self
+            .focused_entry()
+            .filter(|p| p.info.workspace == self.current)
+            .and_then(|p| {
+                let cwd = p.info.cwd.as_deref()?;
+                // From its own worktree, start in the repository instead.
+                Some(match p.info.branch {
+                    Some(_) => paths::main_repo(cwd),
+                    None => cwd,
+                })
+            });
+        let workspace = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == self.current)
+            .and_then(|w| w.cwd.as_deref());
+        pane.or(workspace)
+            .or(self.cwd.as_deref())
+            .map(str::to_owned)
     }
 
     fn on_key_prefix(&mut self, key: KeyEvent) -> Vec<Action> {
@@ -3276,17 +3313,8 @@ impl App {
     /// workspace.
     fn spawn_request(&self, form: &SpawnForm) -> Option<SpawnRequest> {
         let profile = self.profiles.get(form.profile)?;
-        let ws_cwd = self
-            .workspaces
-            .iter()
-            .find(|w| w.id == self.current)
-            .and_then(|w| w.cwd.as_ref());
         Some(SpawnRequest {
-            cwd: if ws_cwd.is_some() {
-                None
-            } else {
-                self.cwd.clone()
-            },
+            cwd: form.folder(self.home.as_deref()),
             workspace: Some(self.current),
             worktree: form.worktree,
             name: form.name(),
@@ -3342,6 +3370,7 @@ impl App {
         match key.code {
             KeyCode::Char('j') if ctrl => form.newline(),
             KeyCode::Char('n') if ctrl => return self.send_spawn(true),
+            KeyCode::Char('u') if ctrl => form.clear_field(),
             KeyCode::Enter if alt || shift => form.newline(),
             KeyCode::Enter => return self.send_spawn(false),
             KeyCode::BackTab | KeyCode::Up => form.field = form.field.prev(),
@@ -3637,7 +3666,12 @@ mod tests {
         assert_eq!(a.mode, Mode::Spawn);
         assert_eq!(
             a.spawn,
-            Some(SpawnForm::new(1, false, Some((PaneId(1), Dir::Down))))
+            Some(SpawnForm::new(
+                1,
+                false,
+                Some((PaneId(1), Dir::Down)),
+                Some("/repo".into())
+            ))
         );
         // A failed start keeps the split it was for.
         spawned(a.on_key(press(KeyCode::Enter)));
@@ -3871,7 +3905,10 @@ mod tests {
     fn empty_session_opens_spawn_menu_and_spawns_in_cwd() {
         let mut a = app(vec![]);
         assert_eq!(a.mode, Mode::Spawn);
-        assert_eq!(a.spawn, Some(SpawnForm::new(0, false, None)));
+        assert_eq!(
+            a.spawn,
+            Some(SpawnForm::new(0, false, None, Some("/repo".into())))
+        );
         a.on_key(press(KeyCode::Right));
         let actions = a.on_key(press(KeyCode::Enter));
         let [Action::Send(ClientMsg::Spawn(req))] = actions.as_slice() else {
@@ -3964,7 +4001,10 @@ mod tests {
         assert_eq!(req.prompt.as_deref(), Some("first"));
         assert_eq!(req.name.as_deref(), Some("firstx"));
         assert_eq!(a.mode, Mode::Spawn);
-        assert_eq!(a.spawn, Some(SpawnForm::new(1, false, None)));
+        assert_eq!(
+            a.spawn,
+            Some(SpawnForm::new(1, false, None, Some("/repo".into())))
+        );
     }
 
     #[test]
@@ -3981,6 +4021,99 @@ mod tests {
         a.on_key(press(KeyCode::Esc));
         a.on_key(press(KeyCode::Enter));
         assert!(a.spawn.as_ref().unwrap().worktree);
+    }
+
+    fn in_folder(id: u32, cwd: &str) -> PaneInfo {
+        PaneInfo {
+            cwd: Some(cwd.into()),
+            ..info(id, AgentState::Idle)
+        }
+    }
+
+    /// The folder a new agent would start in, asked from the prefix.
+    fn spawn_folder(a: &mut App) -> Option<String> {
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('c')));
+        spawned(a.on_key(press(KeyCode::Enter))).cwd
+    }
+
+    #[test]
+    fn spawn_folder_is_the_focused_panes_before_the_workspaces() {
+        let mut a = app(vec![in_folder(1, "/code/app")]);
+        a.workspaces[0].cwd = Some("/start".into());
+        assert_eq!(spawn_folder(&mut a).as_deref(), Some("/code/app"));
+        a.panes[0].info.cwd = None;
+        assert_eq!(spawn_folder(&mut a).as_deref(), Some("/start"));
+    }
+
+    #[test]
+    fn spawn_folder_of_a_worktree_is_its_repository() {
+        let worktree = "/code/app/.octo/worktrees/fix";
+        let mut a = app(vec![PaneInfo {
+            branch: Some("octo/fix".into()),
+            ..in_folder(1, worktree)
+        }]);
+        assert_eq!(spawn_folder(&mut a).as_deref(), Some("/code/app"));
+        // A shell that went there by itself stays.
+        a.panes[0].info.branch = None;
+        assert_eq!(spawn_folder(&mut a).as_deref(), Some(worktree));
+    }
+
+    #[test]
+    fn spawn_folder_of_an_empty_workspace() {
+        let mut a = app(vec![in_folder(1, "/code/app")]);
+        a.on_server(ServerMsg::WorkspaceAdded(WorkspaceInfo {
+            cwd: Some("/two".into()),
+            ..ws(2, "two")
+        }));
+        a.switch_workspace(WorkspaceId(2));
+        assert_eq!(spawn_folder(&mut a).as_deref(), Some("/two"));
+    }
+
+    #[test]
+    fn spawn_folder_edited_is_sent_and_kept() {
+        let mut a = app(vec![]);
+        a.home = Some("/home/u".into());
+        for _ in 0..3 {
+            a.on_key(press(KeyCode::Tab));
+        }
+        a.on_key(ctrl('u'));
+        type_text(&mut a, "~/code");
+        let req = spawned(a.on_key(ctrl('n')));
+        assert_eq!(req.cwd.as_deref(), Some("/home/u/code"));
+        assert_eq!(a.spawn.as_ref().unwrap().folder.as_deref(), Some("~/code"));
+
+        // A failed start brings its form back over what Ctrl-N left.
+        type_text(&mut a, "task");
+        a.on_key(press(KeyCode::Enter));
+        // Both starts are answered.
+        a.on_server(ServerMsg::Spawned { pane: PaneId(1) });
+        a.on_server(ServerMsg::Spawned { pane: PaneId(1) });
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('c')));
+        for _ in 0..3 {
+            a.on_key(press(KeyCode::Tab));
+        }
+        type_text(&mut a, "/nope");
+        spawned(a.on_key(ctrl('n')));
+        fail(&mut a);
+        assert_eq!(
+            a.spawn.as_ref().unwrap().folder.as_deref(),
+            Some("/repo/nope")
+        );
+        assert_eq!(a.spawn.as_ref().unwrap().field, Field::Folder);
+
+        // But not over a folder edited since.
+        spawned(a.on_key(ctrl('n')));
+        a.on_key(press(KeyCode::Tab));
+        a.on_key(press(KeyCode::Tab));
+        a.on_key(press(KeyCode::Tab));
+        type_text(&mut a, "2");
+        fail(&mut a);
+        assert_eq!(
+            a.spawn.as_ref().unwrap().folder.as_deref(),
+            Some("/repo/nope2")
+        );
     }
 
     fn fail(a: &mut App) {

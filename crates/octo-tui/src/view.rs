@@ -2215,12 +2215,37 @@ fn spawn_form_lines(
         },
     };
 
+    let home = app.home.as_deref();
+    let tilde = |folder: &str| match home.and_then(|home| folder.strip_prefix(home)) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+        _ => folder.to_owned(),
+    };
+    let folder = match &form.folder {
+        Some(folder) if !folder.trim().is_empty() => {
+            vec![
+                Span::raw(fit(&tilde(folder))),
+                Span::raw(cursor(Field::Folder)),
+            ]
+        }
+        edited => {
+            let default = form.default_folder.as_deref().unwrap_or_default();
+            let default = Span::styled(fit(&tilde(default)), muted);
+            // Typing adds to the default, but replaces a cleared one.
+            let cursor = Span::raw(cursor(Field::Folder));
+            match edited {
+                None => vec![default, cursor],
+                Some(_) => vec![cursor, default],
+            }
+        }
+    };
+
     let worktree = if form.worktree { "[x] on" } else { "[ ] off" };
 
     let mut fields = [
         (Field::Task, "task", task),
         (Field::Agent, "agent", vec![agents]),
         (Field::Name, "name", vec![name]),
+        (Field::Folder, "folder", vec![folder]),
         (Field::Worktree, "worktree", vec![vec![Span::raw(worktree)]]),
     ]
     .to_vec();
@@ -2228,7 +2253,13 @@ fn spawn_form_lines(
         fields.iter().map(|(_, _, rows)| rows.len()).sum::<usize>()
     };
     let spaced = rows(&fields) + fields.len() - 1 <= height;
-    for field in [Field::Worktree, Field::Name, Field::Agent, Field::Task] {
+    for field in [
+        Field::Worktree,
+        Field::Name,
+        Field::Folder,
+        Field::Agent,
+        Field::Task,
+    ] {
         if rows(&fields) > height && !focused(field) {
             fields.retain(|(f, _, _)| *f != field);
         }
@@ -2875,7 +2906,7 @@ mod tests {
         let mut app = many(0);
         app.profiles = vec!["claude".into(), "codex".into(), "shell".into()];
         app.mode = Mode::Spawn;
-        app.spawn = Some(SpawnForm::new(0, false, None));
+        app.spawn = Some(SpawnForm::new(0, false, None, None));
         app
     }
 
@@ -2941,7 +2972,7 @@ mod tests {
         assert!(!text.contains(EYES), "{text}");
         assert!(text.contains(TAGLINE));
         assert!(text.contains("task") && text.contains("worktree"));
-        let text = screen(&app, 80, 10);
+        let text = screen(&app, 80, 11);
         assert!(!text.contains(TAGLINE), "{text}");
         assert!(text.contains("start an agent") && text.contains("worktree"));
     }
@@ -3006,6 +3037,25 @@ mod tests {
         ] {
             assert!(text.contains(part), "missing {part} in\n{text}");
         }
+
+        app.home = Some("/home/u".into());
+        let spawn = app.spawn.as_mut().unwrap();
+        spawn.default_folder = Some("/home/u/code".into());
+        assert!(screen(&app, 100, 24).contains("folder    ~/code"));
+        let spawn = app.spawn.as_mut().unwrap();
+        spawn.folder = Some(format!("/srv/{}/end", "x".repeat(80)));
+        spawn.field = Field::Folder;
+        let text = screen(&app, 100, 24);
+        assert!(
+            text.contains("xxx/end▏") && !text.contains("/srv"),
+            "{text}"
+        );
+        assert!(screen(&app, 100, 4).contains("xxx/end▏"));
+        let spawn = app.spawn.as_mut().unwrap();
+        spawn.clear_field();
+        assert!(screen(&app, 100, 24).contains("folder    ▏~/code"));
+        let spawn = app.spawn.as_mut().unwrap();
+        (spawn.folder, spawn.field) = (None, Field::Task);
 
         app.on_paste("fix the login bug\nand add a test".into());
         let text = screen(&app, 100, 24);

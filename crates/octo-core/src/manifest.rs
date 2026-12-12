@@ -38,6 +38,10 @@ impl Default for Manifest {
 pub struct SavedWorkspace {
     pub name: String,
     pub cwd: Option<String>,
+    /// Whether octo may still rename it after a project. False in manifests
+    /// from before that, so their names stay.
+    #[serde(default)]
+    pub auto_named: bool,
 }
 
 /// What it takes to start a pane again.
@@ -104,6 +108,7 @@ pub fn load(path: &Path) -> Result<Manifest, ManifestError> {
         manifest.workspaces = vec![SavedWorkspace {
             name: "main".to_string(),
             cwd: None,
+            auto_named: false,
         }];
     }
     Ok(manifest)
@@ -169,10 +174,12 @@ mod tests {
                 SavedWorkspace {
                     name: "main".into(),
                     cwd: None,
+                    auto_named: false,
                 },
                 SavedWorkspace {
                     name: "api".into(),
                     cwd: Some("/repo".into()),
+                    auto_named: true,
                 },
             ],
             ..Manifest::default()
@@ -186,6 +193,7 @@ mod tests {
         save(&path, &sample())?;
         let loaded = load(&path)?;
         assert_eq!(loaded.workspaces[1].name, "api");
+        assert!(loaded.workspaces[1].auto_named);
         assert_eq!(loaded.panes[0].workspace, 1);
         Ok(())
     }

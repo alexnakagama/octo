@@ -1,6 +1,8 @@
 //! The new agent form: what has been typed and chosen so far. Pure state;
 //! nothing here knows about the app or the terminal.
 
+use std::path::Path;
+
 use octo_protocol::PaneId;
 
 use crate::split::Dir;
@@ -17,6 +19,7 @@ pub enum Field {
     Task,
     Agent,
     Name,
+    Folder,
     Worktree,
 }
 
@@ -25,7 +28,8 @@ impl Field {
         match self {
             Field::Task => Field::Agent,
             Field::Agent => Field::Name,
-            Field::Name => Field::Worktree,
+            Field::Name => Field::Folder,
+            Field::Folder => Field::Worktree,
             Field::Worktree => Field::Task,
         }
     }
@@ -35,7 +39,8 @@ impl Field {
             Field::Task => Field::Worktree,
             Field::Agent => Field::Task,
             Field::Name => Field::Agent,
-            Field::Worktree => Field::Name,
+            Field::Folder => Field::Name,
+            Field::Worktree => Field::Folder,
         }
     }
 }
@@ -47,6 +52,10 @@ pub struct SpawnForm {
     pub profile: usize,
     /// `None` until edited; the name then follows the task.
     pub name: Option<String>,
+    /// `None` until edited.
+    pub folder: Option<String>,
+    /// Where the agent starts unless the folder is edited.
+    pub default_folder: Option<String>,
     /// Give the agent its own git worktree.
     pub worktree: bool,
     pub field: Field,
@@ -55,11 +64,18 @@ pub struct SpawnForm {
 }
 
 impl SpawnForm {
-    pub fn new(profile: usize, worktree: bool, split: Option<(PaneId, Dir)>) -> Self {
+    pub fn new(
+        profile: usize,
+        worktree: bool,
+        split: Option<(PaneId, Dir)>,
+        default_folder: Option<String>,
+    ) -> Self {
         SpawnForm {
             task: String::new(),
             profile,
             name: None,
+            folder: None,
+            default_folder,
             worktree,
             field: Field::Task,
             split,
@@ -76,6 +92,28 @@ impl SpawnForm {
             .or_else(|| suggest_name(&self.task))
     }
 
+    /// The folder to start the agent in: the edited one, else the default.
+    /// `~` is `home`, and a relative folder is inside the default.
+    pub fn folder(&self, home: Option<&str>) -> Option<String> {
+        let typed = self.folder.as_deref().map(str::trim).unwrap_or_default();
+        if typed.is_empty() {
+            return self.default_folder.clone();
+        }
+        let tilde = match typed.strip_prefix('~') {
+            Some("") => home.map(str::to_owned),
+            Some(rest) => rest
+                .strip_prefix('/')
+                .zip(home)
+                .map(|(rest, home)| join(home, rest)),
+            None => None,
+        };
+        let folder = tilde.unwrap_or_else(|| match &self.default_folder {
+            Some(default) => join(default, typed),
+            None => typed.to_owned(),
+        });
+        Some(folder)
+    }
+
     /// The task to start the agent on.
     pub fn prompt(&self) -> Option<String> {
         let task = self.task.trim();
@@ -89,6 +127,7 @@ impl SpawnForm {
         match self.field {
             Field::Task => self.task.push(c),
             Field::Name => self.edit_name().push(c),
+            Field::Folder => self.edit_folder().push(c),
             Field::Agent | Field::Worktree => {}
         }
     }
@@ -101,7 +140,19 @@ impl SpawnForm {
             Field::Name => {
                 self.edit_name().pop();
             }
+            Field::Folder => {
+                self.edit_folder().pop();
+            }
             Field::Agent | Field::Worktree => {}
+        }
+    }
+
+    /// Empties the folder or the name, whichever has the focus.
+    pub fn clear_field(&mut self) {
+        match self.field {
+            Field::Name => self.name = Some(String::new()),
+            Field::Folder => self.folder = Some(String::new()),
+            Field::Task | Field::Agent | Field::Worktree => {}
         }
     }
 
@@ -112,17 +163,18 @@ impl SpawnForm {
         }
     }
 
-    /// Adds pasted text to the name if it has the focus, else to the task.
+    /// Adds pasted text to the name or folder if it has the focus, else to
+    /// the task.
     pub fn paste(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let chars = text
             .chars()
             .filter(|&c| !c.is_control() || matches!(c, '\n' | '\t'));
-        if self.field == Field::Name {
-            let flat = chars.map(|c| if c.is_control() { ' ' } else { c });
-            self.edit_name().extend(flat);
-        } else {
-            self.task.extend(chars);
+        let flat = |c: char| if c.is_control() { ' ' } else { c };
+        match self.field {
+            Field::Name => self.edit_name().extend(chars.map(flat)),
+            Field::Folder => self.edit_folder().extend(chars.map(flat)),
+            Field::Task | Field::Agent | Field::Worktree => self.task.extend(chars),
         }
     }
 
@@ -131,6 +183,16 @@ impl SpawnForm {
         self.name
             .get_or_insert_with(|| suggest_name(&self.task).unwrap_or_default())
     }
+
+    /// The folder as edited, starting from the default on the first edit.
+    fn edit_folder(&mut self) -> &mut String {
+        self.folder
+            .get_or_insert_with(|| self.default_folder.clone().unwrap_or_default())
+    }
+}
+
+fn join(dir: &str, path: &str) -> String {
+    Path::new(dir).join(path).to_string_lossy().into_owned()
 }
 
 /// A short name for an agent working on `task`: its first words, lowercase and
@@ -162,14 +224,14 @@ mod tests {
     fn form(field: Field) -> SpawnForm {
         SpawnForm {
             field,
-            ..SpawnForm::new(0, false, None)
+            ..SpawnForm::new(0, false, None, Some("/work".into()))
         }
     }
 
     #[test]
     fn fields_wrap_both_ways() {
         let mut field = Field::Task;
-        for _ in 0..4 {
+        for _ in 0..5 {
             assert_eq!(field.next().prev(), field);
             field = field.next();
         }
@@ -224,7 +286,7 @@ mod tests {
 
     #[test]
     fn newline_is_for_the_task_only() {
-        for field in [Field::Agent, Field::Name, Field::Worktree] {
+        for field in [Field::Agent, Field::Name, Field::Folder, Field::Worktree] {
             let mut f = form(field);
             f.newline();
             assert_eq!(f, form(field));
@@ -242,5 +304,52 @@ mod tests {
         f.paste("a\r\nb\tc");
         assert_eq!(f.name.as_deref(), Some("a b c"));
         assert_eq!(f.task, "");
+
+        let mut f = form(Field::Folder);
+        f.clear_field();
+        f.paste("/a b\n");
+        assert_eq!(f.folder.as_deref(), Some("/a b "));
+        assert_eq!(f.folder(None).as_deref(), Some("/a b"));
+        assert_eq!(f.task, "");
+    }
+
+    #[test]
+    fn folder_is_the_default_until_edited() {
+        let mut f = form(Field::Folder);
+        assert_eq!(f.folder(None).as_deref(), Some("/work"));
+        f.type_char('2');
+        assert_eq!(f.folder.as_deref(), Some("/work2"));
+        f.backspace();
+        f.backspace();
+        assert_eq!(f.folder(None).as_deref(), Some("/wor"));
+        f.clear_field();
+        assert_eq!(f.folder.as_deref(), Some(""));
+        assert_eq!(f.folder(None).as_deref(), Some("/work"));
+    }
+
+    #[test]
+    fn folder_expands_home_and_joins_relative_paths() {
+        let home = Some("/home/u");
+        for (typed, folder) in [
+            ("/abs", "/abs"),
+            ("~", "/home/u"),
+            ("~/code", "/home/u/code"),
+            ("sub/dir", "/work/sub/dir"),
+            ("~other", "/work/~other"),
+        ] {
+            let mut f = form(Field::Folder);
+            f.folder = Some(typed.into());
+            assert_eq!(f.folder(home).as_deref(), Some(folder), "{typed}");
+        }
+    }
+
+    #[test]
+    fn clearing_the_name_brings_back_the_suggestion() {
+        let mut f = form(Field::Task);
+        f.paste("fix login");
+        f.field = Field::Name;
+        f.clear_field();
+        assert_eq!(f.name.as_deref(), Some(""));
+        assert_eq!(f.name().as_deref(), Some("fix-login"));
     }
 }

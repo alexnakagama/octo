@@ -12,6 +12,7 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::broadcast;
 
 use crate::agent::{AgentTracker, Heuristics};
+use crate::folder;
 use crate::manifest::{SavedPane, SavedWorkspace, SavedWorktree};
 use crate::pane::{Pane, PaneParts, PaneState};
 use crate::pr;
@@ -97,6 +98,8 @@ pub enum CoreError {
     NoSuchPane(PaneId),
     #[error("no such workspace: {0}")]
     NoSuchWorkspace(WorkspaceId),
+    #[error("no such folder: {0}")]
+    NoSuchFolder(String),
     #[error("a pane name cannot be empty")]
     EmptyName,
     #[error("cannot close the last workspace")]
@@ -120,8 +123,11 @@ pub struct Engine {
 
 struct Inner {
     config: EngineConfig,
-    /// Lock order: workspaces before panes.
+    /// Lock order: workspaces, then `auto_named`, then panes.
     workspaces: Mutex<BTreeMap<WorkspaceId, WorkspaceInfo>>,
+    /// Workspaces octo may rename after a project: created without a name and
+    /// never renamed since.
+    auto_named: Mutex<BTreeSet<WorkspaceId>>,
     next_workspace: AtomicU32,
     panes: Mutex<BTreeMap<PaneId, Arc<Pane>>>,
     next_id: AtomicU32,
@@ -146,6 +152,7 @@ impl Engine {
             inner: Arc::new(Inner {
                 config,
                 workspaces: Mutex::new(BTreeMap::from([(main.id, main)])),
+                auto_named: Mutex::new(BTreeSet::new()),
                 next_workspace: AtomicU32::new(2),
                 panes: Mutex::new(BTreeMap::new()),
                 next_id: AtomicU32::new(1),
@@ -171,15 +178,18 @@ impl Engine {
         lock(&self.inner.workspaces).values().cloned().collect()
     }
 
-    /// Creates a workspace; the name defaults to its id.
+    /// Creates a workspace; the name defaults to its id, until a pane gives it
+    /// a project's.
     pub fn create_workspace(&self, name: Option<String>, cwd: Option<String>) -> WorkspaceId {
         let mut workspaces = lock(&self.inner.workspaces);
         let id = WorkspaceId(self.inner.next_workspace.fetch_add(1, Ordering::SeqCst));
+        let name = name.filter(|n| !n.is_empty());
+        if name.is_none() {
+            lock(&self.inner.auto_named).insert(id);
+        }
         let info = WorkspaceInfo {
             id,
-            name: name
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| id.to_string()),
+            name: name.unwrap_or_else(|| id.to_string()),
             cwd,
         };
         workspaces.insert(id, info.clone());
@@ -192,6 +202,9 @@ impl Engine {
         let ws = workspaces
             .get_mut(&id)
             .ok_or(CoreError::NoSuchWorkspace(id))?;
+        if ws.name != name {
+            lock(&self.inner.auto_named).remove(&id);
+        }
         ws.name = name;
         let _ = self
             .inner
@@ -228,6 +241,7 @@ impl Engine {
             return Err(CoreError::LastWorkspace);
         }
         workspaces.remove(&id);
+        lock(&self.inner.auto_named).remove(&id);
         let _ = self.inner.events.send(EngineEvent::WorkspaceRemoved(id));
         let doomed: Vec<PaneId> = self
             .panes()
@@ -242,6 +256,40 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Names workspace `id` after the project `dir` is in, if octo still may.
+    /// With `only_numbered`, a name taken from an earlier project stays. Must
+    /// not be called with `panes` or a pane's state locked.
+    fn name_workspace(&self, id: WorkspaceId, dir: &Path, only_numbered: bool) {
+        // Read before locking: the filesystem can hang.
+        let project = folder::project(dir);
+        let Some(base) = project.as_deref().and_then(Path::file_name) else {
+            return;
+        };
+        let base = base.to_string_lossy();
+        let mut workspaces = lock(&self.inner.workspaces);
+        if !lock(&self.inner.auto_named).contains(&id) {
+            return;
+        }
+        let taken = |name: &str| workspaces.values().any(|w| w.id != id && w.name == name);
+        let mut name = base.to_string();
+        let mut n = 1u32;
+        while taken(&name) {
+            n += 1;
+            name = format!("{base}-{n}");
+        }
+        let Some(ws) = workspaces.get_mut(&id) else {
+            return;
+        };
+        if ws.name == name || (only_numbered && ws.name != id.to_string()) {
+            return;
+        }
+        ws.name = name;
+        let _ = self
+            .inner
+            .events
+            .send(EngineEvent::WorkspaceUpdated(ws.clone()));
     }
 
     /// The workspace a request targets and the cwd it resolves to: the
@@ -292,6 +340,12 @@ impl Engine {
         // Held until the pane is registered, so the workspace can't vanish.
         let workspaces = lock(&self.inner.workspaces);
         let (workspace, cwd) = Self::resolve_workspace(&workspaces, &req)?;
+        // The PTY library would silently start in the home directory instead.
+        if let Some(cwd) = &cwd
+            && !Path::new(cwd).is_dir()
+        {
+            return Err(CoreError::NoSuchFolder(cwd.clone()));
+        }
         let req = SpawnRequest {
             cwd,
             workspace: Some(workspace),
@@ -312,6 +366,11 @@ impl Engine {
 
         let result = self.start_pane(&req, command, env, name, worktree.clone(), None);
         drop(workspaces);
+        if result.is_ok()
+            && let Some(cwd) = &req.cwd
+        {
+            self.name_workspace(workspace, Path::new(cwd), true);
+        }
         match (&result, typed) {
             (Ok(id), Some(typed)) => self.write(*id, typed)?,
             (Err(_), _) => {
@@ -326,12 +385,17 @@ impl Engine {
 
     /// What it takes to start the current panes again.
     pub fn saved(&self) -> (Vec<SavedWorkspace>, Vec<SavedPane>) {
-        let infos = self.workspaces();
+        let (infos, auto_named) = {
+            let workspaces = lock(&self.inner.workspaces);
+            let infos: Vec<WorkspaceInfo> = workspaces.values().cloned().collect();
+            (infos, lock(&self.inner.auto_named).clone())
+        };
         let index: BTreeMap<WorkspaceId, usize> =
             infos.iter().enumerate().map(|(i, w)| (w.id, i)).collect();
         let workspaces = infos
             .into_iter()
             .map(|w| SavedWorkspace {
+                auto_named: auto_named.contains(&w.id),
                 name: w.name,
                 cwd: w.cwd,
             })
@@ -365,6 +429,8 @@ impl Engine {
             return workspaces.keys().copied().collect();
         }
         workspaces.clear();
+        let mut auto_named = lock(&self.inner.auto_named);
+        auto_named.clear();
         let mut ids = Vec::with_capacity(saved.len());
         for (i, ws) in (1u32..).zip(saved) {
             let id = WorkspaceId(i);
@@ -374,6 +440,9 @@ impl Engine {
                 cwd: ws.cwd.clone(),
             };
             workspaces.insert(id, info);
+            if ws.auto_named {
+                auto_named.insert(id);
+            }
             ids.push(id);
         }
         self.inner
@@ -1002,13 +1071,61 @@ impl Engine {
         Ok(())
     }
 
-    /// Re-evaluates time-based agent state. Call periodically (e.g. 4×/s).
+    /// Re-evaluates time-based agent state and follows where each shell is.
+    /// Call periodically (e.g. 4×/s).
     pub fn tick(&self, now: Instant) {
         for pane in self.pane_list() {
             let changed = lock(&pane.state).refresh(now);
             if let Some(info) = changed {
                 let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
             }
+        }
+        self.refresh_folders();
+    }
+
+    /// Sets `cwd` of every running shell to the folder it is in now. Agents
+    /// keep the folder they were started in.
+    fn refresh_folders(&self) {
+        for pane in self.pane_list() {
+            let Some(pid) = pane.pid else {
+                continue;
+            };
+            let last = {
+                let st = lock(&pane.state);
+                let followed = st.profile == "shell"
+                    && st.requested_command.is_empty()
+                    && !matches!(st.info.state, AgentState::Exited { .. });
+                if !followed {
+                    continue;
+                }
+                st.info.cwd.clone()
+            };
+            // No lock is held while the filesystem is read.
+            let Some(dir) = folder::live(pid) else {
+                continue;
+            };
+            let Some(cwd) = dir.to_str() else {
+                continue;
+            };
+            // A deleted folder isn't a directory: the last good one stays.
+            if last.as_deref() == Some(cwd) || !dir.is_dir() {
+                continue;
+            }
+            // Holding the map keeps this update ahead of any `PaneRemoved`.
+            let panes = lock(&self.inner.panes);
+            if !panes.contains_key(&pane.id) {
+                continue;
+            }
+            let mut st = lock(&pane.state);
+            st.info.cwd = Some(cwd.to_string());
+            let workspace = st.info.workspace;
+            let _ = self
+                .inner
+                .events
+                .send(EngineEvent::PaneUpdated(st.info.clone()));
+            drop(st);
+            drop(panes);
+            self.name_workspace(workspace, &dir, false);
         }
     }
 
@@ -1373,6 +1490,23 @@ mod tests {
     }
 
     #[test]
+    fn spawn_in_a_missing_folder_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gone = tmp.path().join("gone").to_string_lossy().into_owned();
+        let engine = Engine::new(EngineConfig::default());
+        for worktree in [false, true] {
+            let request = SpawnRequest {
+                cwd: Some(gone.clone()),
+                worktree,
+                ..sh("sleep 5")
+            };
+            let error = engine.spawn(request).unwrap_err();
+            assert_eq!(error.to_string(), format!("no such folder: {gone}"));
+        }
+        assert!(engine.panes().is_empty());
+    }
+
+    #[test]
     fn close_workspace_kills_its_panes() {
         let engine = Engine::new(EngineConfig::default());
         let mut rx = engine.subscribe();
@@ -1408,10 +1542,12 @@ mod tests {
             SavedWorkspace {
                 name: "a".into(),
                 cwd: None,
+                auto_named: false,
             },
             SavedWorkspace {
                 name: "b".into(),
                 cwd: Some("/tmp".into()),
+                auto_named: false,
             },
         ];
         let ids = engine.restore_workspaces(&saved);
@@ -1442,6 +1578,108 @@ mod tests {
         ));
         engine.rename_workspace(WorkspaceId(1), "x".into()).unwrap();
         assert_eq!(engine.workspaces()[0].name, "x");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn shell_folder_is_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let dir = dir.to_str().unwrap();
+        let engine = Engine::new(EngineConfig::default());
+        let start = SpawnRequest {
+            cwd: Some("/".into()),
+            ..SpawnRequest::profile("shell")
+        };
+        let shell = engine.spawn(start).unwrap();
+        let agent = engine
+            .spawn(SpawnRequest {
+                cwd: Some("/".into()),
+                ..sh("cd /tmp && sleep 5")
+            })
+            .unwrap();
+        engine
+            .write(shell, format!("cd '{dir}'\r").into_bytes())
+            .unwrap();
+        let cwd = |id| {
+            let pane = engine.panes().into_iter().find(|p| p.id == id);
+            pane.and_then(|p| p.cwd)
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cwd(shell).as_deref() != Some(dir) {
+            assert!(Instant::now() < deadline, "shell is in {:?}", cwd(shell));
+            std::thread::sleep(Duration::from_millis(20));
+            engine.tick(Instant::now());
+        }
+        assert_eq!(cwd(agent).as_deref(), Some("/"));
+        let (_, saved) = engine.saved();
+        assert_eq!(saved[0].cwd.as_deref(), Some(dir));
+        engine.shutdown();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn workspace_name_follows_the_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = |name: &str| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            dir.to_str().unwrap().to_string()
+        };
+        let (api, web, other_api) = (repo("api"), repo("web"), repo("old/api"));
+        let engine = Engine::new(EngineConfig::default());
+        let name = |engine: &Engine, id| {
+            let found = engine.workspaces().into_iter().find(|w| w.id == id);
+            found.map(|w| w.name).unwrap()
+        };
+        let start = |engine: &Engine, workspace, cwd: &str, profile: &str| {
+            let request = SpawnRequest {
+                workspace: Some(workspace),
+                cwd: Some(cwd.into()),
+                ..SpawnRequest::profile(profile)
+            };
+            engine.spawn(request).unwrap()
+        };
+
+        // `main` was named, so it stays.
+        start(&engine, WorkspaceId(1), &api, "shell");
+        assert_eq!(name(&engine, WorkspaceId(1)), "main");
+
+        let first = engine.create_workspace(None, None);
+        let shell = start(&engine, first, &api, "shell");
+        assert_eq!(name(&engine, first), "api");
+        // Another pane in another project doesn't take over.
+        start(&engine, first, &web, "shell");
+        assert_eq!(name(&engine, first), "api");
+
+        // A name already taken gets a number.
+        let second = engine.create_workspace(None, None);
+        start(&engine, second, &other_api, "shell");
+        assert_eq!(name(&engine, second), "api-2");
+
+        // A shell's `cd` renames.
+        engine
+            .write(shell, format!("cd '{web}'\r").into_bytes())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while name(&engine, first) != "web" {
+            assert!(Instant::now() < deadline, "still {}", name(&engine, first));
+            std::thread::sleep(Duration::from_millis(20));
+            engine.tick(Instant::now());
+        }
+
+        engine.rename_workspace(second, "mine".into()).unwrap();
+        start(&engine, second, &web, "shell");
+        assert_eq!(name(&engine, second), "mine");
+
+        let (saved, _) = engine.saved();
+        let auto: Vec<bool> = saved.iter().map(|w| w.auto_named).collect();
+        assert_eq!(auto, [false, true, false]);
+        let restored = Engine::new(EngineConfig::default());
+        restored.restore_workspaces(&saved);
+        assert_eq!(restored.saved().0, saved);
+        engine.shutdown();
     }
 
     /// Collects events until `pred` matches or the timeout passes.

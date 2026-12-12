@@ -7,12 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use octo_protocol::DiffStat;
+use octo_protocol::paths::WORKTREE_DIR;
 use tempfile::TempDir;
 
 use crate::manifest::SavedWorktree;
 
-/// Directory, relative to the repository's toplevel, that holds the worktrees.
-const WORKTREE_DIR: &str = ".octo/worktrees";
 const BRANCH_PREFIX: &str = "octo/";
 const EXCLUDE_ENTRY: &str = ".octo/";
 

@@ -62,6 +62,7 @@ so they don't overwrite each other's files.
 - Detach and reattach; agents keep running.
 - A git **worktree and branch per agent**, on request.
 - Workspaces, manual splits, zoom and a grouped sidebar.
+- `cd` to a project in a shell and new agents start there (Linux).
 - Sessions survive a daemon restart, and Claude resumes its conversation.
 
 **Finishing the job**

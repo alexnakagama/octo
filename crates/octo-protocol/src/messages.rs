@@ -266,6 +266,7 @@ pub struct PaneInfo {
     /// Display name, e.g. the agent profile name.
     pub name: String,
     pub command: Vec<String>,
+    /// Folder the pane was started in; for a shell, the one it is in now.
     pub cwd: Option<String>,
     pub state: AgentState,
     /// Last window title the program set (OSC 0/2), if any.

@@ -1,6 +1,6 @@
 # ADR 0034: New agent dialog
 
-Status: Accepted
+Status: Accepted, amended by [ADR 0038](0038-workspace-folder.md) (folder field)
 Date: 2026-12-12
 
 Amends [ADR 0005](0005-worktree-per-agent.md) (how the worktree is chosen in the

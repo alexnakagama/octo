@@ -1,3 +1,4 @@
+Status: done 2026-12-12
 # Workspace folder
 **Goal:** `cd` to a project in a workspace's shell and new agents start there, not where octo was launched. The form shows the folder, and unnamed workspaces take the project's name.   **ADR:** amends [0015](../../decisions/0015-workspaces.md) and [0034](../../decisions/0034-new-agent-dialog.md); new 0038 in the last task
 

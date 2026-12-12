@@ -2,6 +2,15 @@
 
 use std::path::PathBuf;
 
+/// Directory, relative to a repository's toplevel, that holds octo's worktrees.
+pub const WORKTREE_DIR: &str = ".octo/worktrees";
+
+/// The repository that `path` is in a worktree of, or `path` itself.
+pub fn main_repo(path: &str) -> &str {
+    let inside = format!("/{WORKTREE_DIR}/");
+    path.find(&inside).map_or(path, |at| &path[..at])
+}
+
 /// Per-user runtime directory for octo: `$XDG_RUNTIME_DIR/octo`, or
 /// `/tmp/octo-<uid>` when that isn't set. Created with mode 0700 by the server.
 pub fn runtime_dir() -> PathBuf {
@@ -67,6 +76,14 @@ fn config_dir(xdg_config: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_repo_cuts_at_the_worktree_directory() {
+        assert_eq!(main_repo("/r/.octo/worktrees/claude"), "/r");
+        assert_eq!(main_repo("/r/.octo/worktrees/claude/src"), "/r");
+        assert_eq!(main_repo("/r/src"), "/r/src");
+        assert_eq!(main_repo("/r/.octo/worktrees"), "/r/.octo/worktrees");
+    }
 
     #[test]
     fn state_dir_prefers_xdg_then_home() {
