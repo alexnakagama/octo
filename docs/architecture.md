@@ -25,7 +25,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0027](decisions/0027-open-pr.md) (pull requests),
 [0028](decisions/0028-pr-tracking.md) (pull request tracking),
 [0029](decisions/0029-overview-reply.md) (reply from the overview),
-[0031](decisions/0031-command-palette.md) (command palette).
+[0031](decisions/0031-command-palette.md) (command palette),
+[0032](decisions/0032-grouped-sidebar.md) (grouped sidebar).
 
 ## Processes
 

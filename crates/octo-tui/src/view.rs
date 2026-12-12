@@ -15,7 +15,7 @@ use ratatui::widgets::{
 use crate::age::age_label;
 use crate::app::{
     App, DiffView, MENU, MenuFor, Mode, NavRow, PaneEntry, Pending, PromptFor, ReplyKind,
-    SidebarOrder, SplitChoice,
+    SidebarGroup, SidebarOrder, SplitChoice,
 };
 use crate::cards::{self, Grid};
 use crate::commands::{Command, Entry, GROUPS, Group};
@@ -262,7 +262,7 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
     }
     if let Some(sidebar) = areas.sidebar {
         let inner = sidebar_block().inner(sidebar);
-        if let Some((id, _)) = sidebar_rows(app, inner)
+        if let Some((SidebarRow::Pane(id), _)) = sidebar_rows(app, inner)
             .into_iter()
             .find(|(_, r)| r.contains(pos))
         {
@@ -522,7 +522,9 @@ fn renames_in_place(app: &App, screen: Rect, what: PromptFor) -> bool {
             .is_some_and(|bar| bar_entries(app, bar).iter().any(|e| e.0 == workspace)),
         PromptFor::RenamePane(pane) => areas.sidebar.is_some_and(|sidebar| {
             let inner = sidebar_block().inner(sidebar);
-            sidebar_rows(app, inner).iter().any(|r| r.0 == pane)
+            sidebar_rows(app, inner)
+                .iter()
+                .any(|r| r.0 == SidebarRow::Pane(pane))
         }),
         PromptFor::Comment | PromptFor::PullRequest(_) => false,
     }
@@ -741,21 +743,21 @@ fn sidebar_block() -> Block<'static> {
 
 fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     let theme = &app.theme();
-    let title = match app.sidebar_order {
-        SidebarOrder::Created => " octo ",
-        SidebarOrder::Attention => " octo · attention ",
-    };
+    let title = " octo ";
     let mut block = sidebar_block()
         .style(Style::default().fg(theme.text).bg(theme.base))
         .border_style(Style::default().fg(theme.border))
         .title(Line::from(title).bold());
-    let count = match app.panes.len() {
-        1 => "1 agent ".to_owned(),
-        n => format!("{n} agents "),
-    };
-    // One column of `area` is the border.
-    if title.chars().count() + count.len() < usize::from(area.width) {
-        block = block.title(Line::from(count).fg(theme.muted).right_aligned());
+    // The grouped sidebar counts each group in its heading instead.
+    if app.sidebar_order == SidebarOrder::Created {
+        let count = match app.panes.len() {
+            1 => "1 agent ".to_owned(),
+            n => format!("{n} agents "),
+        };
+        // One column of `area` is the border.
+        if title.chars().count() + count.len() < usize::from(area.width) {
+            block = block.title(Line::from(count).fg(theme.muted).right_aligned());
+        }
     }
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -763,12 +765,25 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     let order = app.sidebar_order();
     let total = usize::from(inner.width);
     let focused = app.focused();
-    for (id, rect) in sidebar_rows(app, inner) {
+    for (row, rect) in sidebar_rows(app, inner) {
+        let id = match row {
+            SidebarRow::Heading(group, count) => {
+                f.render_widget(sidebar_heading(theme, group, count, total), rect);
+                continue;
+            }
+            SidebarRow::Pane(id) => id,
+        };
         let Some(i) = app.panes.iter().position(|p| p.info.id == id) else {
             continue;
         };
-        let n = order.iter().position(|&o| o == id).unwrap_or(0) + 1;
-        let mut para = Paragraph::new(sidebar_entry(app, i, n, total, rect.height));
+        let lines = match app.sidebar_order {
+            SidebarOrder::Created => {
+                let n = order.iter().position(|&o| o == id).unwrap_or(0) + 1;
+                sidebar_entry(app, i, n, total, rect.height)
+            }
+            SidebarOrder::Attention => grouped_entry(app, &app.panes[i], total, rect.height),
+        };
+        let mut para = Paragraph::new(lines);
         if focused == Some(id) {
             para = para.style(
                 Style::default()
@@ -778,6 +793,25 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
         }
         f.render_widget(para, rect);
     }
+}
+
+/// A group's name, with how many agents are in it on the right.
+fn sidebar_heading(
+    theme: &Theme,
+    group: SidebarGroup,
+    count: usize,
+    total: usize,
+) -> Line<'static> {
+    let (name, color) = match group {
+        SidebarGroup::NeedsYou => (" NEEDS YOU", theme.waiting),
+        SidebarGroup::Working => (" WORKING", theme.working),
+        SidebarGroup::Quiet => (" QUIET", theme.muted),
+    };
+    let count = format!("{count} ");
+    let pad = total.saturating_sub(name.len() + count.len());
+    Line::from(format!("{name}{}{count}", " ".repeat(pad)))
+        .fg(color)
+        .bold()
 }
 
 /// The height of every sidebar entry and the blank rows between them, for `n`
@@ -793,12 +827,36 @@ fn sidebar_density(n: usize, height: u16) -> (u16, u16) {
     }
 }
 
-/// Where each visible sidebar entry is drawn inside `inner`. The one source for
-/// both drawing and hit-testing. Scrolls just enough to keep the focused entry
-/// visible.
-fn sidebar_rows(app: &App, inner: Rect) -> Vec<(PaneId, Rect)> {
-    let order = app.sidebar_order();
-    let (height, gap) = sidebar_density(order.len(), inner.height);
+/// One thing the sidebar lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarRow {
+    /// A group's heading, with how many agents are in it.
+    Heading(SidebarGroup, usize),
+    Pane(PaneId),
+}
+
+/// Where each visible sidebar row is drawn inside `inner`. The one source for
+/// both drawing and hit-testing.
+fn sidebar_rows(app: &App, inner: Rect) -> Vec<(SidebarRow, Rect)> {
+    match app.sidebar_order {
+        SidebarOrder::Created => {
+            let order = app.sidebar_order();
+            let (height, gap) = sidebar_density(order.len(), inner.height);
+            list_rows(app, &order, inner, height, gap)
+        }
+        SidebarOrder::Attention => grouped_rows(app, inner),
+    }
+}
+
+/// Entries of one height, one after another. Scrolls just enough to keep the
+/// focused entry visible.
+fn list_rows(
+    app: &App,
+    order: &[PaneId],
+    inner: Rect,
+    height: u16,
+    gap: u16,
+) -> Vec<(SidebarRow, Rect)> {
     // Only one-line entries can overflow the list, so rows are entries here.
     let start = app
         .focused()
@@ -812,47 +870,147 @@ fn sidebar_rows(app: &App, inner: Rect) -> Vec<(PaneId, Rect)> {
         if h == 0 {
             break;
         }
-        rows.push((id, Rect::new(inner.x, y, inner.width, h)));
+        rows.push((SidebarRow::Pane(id), Rect::new(inner.x, y, inner.width, h)));
         y = y.saturating_add(h + gap);
     }
     rows
+}
+
+/// The height of a pane's entry under the heading of `group`. It never depends
+/// on what the agent says, so rows hold still.
+fn grouped_height(app: &App, group: SidebarGroup, pane: PaneId) -> u16 {
+    let worktree = || {
+        app.panes
+            .iter()
+            .any(|p| p.info.id == pane && p.info.branch.is_some())
+    };
+    match group {
+        SidebarGroup::NeedsYou if worktree() => 3,
+        SidebarGroup::NeedsYou | SidebarGroup::Working => 2,
+        SidebarGroup::Quiet => 1,
+    }
+}
+
+/// The grouped sidebar, in the roomiest layout that fits: full entries with a
+/// blank row between groups, then without, then one line each; with no room for
+/// the headings either, a plain list.
+fn grouped_rows(app: &App, inner: Rect) -> Vec<(SidebarRow, Rect)> {
+    let groups = app.sidebar_groups();
+    // The blank rows between groups, and whether entries take one line.
+    for (gap, compact) in [(1, false), (0, false), (0, true)] {
+        let mut rows = Vec::new();
+        let mut y = 0;
+        for (i, (group, ids)) in groups.iter().enumerate() {
+            if i > 0 {
+                y += gap;
+            }
+            rows.push((SidebarRow::Heading(*group, ids.len()), y, 1));
+            y += 1;
+            for &id in ids {
+                let height = if compact {
+                    1
+                } else {
+                    grouped_height(app, *group, id)
+                };
+                rows.push((SidebarRow::Pane(id), y, height));
+                y += height;
+            }
+        }
+        if y <= inner.height {
+            return rows
+                .into_iter()
+                .map(|(row, y, height)| {
+                    let rect = Rect::new(inner.x, inner.y + y, inner.width, height);
+                    (row, rect)
+                })
+                .collect();
+        }
+    }
+    let order: Vec<PaneId> = groups.into_iter().flat_map(|(_, ids)| ids).collect();
+    list_rows(app, &order, inner, 1, 0)
+}
+
+/// What leads an entry's lines: a full bar marks the focused agent; a thin one
+/// on the first line, agents that are on screen in a split but not focused.
+fn sidebar_marks(app: &App, pane: PaneId) -> (Span<'static>, Span<'static>) {
+    let accent = Style::default().fg(app.theme().accent);
+    if app.focused() == Some(pane) {
+        let bar = Span::styled("▌", accent);
+        return (bar.clone(), bar);
+    }
+    let mark = if app.splits.as_ref().is_some_and(|t| t.contains(pane)) {
+        Span::styled("▎", accent)
+    } else {
+        Span::raw(" ")
+    };
+    (mark, Span::raw(" "))
+}
+
+/// The new name of an agent being renamed, with its cursor, in `room` columns.
+fn rename_field(app: &App, room: usize) -> Span<'static> {
+    let theme = app.theme();
+    Span::styled(
+        format!("{}▏", truncate_start(&app.input, room)),
+        Style::default().bg(theme.accent).fg(theme.on_accent),
+    )
+}
+
+/// The marks of an agent's work that fit in `room` columns, and the columns they
+/// take: the change stats win, then how it stands against its base, then the
+/// pull request.
+fn sidebar_badges(app: &App, info: &PaneInfo, room: usize) -> (Vec<Span<'static>>, usize) {
+    let theme = app.theme();
+    let mut left = room;
+    let (added, removed) = info
+        .changes
+        .filter(|c| c.insertions > 0 || c.deletions > 0)
+        .map(|c| (format!(" +{}", c.insertions), format!(" −{}", c.deletions)))
+        .filter(|(a, r)| a.chars().count() + r.chars().count() <= left)
+        .unwrap_or_default();
+    left -= added.chars().count() + removed.chars().count();
+    let (base, base_color) = match &info.base {
+        Some(b) if !b.conflicts.is_empty() => (" conflict".to_owned(), theme.error),
+        Some(b) if b.behind > 0 => (format!(" ↓{}", b.behind), theme.muted),
+        _ => (String::new(), theme.muted),
+    };
+    let base = if base.chars().count() <= left {
+        base
+    } else {
+        String::new()
+    };
+    left -= base.chars().count();
+    let pr = pr_label(info)
+        .map(|pr| format!(" {pr}"))
+        .filter(|pr| width(pr) <= left)
+        .unwrap_or_default();
+    left -= width(&pr);
+    let spans = vec![
+        Span::raw(base).fg(base_color),
+        Span::raw(pr).fg(pr_color(info, &theme)),
+        Span::raw(added).fg(theme.ok),
+        Span::raw(removed).fg(theme.error),
+    ];
+    (spans, room - left)
 }
 
 fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Vec<Line<'static>> {
     let p = &app.panes[i];
     let muted = app.theme().muted;
     let (glyph, color) = state_glyph(p.info.state, app.frame, &app.theme());
-    // A full bar marks the focused agent; a thin one, agents that are on screen
-    // in a split but not focused.
-    let focused = app.focused() == Some(p.info.id);
-    let accent = Style::default().fg(app.theme().accent);
-    let bar = focused.then(|| Span::styled("▌", accent));
-    let mark = bar.clone().unwrap_or_else(|| {
-        if app.splits.as_ref().is_some_and(|t| t.contains(p.info.id)) {
-            Span::styled("▎", accent)
-        } else {
-            Span::raw(" ")
-        }
-    });
-    let second = |bar: Option<Span<'static>>| {
-        sidebar_detail(app, &p.info, bar.unwrap_or_else(|| Span::raw(" ")), total)
-    };
+    let (mark, bar) = sidebar_marks(app, p.info.id);
+    let second = || sidebar_detail(app, &p.info, bar.clone(), total);
     if app.mode == Mode::Prompt(PromptFor::RenamePane(p.info.id)) {
         let number = format!("{n} ");
         // The mark, the number, the glyph and the cursor.
         let room = total.saturating_sub(width(&number) + 4);
-        let theme = app.theme();
         let mut lines = vec![Line::from(vec![
             mark,
             Span::raw(number).fg(muted),
             Span::styled(format!("{glyph} "), Style::default().fg(color)),
-            Span::styled(
-                format!("{}▏", truncate_start(&app.input, room)),
-                Style::default().bg(theme.accent).fg(theme.on_accent),
-            ),
+            rename_field(app, room),
         ])];
         if height > 1 {
-            lines.push(second(bar));
+            lines.push(second());
         }
         return lines;
     }
@@ -863,53 +1021,83 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
     };
     let name_width = total.saturating_sub(6 + label.len());
     let name = truncate(&display_name(&p.info), name_width);
-    let mut pad = name_width.saturating_sub(width(&name));
-    let (added, removed) = p
-        .info
-        .changes
-        .filter(|c| c.insertions > 0 || c.deletions > 0)
-        .map(|c| (format!(" +{}", c.insertions), format!(" −{}", c.deletions)))
-        .filter(|(a, r)| a.chars().count() + r.chars().count() <= pad)
-        .unwrap_or_default();
-    pad -= added.chars().count() + removed.chars().count();
-    // Where it stands against its base, if the stats leave room.
-    let (base, base_color) = match &p.info.base {
-        Some(b) if !b.conflicts.is_empty() => (" conflict".to_owned(), app.theme().error),
-        Some(b) if b.behind > 0 => (format!(" ↓{}", b.behind), muted),
-        _ => (String::new(), muted),
-    };
-    let base = if base.chars().count() <= pad {
-        base
-    } else {
-        String::new()
-    };
-    pad -= base.chars().count();
-    let pr = pr_label(&p.info)
-        .map(|pr| format!(" {pr}"))
-        .filter(|pr| width(pr) <= pad)
-        .unwrap_or_default();
-    pad -= width(&pr);
-    let mut lines = vec![Line::from(vec![
+    let pad = name_width.saturating_sub(width(&name));
+    let (badges, used) = sidebar_badges(app, &p.info, pad);
+    let mut spans = vec![
         mark,
         Span::raw(format!("{n} ")).fg(muted),
         Span::styled(format!("{glyph} "), Style::default().fg(color)),
         Span::raw(name),
-        Span::raw(base).fg(base_color),
-        Span::raw(pr).fg(pr_color(&p.info, &app.theme())),
-        Span::raw(added).fg(app.theme().ok),
-        Span::raw(removed).fg(app.theme().error),
-        Span::raw(" ".repeat(pad + 1)),
-        Span::styled(label, Style::default().fg(color)),
-    ])];
+    ];
+    spans.extend(badges);
+    spans.push(Span::raw(" ".repeat(pad - used + 1)));
+    spans.push(Span::styled(label, Style::default().fg(color)));
+    let mut lines = vec![Line::from(spans)];
     if height > 1 {
-        lines.push(second(bar));
+        lines.push(second());
     }
     lines
 }
 
-/// An entry's second line: what the agent is doing, else its title, else the
-/// state word line 1 leaves out; the time in that state on the right.
-fn sidebar_detail(app: &App, info: &PaneInfo, bar: Span<'static>, total: usize) -> Line<'static> {
+/// An entry of the grouped sidebar. Its heading says the state, so there is no
+/// state word; nor a number. `height` picks the lines: the name and age, what
+/// the agent is doing, then its work against the base.
+fn grouped_entry(app: &App, p: &PaneEntry, total: usize, height: u16) -> Vec<Line<'static>> {
+    let theme = app.theme();
+    let (glyph, color) = state_glyph(p.info.state, app.frame, &theme);
+    let (mark, bar) = sidebar_marks(app, p.info.id);
+    let glyph = Span::styled(format!("{glyph} "), Style::default().fg(color));
+    let first = if app.mode == Mode::Prompt(PromptFor::RenamePane(p.info.id)) {
+        // The mark, the glyph and the cursor.
+        let field = rename_field(app, total.saturating_sub(4));
+        Line::from(vec![mark, glyph, field])
+    } else {
+        let age = state_age(&p.info);
+        let gap = usize::from(!age.is_empty());
+        // The mark and the glyph are before the name.
+        let name_width = total.saturating_sub(3 + width(&age) + gap);
+        let name = truncate(&display_name(&p.info), name_width);
+        let pad = name_width.saturating_sub(width(&name));
+        // With a line of their own, the badges stay off this one.
+        let (badges, used) = if height < 3 {
+            sidebar_badges(app, &p.info, pad)
+        } else {
+            (Vec::new(), 0)
+        };
+        let mut name = Span::raw(name);
+        if p.group == SidebarGroup::Quiet && app.focused() != Some(p.info.id) {
+            name = name.fg(theme.muted);
+        }
+        let mut spans = vec![mark, glyph, name];
+        spans.extend(badges);
+        spans.push(Span::raw(" ".repeat(pad - used + gap)));
+        spans.push(Span::raw(age).fg(theme.muted));
+        Line::from(spans)
+    };
+    let mut lines = vec![first];
+    if height > 1 {
+        let (text, color) = sidebar_status(app, &p.info);
+        // Under the name.
+        let text = truncate(text, total.saturating_sub(3));
+        lines.push(Line::from(vec![
+            bar.clone(),
+            Span::raw("  "),
+            Span::raw(text).fg(color),
+        ]));
+    }
+    if height > 2 {
+        // Each badge brings its own leading space.
+        let (badges, _) = sidebar_badges(app, &p.info, total.saturating_sub(2));
+        let mut spans = vec![bar, Span::raw(" ")];
+        spans.extend(badges);
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+/// What the agent is doing, else its title, else the state word the first line
+/// of a flat entry leaves out; with the color to show it in.
+fn sidebar_status<'a>(app: &App, info: &'a PaneInfo) -> (&'a str, Color) {
     let theme = app.theme();
     let mut color = theme.muted;
     let text = if let Some(activity) = &info.activity {
@@ -924,6 +1112,14 @@ fn sidebar_detail(app: &App, info: &PaneInfo, bar: Span<'static>, total: usize) 
     } else {
         info.state.label()
     };
+    (text, color)
+}
+
+/// A flat entry's second line: [`sidebar_status`], and the time in that state on
+/// the right.
+fn sidebar_detail(app: &App, info: &PaneInfo, bar: Span<'static>, total: usize) -> Line<'static> {
+    let theme = app.theme();
+    let (text, color) = sidebar_status(app, info);
     let age = state_age(info);
     let age_width = width(&age);
     let room = total.saturating_sub(5);
@@ -3563,8 +3759,98 @@ mod tests {
         app.sidebar_order = SidebarOrder::Attention;
         let mut term = Terminal::new(TestBackend::new(110, 10)).unwrap();
         term.draw(|f| draw(f, &app)).unwrap();
-        assert!(row_text(&term, 0).contains("octo · attention"));
-        assert!(row_text(&term, 0).contains("2 agents"));
+        assert!(row_text(&term, 0).contains(" octo "));
+        assert!(!row_text(&term, 0).contains("attention"));
+        assert!(!row_text(&term, 0).contains("agents"));
+        let heading: String = row_text(&term, 1).chars().take(29).collect();
+        assert_eq!(heading, format!(" QUIET{}2 ", " ".repeat(21)));
+    }
+
+    /// The sidebar's columns of row `y`.
+    fn sidebar_line(term: &Terminal<TestBackend>, y: u16) -> String {
+        row_text(term, y).chars().take(29).collect()
+    }
+
+    fn drawn(app: &App) -> Terminal<TestBackend> {
+        let mut term = Terminal::new(TestBackend::new(110, 20)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        term
+    }
+
+    #[test]
+    fn grouped_entries_say_more_the_more_they_need_you() {
+        let mut app = many(4);
+        let waiting = &mut app.panes[1].info;
+        waiting.state = AgentState::Waiting;
+        waiting.branch = Some("fix".into());
+        waiting.base = base(3, &[]);
+        waiting.activity = Some(octo_protocol::Activity {
+            kind: octo_protocol::ActivityKind::Permission,
+            text: "Run cargo publish".into(),
+        });
+        app.panes[2].info.state = AgentState::Working;
+        app.sidebar_order = SidebarOrder::Attention;
+        app.tick();
+        let term = drawn(&app);
+        let line = |y| sidebar_line(&term, y).trim_end().to_owned();
+        assert!(line(1).starts_with(" NEEDS YOU"));
+        assert_eq!(line(2), " ● agent-2");
+        assert_eq!(line(3), "   Run cargo publish");
+        assert_eq!(line(4), "   ↓3");
+        assert_eq!(line(5), "");
+        assert!(line(6).starts_with(" WORKING"));
+        assert_eq!(line(8), "   working");
+        assert!(line(10).starts_with(" QUIET"));
+        assert_eq!(line(11), "▌○ agent-1");
+        assert_eq!(line(12), " ○ agent-4");
+        assert_eq!(line(13), "");
+        let buf = term.backend().buffer();
+        let theme = app.theme();
+        assert_eq!(buf[(1, 1)].fg, theme.waiting);
+        assert_eq!(buf[(3, 3)].fg, theme.waiting);
+        assert_eq!(buf[(3, 12)].fg, theme.muted);
+        assert_ne!(buf[(3, 11)].fg, theme.muted);
+    }
+
+    #[test]
+    fn grouped_entry_keeps_the_age_and_every_focus_bar() {
+        let mut app = worktree_app(AgentState::Waiting, 12);
+        app.panes[0].info.name = "修正する".repeat(10);
+        app.panes[0].info.state_since = octo_protocol::now_ms() - 3 * 3_600_000;
+        app.sidebar_order = SidebarOrder::Attention;
+        app.tick();
+        let term = drawn(&app);
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(27, 2)].symbol(), "3");
+        assert_eq!(buf[(28, 2)].symbol(), "h");
+        for y in 2..=4 {
+            assert_eq!(buf[(0, y)].symbol(), "▌");
+        }
+        assert!(sidebar_line(&term, 4).contains("+12 −3"));
+    }
+
+    #[test]
+    fn grouped_entry_without_a_third_line_puts_badges_by_the_name() {
+        let mut app = worktree_app(AgentState::Working, 12);
+        app.panes[0].info.base = base(2, &[]);
+        app.panes[0].info.pr = pull_request(7);
+        app.sidebar_order = SidebarOrder::Attention;
+        app.tick();
+        assert!(sidebar_line(&drawn(&app), 2).contains("claude ↓2 #7 +12 −3"));
+
+        app.panes[0].info.name = "agent-name-long".into();
+        let line = sidebar_line(&drawn(&app), 2);
+        assert!(!line.contains("#7"), "{line}");
+        assert!(line.contains("+12 −3"), "{line}");
+    }
+
+    #[test]
+    fn grouped_sidebar_renames_in_place() {
+        let mut app = many(1);
+        app.sidebar_order = SidebarOrder::Attention;
+        app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert_eq!(sidebar_line(&drawn(&app), 2).trim_end(), "▌○ agent-1▏");
     }
 
     /// An app with `n` idle panes named agent-1…
@@ -3833,11 +4119,81 @@ mod tests {
         let mut app = many(3);
         app.panes[2].info.state = octo_protocol::AgentState::Waiting;
         app.sidebar_order = SidebarOrder::Attention;
+        app.tick();
         let screen = Rect::new(0, 0, 120, 20);
-        assert_eq!(hit(&app, screen, 3, 1), Some(Target::Sidebar(PaneId(3))));
-        assert_eq!(hit(&app, screen, 3, 4), Some(Target::Sidebar(PaneId(1))));
+        assert_eq!(hit(&app, screen, 3, 2), Some(Target::Sidebar(PaneId(3))));
+        assert_eq!(hit(&app, screen, 3, 6), Some(Target::Sidebar(PaneId(1))));
         assert_eq!(hit(&app, screen, 3, 7), Some(Target::Sidebar(PaneId(2))));
-        assert!(render(&app).contains("octo · attention"));
+        assert!(render(&app).contains("NEEDS YOU"));
+    }
+
+    /// Pane 2 waiting in a worktree, pane 3 working and pane 1, focused, idle.
+    fn grouped() -> App {
+        let mut app = many(3);
+        app.panes[1].info.state = AgentState::Waiting;
+        app.panes[1].info.branch = Some("fix".into());
+        app.panes[2].info.state = AgentState::Working;
+        app.sidebar_order = SidebarOrder::Attention;
+        app.tick();
+        app
+    }
+
+    #[test]
+    fn grouped_sidebar_takes_the_roomiest_layout_that_fits() {
+        use SidebarGroup::{NeedsYou, Quiet, Working};
+        use SidebarRow::{Heading, Pane};
+        let app = grouped();
+        let rows = |height| {
+            sidebar_rows(&app, Rect::new(0, 0, 29, height))
+                .into_iter()
+                .map(|(row, r)| (row, r.y, r.height))
+                .collect::<Vec<_>>()
+        };
+        let full = |blank: u16| {
+            vec![
+                (Heading(NeedsYou, 1), 0, 1),
+                (Pane(PaneId(2)), 1, 3),
+                (Heading(Working, 1), 4 + blank, 1),
+                (Pane(PaneId(3)), 5 + blank, 2),
+                (Heading(Quiet, 1), 7 + 2 * blank, 1),
+                (Pane(PaneId(1)), 8 + 2 * blank, 1),
+            ]
+        };
+        assert_eq!(rows(11), full(1));
+        assert_eq!(rows(10), full(0));
+        assert_eq!(rows(9), full(0));
+        let lines = [
+            Heading(NeedsYou, 1),
+            Pane(PaneId(2)),
+            Heading(Working, 1),
+            Pane(PaneId(3)),
+            Heading(Quiet, 1),
+            Pane(PaneId(1)),
+        ];
+        let one_each = |rows: &[SidebarRow]| {
+            rows.iter()
+                .zip(0..)
+                .map(|(&row, y)| (row, y, 1))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(8), one_each(&lines));
+        assert_eq!(rows(6), one_each(&lines));
+        assert_eq!(
+            rows(5),
+            one_each(&[Pane(PaneId(2)), Pane(PaneId(3)), Pane(PaneId(1))])
+        );
+        // The focused pane is last in the list.
+        assert_eq!(app.focused(), Some(PaneId(1)));
+        assert_eq!(rows(2), one_each(&[Pane(PaneId(3)), Pane(PaneId(1))]));
+    }
+
+    #[test]
+    fn click_on_a_sidebar_heading_does_nothing() {
+        let app = grouped();
+        let screen = Rect::new(0, 0, 120, 20);
+        // The title takes the first row.
+        assert_eq!(hit(&app, screen, 3, 1), None);
+        assert_eq!(hit(&app, screen, 3, 2), Some(Target::Sidebar(PaneId(2))));
     }
 
     #[test]

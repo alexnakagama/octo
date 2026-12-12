@@ -349,7 +349,7 @@ octo reads `$XDG_CONFIG_HOME/octo/config.toml` (fallback
 prefix = "C-a"              # C-<char> or C-Space (default: C-b)
 notify_cmd = "notify-send"  # same values as OCTO_NOTIFY_CMD
 agent_hooks = true          # false is the same as OCTO_AGENT_HOOKS=off
-sidebar_order = "created"   # "created" (default) or "attention": waiting agents first
+sidebar_order = "attention" # "attention" (default): grouped by state; or "created"
 theme = "tokyo-night"       # colors of octo's UI (default: "default")
 
 [[profile]]
@@ -378,8 +378,10 @@ command = ["aider"]
   commands, move with ↑/↓ (or Ctrl-N/Ctrl-P, or the wheel) and press Enter, or
   click. With nothing typed, Enter goes to the agent that most needs you. "Close
   agent" asks for a `y` first ([ADR 0031](decisions/0031-command-palette.md)).
-- Prefix `S` toggles the sidebar between creation order and attention order
-  (waiting agents first). `sidebar_order` sets the starting order.
+- The sidebar lists agents under NEEDS YOU, WORKING and QUIET. An agent moves to
+  NEEDS YOU at once, and to another group after 3 s in its new state
+  ([ADR 0032](decisions/0032-grouped-sidebar.md)). Prefix `S` toggles between this
+  and a flat list in creation order; `sidebar_order` sets the starting one.
 - Prefix `t` lists the themes and previews the selected one. Enter (or a click)
   applies it and saves it as `theme`; Esc goes back. This is the only key octo writes
   to the file: comments and formatting are kept, and the file is created if missing.

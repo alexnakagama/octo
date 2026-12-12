@@ -1,3 +1,4 @@
+Status: done 2026-12-12
 # Sidebar grouped by state
 **Goal:** The sidebar shows agents under NEEDS YOU / WORKING / QUIET, with more detail the more they need you.
 **ADR:** new 0032; amends [0017](../../decisions/0017-agent-rename-and-sidebar-order.md) (order) and [0021](../../decisions/0021-ui-polish.md) (equal row heights)

@@ -1,6 +1,6 @@
 # ADR 0017: Rename agents and sort the sidebar
 
-Status: Accepted
+Status: Accepted, amended by [ADR 0032](0032-grouped-sidebar.md) (order)
 Date: 2026-12-11
 
 ## Context

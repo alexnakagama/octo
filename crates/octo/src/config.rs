@@ -18,7 +18,7 @@ pub struct Config {
     pub agent_hooks: Option<bool>,
     /// Capture the mouse for the whole session (default on).
     pub mouse: bool,
-    /// How the sidebar orders agents (default creation order).
+    /// How the sidebar orders agents (default grouped by state).
     pub sidebar_order: SidebarOrder,
     /// Colors of the UI chrome.
     pub theme: Theme,
@@ -176,7 +176,8 @@ fn parse(text: &str) -> Result<Config> {
         None => Prefix::default(),
     };
     let sidebar_order = match raw.sidebar_order.as_deref() {
-        None | Some("created") => SidebarOrder::Created,
+        None => SidebarOrder::default(),
+        Some("created") => SidebarOrder::Created,
         Some("attention") => SidebarOrder::Attention,
         Some(other) => {
             bail!("invalid sidebar_order `{other}`: expected \"created\" or \"attention\"")
@@ -283,7 +284,7 @@ mod tests {
 
     #[test]
     fn parses_sidebar_order() {
-        assert_eq!(parse("").unwrap().sidebar_order, SidebarOrder::Created);
+        assert_eq!(parse("").unwrap().sidebar_order, SidebarOrder::Attention);
         let created = parse("sidebar_order = \"created\"").unwrap();
         assert_eq!(created.sidebar_order, SidebarOrder::Created);
         let attention = parse("sidebar_order = \"attention\"").unwrap();

@@ -25,6 +25,8 @@ use crate::split::{Dir, Side, Splits};
 use crate::theme::Theme;
 use crate::view::Target;
 
+/// How old a pane's state must be before its row leaves its sidebar group.
+const GROUP_HOLD_MS: u64 = 3_000;
 /// How long transient status messages stay visible.
 const FLASH_FOR: Duration = Duration::from_secs(4);
 /// How long after a pasted review its Enter goes, so the program doesn't take
@@ -406,15 +408,62 @@ impl DiffView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidebarOrder {
     /// Creation order.
-    #[default]
     Created,
     /// Agents that need you first, then working, starting, idle and exited.
+    #[default]
     Attention,
+}
+
+/// A heading of the sidebar in [`SidebarOrder::Attention`], in the order shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SidebarGroup {
+    /// [`PaneInfo::needs_attention`].
+    NeedsYou,
+    /// Working or starting.
+    Working,
+    /// Idle or exited.
+    Quiet,
+}
+
+impl SidebarGroup {
+    pub fn of(info: &PaneInfo) -> Self {
+        if info.needs_attention() {
+            return SidebarGroup::NeedsYou;
+        }
+        match info.state {
+            AgentState::Waiting => SidebarGroup::NeedsYou,
+            AgentState::Working | AgentState::Starting => SidebarGroup::Working,
+            AgentState::Idle | AgentState::Exited { .. } => SidebarGroup::Quiet,
+        }
+    }
 }
 
 pub struct PaneEntry {
     pub info: PaneInfo,
     pub mirror: PaneMirror,
+    /// The group the sidebar shows the pane in; it may lag behind `info`.
+    pub group: SidebarGroup,
+}
+
+impl PaneEntry {
+    fn new(info: PaneInfo, size: Size) -> Self {
+        PaneEntry {
+            group: SidebarGroup::of(&info),
+            info,
+            mirror: PaneMirror::new(size),
+        }
+    }
+
+    /// Moves the pane to the group of its state: at once if it needs the user,
+    /// otherwise once that state has held, so that short bursts move no rows.
+    fn settle(&mut self, now_ms: u64) {
+        let group = SidebarGroup::of(&self.info);
+        if group == SidebarGroup::NeedsYou
+            || now_ms.saturating_sub(self.info.state_since) >= GROUP_HOLD_MS
+        {
+            self.group = group;
+        }
+    }
 }
 
 /// What is remembered of a workspace that is not on screen.
@@ -497,10 +546,7 @@ impl App {
         let panes: Vec<PaneEntry> = welcome
             .panes
             .into_iter()
-            .map(|info| PaneEntry {
-                info,
-                mirror: PaneMirror::new(Size::DEFAULT),
-            })
+            .map(|info| PaneEntry::new(info, Size::DEFAULT))
             .collect();
         let mode = if panes.is_empty() && !welcome.profiles.is_empty() {
             Mode::Spawn {
@@ -535,7 +581,7 @@ impl App {
             profiles: welcome.profiles,
             prefix,
             show_sidebar: true,
-            sidebar_order: SidebarOrder::default(),
+            sidebar_order: SidebarOrder::Created,
             zoomed: false,
             frame: 0,
             overview_cols: 1,
@@ -593,27 +639,31 @@ impl App {
         let mut ids: Vec<PaneId> = self.current_panes().map(|p| p.info.id).collect();
         if self.sidebar_order == SidebarOrder::Attention {
             let waiting = self.waiting_by_age();
-            let rank = |id: PaneId| -> (u8, usize, PaneId) {
-                if let Some(at) = waiting.iter().position(|&w| w == id) {
-                    return (0, at, id);
-                }
-                let state = self
-                    .panes
-                    .iter()
-                    .find(|p| p.info.id == id)
-                    .map(|p| p.info.state);
-                let class = match state {
-                    Some(AgentState::Waiting) => 0,
-                    Some(AgentState::Working) => 1,
-                    Some(AgentState::Starting) => 2,
-                    Some(AgentState::Idle) => 3,
-                    Some(AgentState::Exited { .. }) | None => 4,
-                };
-                (class, 0, id)
+            let rank = |id: PaneId| {
+                let group = self.panes.iter().find(|p| p.info.id == id).map(|p| p.group);
+                // A pane only held in `NeedsYou` goes after the waiting ones.
+                let at = waiting.iter().position(|&w| w == id);
+                (group, at.unwrap_or(usize::MAX), id)
             };
             ids.sort_by_key(|&id| rank(id));
         }
         ids
+    }
+
+    /// [`App::sidebar_order`] split under the headings of the grouped sidebar;
+    /// empty groups are left out.
+    pub fn sidebar_groups(&self) -> Vec<(SidebarGroup, Vec<PaneId>)> {
+        let mut groups: Vec<(SidebarGroup, Vec<PaneId>)> = Vec::new();
+        for id in self.sidebar_order() {
+            let Some(group) = self.panes.iter().find(|p| p.info.id == id).map(|p| p.group) else {
+                continue;
+            };
+            match groups.last_mut() {
+                Some((last, ids)) if *last == group => ids.push(id),
+                _ => groups.push((group, vec![id])),
+            }
+        }
+        groups
     }
 
     /// The focused pane's position among [`App::current_panes`].
@@ -755,6 +805,10 @@ impl App {
     /// Advances animations and expires the flash message.
     pub fn tick(&mut self) {
         self.frame = self.frame.wrapping_add(1);
+        let now = octo_protocol::now_ms();
+        for pane in &mut self.panes {
+            pane.settle(now);
+        }
         if let Some(sel) = self.selection.as_mut() {
             sel.autoscroll();
         }
@@ -897,6 +951,7 @@ impl App {
             .pr_status
             .and_then(|status| status.new_trouble(before.as_ref()));
         e.info = info;
+        e.settle(octo_protocol::now_ms());
         if self.focused == Some(id) {
             return;
         }
@@ -1241,16 +1296,11 @@ impl App {
         let id = info.id;
         if let Some(e) = self.entry_mut(id) {
             e.info = info;
+            e.settle(octo_protocol::now_ms());
         } else {
             let size = self.sent_default.unwrap_or(Size::DEFAULT);
             let pos = self.panes.partition_point(|p| p.info.id < id);
-            self.panes.insert(
-                pos,
-                PaneEntry {
-                    info,
-                    mirror: PaneMirror::new(size),
-                },
-            );
+            self.panes.insert(pos, PaneEntry::new(info, size));
         }
         let here = self.workspace_of(id) == Some(self.current);
         if self.pending_focus == Some(id) {
@@ -3634,6 +3684,90 @@ mod tests {
         assert_eq!(ids(&a), [6, 4, 3, 5, 1, 2]);
     }
 
+    fn in_state(id: u32, state: AgentState, state_since: u64) -> PaneInfo {
+        PaneInfo {
+            state_since,
+            ..info(id, state)
+        }
+    }
+
+    #[test]
+    fn short_bursts_do_not_move_rows() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.sidebar_order = SidebarOrder::Attention;
+        let now = octo_protocol::now_ms();
+        a.on_server(ServerMsg::PaneUpdated(in_state(
+            2,
+            AgentState::Working,
+            now,
+        )));
+        a.tick();
+        assert_eq!(
+            a.sidebar_groups(),
+            [(SidebarGroup::Quiet, vec![PaneId(1), PaneId(2)])]
+        );
+
+        // The same burst, once it has lasted long enough.
+        a.panes[1].info.state_since = now - GROUP_HOLD_MS;
+        a.tick();
+        assert_eq!(
+            a.sidebar_groups(),
+            [
+                (SidebarGroup::Working, vec![PaneId(2)]),
+                (SidebarGroup::Quiet, vec![PaneId(1)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn waiting_moves_a_row_at_once_and_is_held_after() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.sidebar_order = SidebarOrder::Attention;
+        let now = octo_protocol::now_ms();
+        a.on_server(ServerMsg::PaneUpdated(in_state(
+            2,
+            AgentState::Waiting,
+            now,
+        )));
+        assert_eq!(
+            a.sidebar_groups(),
+            [
+                (SidebarGroup::NeedsYou, vec![PaneId(2)]),
+                (SidebarGroup::Quiet, vec![PaneId(1)]),
+            ]
+        );
+
+        // Pane 2 is answered but not moved yet: it goes after the waiting one.
+        a.on_server(ServerMsg::PaneUpdated(in_state(
+            2,
+            AgentState::Working,
+            now,
+        )));
+        a.on_server(ServerMsg::PaneUpdated(in_state(
+            1,
+            AgentState::Waiting,
+            now,
+        )));
+        assert_eq!(
+            a.sidebar_groups(),
+            [(SidebarGroup::NeedsYou, vec![PaneId(1), PaneId(2)])]
+        );
+    }
+
+    #[test]
+    fn pr_trouble_on_an_idle_pane_needs_you() {
+        let mut pane = info(1, AgentState::Idle);
+        pane.pr_status = Some(octo_protocol::PrStatus {
+            state: PrState::Open,
+            checks: PrChecks::Failing,
+            changes_requested: false,
+            approved: false,
+        });
+        assert_eq!(SidebarGroup::of(&pane), SidebarGroup::NeedsYou);
+        pane.state = AgentState::Working;
+        assert_eq!(SidebarGroup::of(&pane), SidebarGroup::Working);
+    }
+
     #[test]
     fn next_follows_sidebar_order() {
         let mut a = app(vec![
@@ -4593,10 +4727,10 @@ mod tests {
         a.on_scroll(3);
         let id = a.panes[0].info.id;
         let other = PaneId(id.0 + 100);
-        a.panes.push(PaneEntry {
-            info: info(other.0, AgentState::Idle),
-            mirror: PaneMirror::new(Size { rows: 3, cols: 40 }),
-        });
+        a.panes.push(PaneEntry::new(
+            info(other.0, AgentState::Idle),
+            Size { rows: 3, cols: 40 },
+        ));
         let actions = a.on_mouse(
             click(),
             Some(Target::Term {
