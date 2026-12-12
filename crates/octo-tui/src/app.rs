@@ -17,6 +17,7 @@ use ratatui::layout::Rect;
 use crate::keys;
 use crate::mirror::PaneMirror;
 use crate::split::{Dir, Side, Splits};
+use crate::theme::Theme;
 use crate::view::Target;
 
 /// How long transient status messages stay visible.
@@ -283,6 +284,8 @@ pub struct App {
     drag: Option<(usize, Rect)>,
     /// Mouse capture is on for the whole session.
     pub mouse: bool,
+    /// The colors the UI is drawn with.
+    pub theme: Theme,
 }
 
 impl App {
@@ -338,6 +341,7 @@ impl App {
             cwd,
             drag: None,
             mouse,
+            theme: Theme::default(),
         }
     }
 

@@ -1,0 +1,237 @@
+//! The colors of the UI chrome. Agent output is never themed.
+
+use ratatui::style::Color;
+
+/// One color per role. `text` and `base` are `Reset` in the default theme, so
+/// it follows the terminal's own colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Theme {
+    /// Background of the sidebar and overlays.
+    pub base: Color,
+    pub text: Color,
+    /// Secondary text.
+    pub muted: Color,
+    /// A workspace in the bar that isn't current.
+    pub tab: Color,
+    /// Sidebar edge and split dividers.
+    pub border: Color,
+    pub accent: Color,
+    /// Text on an `accent` or state-colored background.
+    pub on_accent: Color,
+    pub status_bg: Color,
+    /// The workspace bar and unfocused pane headers.
+    pub surface: Color,
+    /// The focused sidebar entry and the selected overlay row.
+    pub selection: Color,
+    pub surface_focused: Color,
+    pub starting: Color,
+    pub working: Color,
+    pub waiting: Color,
+    pub idle: Color,
+    /// Exited successfully, and added lines.
+    pub ok: Color,
+    /// Exited with an error, and removed lines.
+    pub error: Color,
+    pub warn: Color,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Theme {
+            base: Color::Reset,
+            text: Color::Reset,
+            muted: Color::DarkGray,
+            tab: Color::Gray,
+            border: Color::DarkGray,
+            accent: Color::Cyan,
+            on_accent: Color::Black,
+            status_bg: Color::Indexed(234),
+            surface: Color::Indexed(235),
+            selection: Color::Indexed(236),
+            surface_focused: Color::Indexed(240),
+            starting: Color::Blue,
+            working: Color::Yellow,
+            waiting: Color::Magenta,
+            idle: Color::DarkGray,
+            ok: Color::Green,
+            error: Color::Red,
+            warn: Color::Yellow,
+        }
+    }
+}
+
+type Preset = (&'static str, fn() -> Theme);
+
+/// Every theme by the name used to pick it.
+const PRESETS: [Preset; 5] = [
+    ("default", Theme::default),
+    ("catppuccin-mocha", Theme::catppuccin_mocha),
+    ("catppuccin-latte", Theme::catppuccin_latte),
+    ("tokyo-night", Theme::tokyo_night),
+    ("gruvbox-dark", Theme::gruvbox_dark),
+];
+
+const fn rgb(hex: u32) -> Color {
+    Color::from_u32(hex)
+}
+
+impl Theme {
+    /// The preset called `name`.
+    pub fn parse(name: &str) -> Result<Theme, String> {
+        match PRESETS.iter().find(|(n, _)| *n == name) {
+            Some((_, preset)) => Ok(preset()),
+            None => {
+                let names: Vec<&str> = PRESETS.iter().map(|(n, _)| *n).collect();
+                Err(format!(
+                    "unknown theme `{name}`; valid themes: {}",
+                    names.join(", ")
+                ))
+            }
+        }
+    }
+
+    fn catppuccin_mocha() -> Theme {
+        Theme {
+            base: rgb(0x1e1e2e),
+            text: rgb(0xcdd6f4),
+            muted: rgb(0x7f849c),
+            tab: rgb(0xa6adc8),
+            border: rgb(0x45475a),
+            accent: rgb(0x89b4fa),
+            on_accent: rgb(0x11111b),
+            status_bg: rgb(0x11111b),
+            surface: rgb(0x181825),
+            selection: rgb(0x313244),
+            surface_focused: rgb(0x45475a),
+            starting: rgb(0x94e2d5),
+            working: rgb(0xf9e2af),
+            waiting: rgb(0xcba6f7),
+            idle: rgb(0x6c7086),
+            ok: rgb(0xa6e3a1),
+            error: rgb(0xf38ba8),
+            warn: rgb(0xfab387),
+        }
+    }
+
+    fn catppuccin_latte() -> Theme {
+        Theme {
+            base: rgb(0xeff1f5),
+            text: rgb(0x4c4f69),
+            muted: rgb(0x7c7f93),
+            tab: rgb(0x5c5f77),
+            border: rgb(0xbcc0cc),
+            accent: rgb(0x1e66f5),
+            on_accent: rgb(0xeff1f5),
+            status_bg: rgb(0xdce0e8),
+            surface: rgb(0xe6e9ef),
+            selection: rgb(0xccd0da),
+            surface_focused: rgb(0xbcc0cc),
+            starting: rgb(0x179299),
+            working: rgb(0xdf8e1d),
+            waiting: rgb(0x8839ef),
+            idle: rgb(0x8c8fa1),
+            ok: rgb(0x40a02b),
+            error: rgb(0xd20f39),
+            warn: rgb(0xfe640b),
+        }
+    }
+
+    fn tokyo_night() -> Theme {
+        Theme {
+            base: rgb(0x1a1b26),
+            text: rgb(0xc0caf5),
+            muted: rgb(0x737aa2),
+            tab: rgb(0xa9b1d6),
+            border: rgb(0x414868),
+            accent: rgb(0x7aa2f7),
+            on_accent: rgb(0x16161e),
+            status_bg: rgb(0x101014),
+            surface: rgb(0x16161e),
+            selection: rgb(0x292e42),
+            surface_focused: rgb(0x3b4261),
+            starting: rgb(0x7dcfff),
+            working: rgb(0xe0af68),
+            waiting: rgb(0xbb9af7),
+            idle: rgb(0x565f89),
+            ok: rgb(0x9ece6a),
+            error: rgb(0xf7768e),
+            warn: rgb(0xff9e64),
+        }
+    }
+
+    fn gruvbox_dark() -> Theme {
+        Theme {
+            base: rgb(0x282828),
+            text: rgb(0xebdbb2),
+            muted: rgb(0x928374),
+            tab: rgb(0xa89984),
+            border: rgb(0x504945),
+            accent: rgb(0x8ec07c),
+            on_accent: rgb(0x1d2021),
+            status_bg: rgb(0x1d2021),
+            surface: rgb(0x32302f),
+            selection: rgb(0x3c3836),
+            surface_focused: rgb(0x504945),
+            starting: rgb(0x83a598),
+            working: rgb(0xfabd2f),
+            waiting: rgb(0xd3869b),
+            idle: rgb(0x7c6f64),
+            ok: rgb(0xb8bb26),
+            error: rgb(0xfb4934),
+            warn: rgb(0xfe8019),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn colors(t: Theme) -> [Color; 18] {
+        [
+            t.base,
+            t.text,
+            t.muted,
+            t.tab,
+            t.border,
+            t.accent,
+            t.on_accent,
+            t.status_bg,
+            t.surface,
+            t.selection,
+            t.surface_focused,
+            t.starting,
+            t.working,
+            t.waiting,
+            t.idle,
+            t.ok,
+            t.error,
+            t.warn,
+        ]
+    }
+
+    #[test]
+    fn every_preset_parses() {
+        for (name, preset) in PRESETS {
+            assert_eq!(Theme::parse(name), Ok(preset()), "{name}");
+        }
+    }
+
+    #[test]
+    fn unknown_name_lists_the_valid_ones() {
+        let err = Theme::parse("solarized").unwrap_err();
+        assert!(err.contains("solarized"));
+        for (name, _) in PRESETS {
+            assert!(err.contains(name), "missing {name}");
+        }
+    }
+
+    #[test]
+    fn non_default_presets_set_every_color() {
+        for (name, preset) in PRESETS.iter().filter(|(n, _)| *n != "default") {
+            let theme = preset();
+            assert!(!colors(theme).contains(&Color::Reset), "{name}");
+            assert_ne!(theme.text, theme.base, "{name}");
+        }
+    }
+}

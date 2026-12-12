@@ -223,6 +223,7 @@ prefix = "C-a"              # C-<char> or C-Space (default: C-b)
 notify_cmd = "notify-send"  # same values as OCTO_NOTIFY_CMD
 agent_hooks = true          # false is the same as OCTO_AGENT_HOOKS=off
 sidebar_order = "created"   # "created" (default) or "attention": waiting agents first
+theme = "tokyo-night"       # colors of octo's UI (default: "default")
 
 [[profile]]
 name = "claude"             # same name as a built-in: replaces it
@@ -244,15 +245,19 @@ command = ["aider"]
   goes to the selected one.
 - Prefix `S` toggles the sidebar between creation order and attention order
   (waiting agents first). `sidebar_order` sets the starting order.
+- `theme` is one of `default`, `catppuccin-mocha`, `catppuccin-latte` (light),
+  `tokyo-night` or `gruvbox-dark`. It colors octo's bars, sidebar, headers, menus
+  and diff view, not what the agents print. All but `default` need a truecolor
+  terminal; without one their colors are approximated or wrong.
 - Profiles are added to the built-ins. A request's own `env` wins over a profile's.
 - Precedence: `OCTO_NOTIFY_CMD` and `OCTO_AGENT_HOOKS` win over the file.
 - `C-[`, `C-m` and `C-i` are not valid prefixes (they are Esc, Enter and Tab).
 - An invalid file (bad TOML, unknown key, empty name or command, duplicate profile,
-  bad prefix) makes `octo` print the error and exit. `octo hook` and
+  bad prefix, unknown theme) makes `octo` print the error and exit. `octo hook` and
   `octo kill-server` ignore the file.
 - The file is read once at startup. The daemon uses the profiles, notifier and
   hooks setting it started with, so after changing them run `octo kill-server`
-  (the panes come back at the next start). A new `prefix` applies the next time you
-  attach.
+  (the panes come back at the next start). A new `prefix` or `theme` applies the next
+  time you attach.
 - If a saved pane's profile is no longer in the file, that pane isn't restored (the
   daemon logs it); the others are.

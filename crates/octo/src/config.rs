@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use octo_core::profile::{AgentHooks, AgentProfile, PromptMode};
-use octo_tui::{Prefix, SidebarOrder};
+use octo_tui::{Prefix, SidebarOrder, Theme};
 use serde::Deserialize;
 
 /// What the config file sets. Anything it leaves out keeps its default.
@@ -19,6 +19,8 @@ pub struct Config {
     pub mouse: bool,
     /// How the sidebar orders agents (default creation order).
     pub sidebar_order: SidebarOrder,
+    /// Colors of the UI chrome.
+    pub theme: Theme,
     /// Profiles to merge into the built-ins.
     pub profiles: Vec<AgentProfile>,
 }
@@ -31,6 +33,7 @@ impl Default for Config {
             agent_hooks: None,
             mouse: true,
             sidebar_order: SidebarOrder::default(),
+            theme: Theme::default(),
             profiles: Vec::new(),
         }
     }
@@ -50,6 +53,7 @@ struct RawConfig {
     agent_hooks: Option<bool>,
     mouse: Option<bool>,
     sidebar_order: Option<String>,
+    theme: Option<String>,
     #[serde(default, rename = "profile")]
     profiles: Vec<RawProfile>,
 }
@@ -114,6 +118,10 @@ fn parse(text: &str) -> Result<Config> {
             bail!("invalid sidebar_order `{other}`: expected \"created\" or \"attention\"")
         }
     };
+    let theme = match raw.theme {
+        Some(name) => Theme::parse(&name).map_err(anyhow::Error::msg)?,
+        None => Theme::default(),
+    };
     let mut names = HashSet::new();
     let mut profiles = Vec::with_capacity(raw.profiles.len());
     for p in raw.profiles {
@@ -146,6 +154,7 @@ fn parse(text: &str) -> Result<Config> {
         agent_hooks: raw.agent_hooks,
         mouse: raw.mouse.unwrap_or(true),
         sidebar_order,
+        theme,
         profiles,
     })
 }
@@ -221,6 +230,19 @@ mod tests {
     fn rejects_bad_sidebar_order() {
         let e = error("sidebar_order = \"alpha\"");
         assert!(e.contains("alpha") && e.contains("attention"), "{e}");
+    }
+
+    #[test]
+    fn parses_theme() {
+        assert_eq!(parse("").unwrap().theme, Theme::default());
+        let config = parse("theme = \"tokyo-night\"").unwrap();
+        assert_eq!(config.theme, Theme::parse("tokyo-night").unwrap());
+    }
+
+    #[test]
+    fn rejects_unknown_theme() {
+        let e = error("theme = \"solarized\"");
+        assert!(e.contains("solarized") && e.contains("tokyo-night"), "{e}");
     }
 
     #[test]

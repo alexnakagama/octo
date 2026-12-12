@@ -441,6 +441,7 @@ async fn attach(
         prefix: config.prefix,
         mouse: config.mouse,
         sidebar_order: config.sidebar_order,
+        theme: config.theme,
     };
     let exit = octo_tui::run(conn, welcome, opts).await?;
     match exit {

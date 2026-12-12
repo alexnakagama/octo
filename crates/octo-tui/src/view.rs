@@ -5,13 +5,14 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph};
 
 use crate::age::age_label;
 use crate::app::{
     App, DiffView, Mode, NavRow, Pending, PromptFor, SidebarOrder, SplitChoice, WORKSPACE_MENU,
 };
 use crate::split::{Dir, Divider, MIN_TILE};
+use crate::theme::Theme;
 use crate::widget::TermView;
 
 const SIDEBAR_WIDTH: u16 = 30;
@@ -184,7 +185,7 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
             .map(|(id, _)| Target::Workspace(id));
     }
     if let Some(sidebar) = areas.sidebar {
-        let inner = Block::default().borders(Borders::RIGHT).inner(sidebar);
+        let inner = sidebar_block().inner(sidebar);
         if let Some((id, _)) = sidebar_rows(app, inner)
             .into_iter()
             .find(|(_, r)| r.contains(pos))
@@ -219,14 +220,14 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
     None
 }
 
-fn state_glyph(state: AgentState, frame: usize) -> (&'static str, Color) {
+fn state_glyph(state: AgentState, frame: usize, theme: &Theme) -> (&'static str, Color) {
     match state {
-        AgentState::Starting => ("◌", Color::Blue),
-        AgentState::Working => (SPINNER[frame % SPINNER.len()], Color::Yellow),
-        AgentState::Waiting => ("●", Color::Magenta),
-        AgentState::Idle => ("○", Color::DarkGray),
-        AgentState::Exited { code: Some(0) } => ("✓", Color::Green),
-        AgentState::Exited { .. } => ("✗", Color::Red),
+        AgentState::Starting => ("◌", theme.starting),
+        AgentState::Working => (SPINNER[frame % SPINNER.len()], theme.working),
+        AgentState::Waiting => ("●", theme.waiting),
+        AgentState::Idle => ("○", theme.idle),
+        AgentState::Exited { code: Some(0) } => ("✓", theme.ok),
+        AgentState::Exited { .. } => ("✗", theme.error),
     }
 }
 
@@ -255,7 +256,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         draw_pane(f, app, id, header, term);
     }
     for d in divider_areas(app, areas.main) {
-        let style = Style::default().fg(Color::DarkGray);
+        let style = Style::default().fg(app.theme.border).bg(app.theme.base);
         let col = vec![Line::from("│"); usize::from(d.rect.height)];
         f.render_widget(Paragraph::new(col).style(style), d.rect);
     }
@@ -307,6 +308,19 @@ fn menu_area(app: &App, screen: Rect, workspace: WorkspaceId) -> Option<Rect> {
     Some(Rect::new(x, bar.y + 1, width, height).intersection(screen))
 }
 
+/// The frame every overlay is drawn in.
+fn overlay_block(theme: &Theme) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .style(Style::default().fg(theme.text).bg(theme.base))
+        .border_style(Style::default().fg(theme.accent))
+}
+
+/// The selected row of a menu.
+fn menu_highlight(theme: &Theme) -> Style {
+    Style::default().bg(theme.accent).fg(theme.on_accent).bold()
+}
+
 fn draw_workspace_menu(f: &mut Frame, app: &App, workspace: WorkspaceId, selected: usize) {
     let Some(area) = menu_area(app, f.area(), workspace) else {
         return;
@@ -316,8 +330,8 @@ fn draw_workspace_menu(f: &mut Frame, app: &App, workspace: WorkspaceId, selecte
         .map(|s| ListItem::new(format!(" {s}")))
         .collect();
     let list = List::new(items)
-        .block(Block::bordered().border_style(Style::default().fg(Color::Cyan)))
-        .highlight_style(Style::default().bg(Color::Cyan).fg(Color::Black).bold());
+        .block(overlay_block(&app.theme))
+        .highlight_style(menu_highlight(&app.theme));
     let mut state = ListState::default().with_selected(Some(selected));
     f.render_widget(Clear, area);
     f.render_stateful_widget(list, area, &mut state);
@@ -353,21 +367,20 @@ fn bar_entries(app: &App, bar: Rect) -> Vec<(WorkspaceId, Rect)> {
 }
 
 fn draw_bar(f: &mut Frame, app: &App, bar: Rect) {
-    f.render_widget(
-        Block::default().style(Style::default().bg(Color::Indexed(235))),
-        bar,
-    );
+    let theme = &app.theme;
+    let surface = Style::default().bg(theme.surface);
+    f.render_widget(Block::default().style(surface.fg(theme.text)), bar);
     for (id, rect) in bar_entries(app, bar) {
         let Some((i, ws)) = app.workspaces.iter().enumerate().find(|(_, w)| w.id == id) else {
             continue;
         };
         let (label, waiting) = bar_label(app, i + 1, ws);
         let style = if id == app.current {
-            Style::default().bg(Color::Cyan).fg(Color::Black).bold()
+            Style::default().bg(theme.accent).fg(theme.on_accent).bold()
         } else if waiting > 0 {
-            Style::default().bg(Color::Indexed(235)).fg(Color::Magenta)
+            surface.fg(theme.waiting)
         } else {
-            Style::default().bg(Color::Indexed(235)).fg(Color::Gray)
+            surface.fg(theme.tab)
         };
         f.render_widget(Paragraph::new(Span::styled(label, style)), rect);
     }
@@ -382,17 +395,29 @@ fn display_name(info: &PaneInfo) -> String {
     }
 }
 
+/// The sidebar's frame. Drawing and hit-testing share it: the title takes a row.
+fn sidebar_block() -> Block<'static> {
+    Block::default().borders(Borders::RIGHT).title_top("")
+}
+
 fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
-    let block = Block::default()
-        .borders(Borders::RIGHT)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .title(
-            Line::from(match app.sidebar_order {
-                SidebarOrder::Created => " octo ",
-                SidebarOrder::Attention => " octo · attention ",
-            })
-            .bold(),
-        );
+    let theme = &app.theme;
+    let title = match app.sidebar_order {
+        SidebarOrder::Created => " octo ",
+        SidebarOrder::Attention => " octo · attention ",
+    };
+    let mut block = sidebar_block()
+        .style(Style::default().fg(theme.text).bg(theme.base))
+        .border_style(Style::default().fg(theme.border))
+        .title(Line::from(title).bold());
+    let count = match app.panes.len() {
+        1 => "1 agent ".to_owned(),
+        n => format!("{n} agents "),
+    };
+    // One column of `area` is the border.
+    if title.chars().count() + count.len() < usize::from(area.width) {
+        block = block.title(Line::from(count).fg(theme.muted).right_aligned());
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -408,7 +433,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
         if focused == Some(id) {
             para = para.style(
                 Style::default()
-                    .bg(Color::Indexed(236))
+                    .bg(theme.selection)
                     .add_modifier(Modifier::BOLD),
             );
         }
@@ -426,7 +451,8 @@ fn sidebar_entry_height(app: &App, i: usize) -> u16 {
 }
 
 /// Where each visible sidebar entry is drawn inside `inner`. The one source for
-/// both drawing and hit-testing. Scrolls just enough to keep the focused entry visible.
+/// both drawing and hit-testing. A blank row separates entries when they all fit;
+/// otherwise it scrolls just enough to keep the focused entry visible.
 fn sidebar_rows(app: &App, inner: Rect) -> Vec<(PaneId, Rect)> {
     let order = app.sidebar_order();
     let idx: Vec<usize> = order
@@ -434,6 +460,9 @@ fn sidebar_rows(app: &App, inner: Rect) -> Vec<(PaneId, Rect)> {
         .filter_map(|id| app.panes.iter().position(|p| p.info.id == *id))
         .collect();
     let heights: Vec<u16> = idx.iter().map(|&i| sidebar_entry_height(app, i)).collect();
+    let needed =
+        heights.iter().map(|&h| usize::from(h)).sum::<usize>() + heights.len().saturating_sub(1);
+    let gap = u16::from(needed <= usize::from(inner.height));
     let mut start = 0;
     if let Some(sel) = app
         .focused()
@@ -458,47 +487,58 @@ fn sidebar_rows(app: &App, inner: Rect) -> Vec<(PaneId, Rect)> {
             app.panes[idx[k]].info.id,
             Rect::new(inner.x, y, inner.width, h),
         ));
-        y += h;
+        y = y.saturating_add(h + gap);
     }
     rows
 }
 
 fn sidebar_entry(app: &App, i: usize, n: usize, width: usize) -> Vec<Line<'static>> {
     let p = &app.panes[i];
-    let (glyph, color) = state_glyph(p.info.state, app.frame);
-    let label = p.info.state.label();
+    let muted = app.theme.muted;
+    let (glyph, color) = state_glyph(p.info.state, app.frame, &app.theme);
+    // The glyph says enough, except for the states that need the user.
+    let label = match p.info.state {
+        AgentState::Waiting | AgentState::Exited { .. } => p.info.state.label(),
+        _ => "",
+    };
     let name_width = width.saturating_sub(6 + label.len());
     let name = truncate(&display_name(&p.info), name_width);
     let mut pad = name_width.saturating_sub(name.chars().count());
-    let stats = p
+    let (added, removed) = p
         .info
         .changes
         .filter(|c| c.insertions > 0 || c.deletions > 0)
-        .map(|c| format!(" +{} −{}", c.insertions, c.deletions))
-        .filter(|s| s.chars().count() <= pad)
+        .map(|c| (format!(" +{}", c.insertions), format!(" −{}", c.deletions)))
+        .filter(|(a, r)| a.chars().count() + r.chars().count() <= pad)
         .unwrap_or_default();
-    pad -= stats.chars().count();
-    // A bar marks agents that are on screen in a split but not focused.
-    let marked = app.focused() != Some(p.info.id)
-        && app.splits.as_ref().is_some_and(|t| t.contains(p.info.id));
-    let mark = if marked {
-        Span::styled("▎", Style::default().fg(Color::Cyan))
-    } else {
-        Span::raw(" ")
-    };
+    pad -= added.chars().count() + removed.chars().count();
+    // A full bar marks the focused agent; a thin one, agents that are on screen
+    // in a split but not focused.
+    let focused = app.focused() == Some(p.info.id);
+    let accent = Style::default().fg(app.theme.accent);
+    let bar = focused.then(|| Span::styled("▌", accent));
+    let mark = bar.clone().unwrap_or_else(|| {
+        if app.splits.as_ref().is_some_and(|t| t.contains(p.info.id)) {
+            Span::styled("▎", accent)
+        } else {
+            Span::raw(" ")
+        }
+    });
     let mut lines = vec![Line::from(vec![
         mark,
-        Span::raw(format!("{n} ")).dark_gray(),
+        Span::raw(format!("{n} ")).fg(muted),
         Span::styled(format!("{glyph} "), Style::default().fg(color)),
         Span::raw(name),
-        Span::raw(stats).dark_gray(),
+        Span::raw(added).fg(app.theme.ok),
+        Span::raw(removed).fg(app.theme.error),
         Span::raw(" ".repeat(pad + 1)),
         Span::styled(label, Style::default().fg(color)),
     ])];
     if let Some(title) = &p.info.title {
-        lines.push(Line::from(
-            Span::raw(format!("     {}", truncate(title, width.saturating_sub(5)))).dark_gray(),
-        ));
+        lines.push(Line::from(vec![
+            bar.unwrap_or_else(|| Span::raw(" ")),
+            Span::raw(format!("    {}", truncate(title, width.saturating_sub(5)))).fg(muted),
+        ]));
     }
     lines
 }
@@ -507,6 +547,8 @@ fn draw_empty(f: &mut Frame, app: &App, main: Rect) {
     if matches!(app.mode, Mode::Spawn { .. }) {
         return; // The spawn menu says it all.
     }
+    let style = Style::default().fg(app.theme.text).bg(app.theme.base);
+    f.render_widget(Block::default().style(style), main);
     let msg = Paragraph::new(vec![
         Line::from("No agents running.").bold(),
         Line::from(""),
@@ -524,27 +566,28 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
     };
     let focused = app.focused() == Some(id);
 
-    let (glyph, color) = state_glyph(entry.info.state, app.frame);
+    let theme = &app.theme;
+    let (glyph, color) = state_glyph(entry.info.state, app.frame, theme);
     let mut spans = vec![
         Span::styled(format!(" {glyph} "), Style::default().fg(color)),
         Span::raw(display_name(&entry.info)).bold(),
-        Span::raw(" · ").dark_gray(),
+        Span::raw(" · ").fg(theme.muted),
         Span::styled(entry.info.state.label(), Style::default().fg(color)),
     ];
     if let AgentState::Exited { code } = entry.info.state {
         let code = code.map_or("signal".to_owned(), |c| c.to_string());
-        spans.push(Span::raw(format!(" ({code})")).dark_gray());
+        spans.push(Span::raw(format!(" ({code})")).fg(theme.muted));
     }
     if let Some(activity) = &entry.info.activity {
         let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
         let room = usize::from(header.width).saturating_sub(used + 3);
         if room > 0 {
             let color = if activity.kind == octo_protocol::ActivityKind::Permission {
-                Color::Magenta
+                theme.waiting
             } else {
-                Color::DarkGray
+                theme.muted
             };
-            spans.push(Span::raw(" · ").dark_gray());
+            spans.push(Span::raw(" · ").fg(theme.muted));
             spans.push(Span::styled(
                 truncate(&activity.text, room),
                 Style::default().fg(color),
@@ -552,21 +595,21 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
         }
     }
     if let Some(place) = entry.info.branch.as_ref().or(entry.info.cwd.as_ref()) {
-        spans.push(Span::raw(" · ").dark_gray());
-        spans.push(Span::raw(place.clone()).dark_gray());
+        spans.push(Span::raw(" · ").fg(theme.muted));
+        spans.push(Span::raw(place.clone()).fg(theme.muted));
     }
     let header_bg = if focused {
-        Color::Indexed(240)
+        theme.surface_focused
     } else {
-        Color::Indexed(235)
+        theme.surface
     };
     f.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(header_bg)),
+        Paragraph::new(Line::from(spans)).style(Style::default().fg(theme.text).bg(header_bg)),
         header,
     );
 
     if focused && let Some(diff) = &app.diff {
-        draw_diff(f, diff, term);
+        draw_diff(f, diff, theme, term);
         return;
     }
 
@@ -581,9 +624,13 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
     }
 }
 
-fn draw_diff(f: &mut Frame, diff: &DiffView, area: Rect) {
+fn draw_diff(f: &mut Frame, diff: &DiffView, theme: &Theme, area: Rect) {
+    let base = Style::default().fg(theme.text).bg(theme.base);
     if diff.lines.is_empty() {
-        f.render_widget(Paragraph::new("no changes").dark_gray(), area);
+        f.render_widget(
+            Paragraph::new("no changes").style(base.fg(theme.muted)),
+            area,
+        );
         return;
     }
     let lines: Vec<Line> = diff
@@ -593,9 +640,9 @@ fn draw_diff(f: &mut Frame, diff: &DiffView, area: Rect) {
         .take(usize::from(area.height))
         .map(|line| {
             let style = match line.as_bytes().first() {
-                Some(b'+') => Style::default().fg(Color::Green),
-                Some(b'-') => Style::default().fg(Color::Red),
-                _ if line.starts_with("@@") => Style::default().fg(Color::Cyan),
+                Some(b'+') => Style::default().fg(theme.ok),
+                Some(b'-') => Style::default().fg(theme.error),
+                _ if line.starts_with("@@") => Style::default().fg(theme.accent),
                 _ => Style::default(),
             };
             // File contents may hold tabs or escapes; never send them raw.
@@ -607,7 +654,7 @@ fn draw_diff(f: &mut Frame, diff: &DiffView, area: Rect) {
             Line::styled(text, style)
         })
         .collect();
-    f.render_widget(Paragraph::new(lines), area);
+    f.render_widget(Paragraph::new(lines).style(base), area);
 }
 
 /// The question the status line asks before a merge or discard.
@@ -642,14 +689,13 @@ fn confirm_prompt(app: &App, pending: Pending) -> String {
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
-    let key_style = Style::default().fg(Color::Cyan).bold();
+    let theme = &app.theme;
+    let key_style = Style::default().fg(theme.accent).bold();
+    let badge = |bg: Color| Style::default().bg(bg).fg(theme.on_accent).bold();
     let key = |k: &'static str| Span::styled(k, key_style);
     let mut spans: Vec<Span> = match app.mode {
         Mode::Prefix => vec![
-            Span::styled(
-                " PREFIX ",
-                Style::default().bg(Color::Cyan).fg(Color::Black).bold(),
-            ),
+            Span::styled(" PREFIX ", badge(theme.accent)),
             Span::raw(" press a key  "),
             key("esc"),
             Span::raw(" cancel"),
@@ -677,10 +723,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 (e.mirror.scroll_offset(), e.mirror.scrollback_len())
             });
             vec![
-                Span::styled(
-                    format!(" SCROLL +{offset}/{len} "),
-                    Style::default().bg(Color::Yellow).fg(Color::Black).bold(),
-                ),
+                Span::styled(format!(" SCROLL +{offset}/{len} "), badge(theme.warn)),
                 Span::raw(" "),
                 key("↑↓"),
                 Span::raw(" "),
@@ -701,7 +744,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                     } else {
                         " DIFF "
                     },
-                    Style::default().bg(Color::Yellow).fg(Color::Black).bold(),
+                    badge(theme.warn),
                 ),
                 Span::raw(" "),
                 key("↑↓"),
@@ -718,7 +761,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         }
         Mode::Confirm(pending) => vec![Span::styled(
             format!(" {} ", confirm_prompt(app, pending)),
-            Style::default().bg(Color::Yellow).fg(Color::Black).bold(),
+            badge(theme.warn),
         )],
         Mode::WorkspaceMenu { .. } => vec![
             Span::raw(" "),
@@ -742,13 +785,13 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 },
                 app.input
             ),
-            Style::default().bg(Color::Cyan).fg(Color::Black).bold(),
+            badge(theme.accent),
         )],
         Mode::Normal => vec![
             Span::raw(" "),
             Span::styled(app.prefix.to_string(), key_style),
             Span::raw(" commands"),
-            Span::raw(format!("  ·  {} agents", app.panes.len())).dark_gray(),
+            Span::raw(format!("  ·  {} agents", app.panes.len())).fg(theme.muted),
         ],
     };
     let waiting = app.waiting_count();
@@ -756,15 +799,16 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(
             format!(" {waiting} waiting "),
-            Style::default().bg(Color::Magenta).fg(Color::Black).bold(),
+            badge(theme.waiting),
         ));
     }
     if let Some(msg) = app.flash() {
         spans.push(Span::raw("  "));
-        spans.push(Span::raw(msg.to_owned()).yellow());
+        spans.push(Span::raw(msg.to_owned()).fg(theme.warn));
     }
     f.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Indexed(234))),
+        Paragraph::new(Line::from(spans))
+            .style(Style::default().fg(theme.text).bg(theme.status_bg)),
         area,
     );
 }
@@ -826,7 +870,7 @@ fn key_groups(review: bool) -> Vec<KeyGroup> {
 }
 
 /// One group as lines (title first), and the width they need.
-fn key_column((title, keys): KeyGroup) -> (Vec<Line<'static>>, u16) {
+fn key_column((title, keys): KeyGroup, theme: &Theme) -> (Vec<Line<'static>>, u16) {
     let key_width = keys
         .iter()
         .map(|(k, _)| k.chars().count())
@@ -837,7 +881,7 @@ fn key_column((title, keys): KeyGroup) -> (Vec<Line<'static>>, u16) {
         Line::from(vec![
             Span::styled(
                 format!("{k:<key_width$}"),
-                Style::default().fg(Color::Cyan).bold(),
+                Style::default().fg(theme.accent).bold(),
             ),
             Span::raw(format!(" {what}")),
         ])
@@ -858,7 +902,7 @@ fn draw_prefix_menu(f: &mut Frame, app: &App, status: Rect) {
     let (mut x, mut y, mut row_height, mut width) = (0u16, 0u16, 0u16, 0u16);
     let mut columns = Vec::new();
     for group in key_groups(review) {
-        let (lines, w) = key_column(group);
+        let (lines, w) = key_column(group, &app.theme);
         if x > 0 && x.saturating_add(w) > room {
             y = y.saturating_add(row_height + 1);
             (x, row_height) = (0, 0);
@@ -883,9 +927,7 @@ fn draw_prefix_menu(f: &mut Frame, app: &App, status: Rect) {
         screen.width,
         status.y - screen.y,
     ));
-    let block = Block::bordered()
-        .title(" commands ")
-        .border_style(Style::default().fg(Color::Cyan));
+    let block = overlay_block(&app.theme).title(" commands ");
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
@@ -921,22 +963,21 @@ fn draw_spawn_menu(f: &mut Frame, app: &App, selected: usize, worktree: bool) {
         .enumerate()
         .map(|(i, name)| {
             ListItem::new(Line::from(vec![
-                Span::raw(format!(" {} ", i + 1)).dark_gray(),
+                Span::raw(format!(" {} ", i + 1)).fg(app.theme.muted),
                 Span::raw(name.clone()),
             ]))
         })
         .collect();
     let list = List::new(items)
         .block(
-            Block::bordered()
+            overlay_block(&app.theme)
                 .title(" start an agent ")
                 .title_bottom(format!(
                     " [w] worktree: {} ",
                     if worktree { "on" } else { "off" }
-                ))
-                .border_style(Style::default().fg(Color::Cyan)),
+                )),
         )
-        .highlight_style(Style::default().bg(Color::Cyan).fg(Color::Black).bold());
+        .highlight_style(menu_highlight(&app.theme));
     let mut state = ListState::default().with_selected(Some(selected));
     f.render_widget(Clear, area);
     f.render_stateful_widget(list, area, &mut state);
@@ -974,7 +1015,7 @@ fn draw_split_menu(f: &mut Frame, app: &App, dir: Dir, selected: usize, worktree
                 }
             };
             ListItem::new(Line::from(vec![
-                Span::raw(format!(" {} ", i + 1)).dark_gray(),
+                Span::raw(format!(" {} ", i + 1)).fg(app.theme.muted),
                 Span::raw(label),
             ]))
         })
@@ -984,16 +1025,11 @@ fn draw_split_menu(f: &mut Frame, app: &App, dir: Dir, selected: usize, worktree
         Dir::Down => " split down ",
     };
     let list = List::new(items)
-        .block(
-            Block::bordered()
-                .title(title)
-                .title_bottom(format!(
-                    " [w] worktree: {} ",
-                    if worktree { "on" } else { "off" }
-                ))
-                .border_style(Style::default().fg(Color::Cyan)),
-        )
-        .highlight_style(Style::default().bg(Color::Cyan).fg(Color::Black).bold());
+        .block(overlay_block(&app.theme).title(title).title_bottom(format!(
+            " [w] worktree: {} ",
+            if worktree { "on" } else { "off" }
+        )))
+        .highlight_style(menu_highlight(&app.theme));
     let mut state = ListState::default().with_selected(Some(selected));
     f.render_widget(Clear, area);
     f.render_stateful_widget(list, area, &mut state);
@@ -1026,7 +1062,7 @@ fn draw_overview(f: &mut Frame, app: &App, selected: usize) {
         .iter()
         .filter_map(|id| app.panes.iter().find(|p| p.info.id == *id))
         .map(|p| {
-            let (glyph, color) = state_glyph(p.info.state, app.frame);
+            let (glyph, color) = state_glyph(p.info.state, app.frame, &app.theme);
             let label = p.info.state.label();
             let stats = p
                 .info
@@ -1049,17 +1085,13 @@ fn draw_overview(f: &mut Frame, app: &App, selected: usize) {
             };
             ListItem::new(Line::from(vec![
                 Span::styled(head, Style::default().fg(color)),
-                Span::raw(truncate(&last, rest)).dark_gray(),
+                Span::raw(truncate(&last, rest)).fg(app.theme.muted),
             ]))
         })
         .collect();
     let list = List::new(items)
-        .block(
-            Block::bordered()
-                .title(" overview ")
-                .border_style(Style::default().fg(Color::Cyan)),
-        )
-        .highlight_style(Style::default().bg(Color::Indexed(236)).bold());
+        .block(overlay_block(&app.theme).title(" overview "))
+        .highlight_style(Style::default().bg(app.theme.selection).bold());
     let mut state = ListState::default().with_selected(Some(selected));
     f.render_widget(Clear, area);
     f.render_stateful_widget(list, area, &mut state);
@@ -1076,9 +1108,7 @@ fn navigator_scroll(rows: &[NavRow], selected: NavRow, height: u16) -> (usize, u
 fn draw_navigator(f: &mut Frame, app: &App, selected: NavRow) {
     let rows = app.navigator_rows();
     let area = overview_area(f.area(), rows.len());
-    let block = Block::bordered()
-        .title(" go to ")
-        .border_style(Style::default().fg(Color::Cyan));
+    let block = overlay_block(&app.theme).title(" go to ");
     let inner = block.inner(area);
     let width = usize::from(inner.width);
 
@@ -1093,7 +1123,7 @@ fn draw_navigator(f: &mut Frame, app: &App, selected: NavRow) {
         .collect();
     let list = List::new(items)
         .block(block)
-        .highlight_style(Style::default().bg(Color::Indexed(236)).bold());
+        .highlight_style(Style::default().bg(app.theme.selection).bold());
     let (at, offset) = navigator_scroll(&rows, selected, inner.height);
     let mut state = ListState::default()
         .with_offset(offset)
@@ -1107,12 +1137,12 @@ fn navigator_workspace(app: &App, id: WorkspaceId) -> Line<'static> {
         return Line::default();
     };
     let (label, _) = bar_label(app, i + 1, ws);
-    let mut spans = vec![Span::raw(label).cyan().bold()];
+    let mut spans = vec![Span::raw(label).fg(app.theme.accent).bold()];
     if id == app.current {
-        spans.push(Span::raw("(current) ").dark_gray());
+        spans.push(Span::raw("(current) ").fg(app.theme.muted));
     }
     if !app.panes.iter().any(|p| p.info.workspace == id) {
-        spans.push(Span::raw("(empty)").dark_gray());
+        spans.push(Span::raw("(empty)").fg(app.theme.muted));
     }
     Line::from(spans)
 }
@@ -1121,7 +1151,7 @@ fn navigator_pane(app: &App, id: PaneId, width: usize) -> Line<'static> {
     let Some(p) = app.panes.iter().find(|p| p.info.id == id) else {
         return Line::default();
     };
-    let (glyph, color) = state_glyph(p.info.state, app.frame);
+    let (glyph, color) = state_glyph(p.info.state, app.frame, &app.theme);
     let name = format!("{:<20}", truncate(&display_name(&p.info), 20));
     let state = format!(" {:<9} ", p.info.state.label());
     // What tells panes of the same name apart: what it's doing, or its title.
@@ -1138,7 +1168,7 @@ fn navigator_pane(app: &App, id: PaneId, width: usize) -> Line<'static> {
         Span::styled(format!("    {glyph} "), Style::default().fg(color)),
         Span::raw(name),
         Span::styled(state, Style::default().fg(color)),
-        Span::raw(truncate(&detail, width.saturating_sub(used))).dark_gray(),
+        Span::raw(truncate(&detail, width.saturating_sub(used))).fg(app.theme.muted),
     ])
 }
 
@@ -1334,7 +1364,7 @@ mod tests {
     #[test]
     fn sidebar_shows_change_stats_only_when_they_fit() {
         assert!(render(&worktree_app(AgentState::Idle, 12)).contains("+12 −3"));
-        let huge = render(&worktree_app(AgentState::Idle, 4_000_000_000));
+        let huge = render(&worktree_app(AgentState::Waiting, 4_000_000_000));
         assert!(!huge.contains("+4000000000"));
         assert!(huge.contains("claude"));
     }
@@ -1465,6 +1495,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn default_theme_colors() {
+        let app = worktree_app(AgentState::Waiting, 1);
+        let mut term = Terminal::new(TestBackend::new(110, 10)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let style = |x: u16, y: u16| {
+            let cell = &term.backend().buffer()[(x, y)];
+            (cell.fg, cell.bg)
+        };
+        let header_bg = Color::Indexed(240);
+        assert_eq!(style(31, 0), (Color::Magenta, header_bg)); // glyph
+        assert_eq!(style(33, 0), (Color::Reset, header_bg)); // name
+        let row_bg = Color::Indexed(236);
+        assert_eq!(style(1, 1), (Color::DarkGray, row_bg)); // number
+        assert_eq!(style(3, 1), (Color::Magenta, row_bg)); // glyph
+        assert_eq!(style(5, 1), (Color::Reset, row_bg)); // name
+        let status_bg = Color::Indexed(234);
+        assert_eq!(style(0, 9), (Color::Reset, status_bg));
+        assert_eq!(style(1, 9), (Color::Cyan, status_bg)); // prefix key
+    }
+
+    #[test]
+    fn sidebar_words_only_the_states_that_need_the_user() {
+        let row = |state| {
+            let mut term = Terminal::new(TestBackend::new(110, 10)).unwrap();
+            term.draw(|f| draw(f, &worktree_app(state, 1))).unwrap();
+            row_text(&term, 1).chars().take(30).collect::<String>()
+        };
+        assert!(!row(AgentState::Idle).contains("idle"));
+        assert!(!row(AgentState::Working).contains("working"));
+        assert!(row(AgentState::Waiting).contains("waiting"));
+        assert!(row(AgentState::Exited { code: Some(1) }).contains("exited"));
+    }
+
+    #[test]
+    fn sidebar_colors_stats_and_bars_every_focused_line() {
+        let mut app = worktree_app(AgentState::Idle, 12);
+        app.panes[0].info.title = Some("fixing".into());
+        let mut term = Terminal::new(TestBackend::new(110, 10)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        for y in [1, 2] {
+            let cell = &term.backend().buffer()[(0, y)];
+            assert_eq!((cell.symbol(), cell.fg), ("▌", app.theme.accent));
+        }
+        let fg = |symbol: &str| {
+            let buf = term.backend().buffer();
+            let x = (0..30).find(|&x| buf[(x, 1)].symbol() == symbol);
+            buf[(x.expect(symbol), 1)].fg
+        };
+        assert_eq!(fg("+"), app.theme.ok);
+        assert_eq!(fg("−"), app.theme.error);
+    }
+
+    #[test]
+    fn sidebar_title_counts_agents() {
+        assert!(render(&many(2)).contains("2 agents"));
+        let mut app = many(2);
+        app.sidebar_order = SidebarOrder::Attention;
+        let mut term = Terminal::new(TestBackend::new(110, 10)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        assert!(row_text(&term, 0).contains("octo · attention"));
+        assert!(row_text(&term, 0).contains("2 agents"));
+    }
+
     /// An app with `n` idle panes named agent-1…
     fn many(n: u32) -> App {
         let panes = (1..=n)
@@ -1569,8 +1663,9 @@ mod tests {
             Some(Target::Workspace(WorkspaceId(2)))
         );
         assert_eq!(hit(&app, screen, 100, 0), None);
-        // Below the bar the sidebar starts on row 1.
-        assert_eq!(hit(&app, screen, 3, 1), Some(Target::Sidebar(PaneId(1))));
+        // Below the bar and the sidebar title, entries start on row 2.
+        assert_eq!(hit(&app, screen, 3, 1), None);
+        assert_eq!(hit(&app, screen, 3, 2), Some(Target::Sidebar(PaneId(1))));
         let target = hit(&app, screen, 10, 0);
         let ev = ratatui::crossterm::event::MouseEvent {
             kind: ratatui::crossterm::event::MouseEventKind::Down(
@@ -1618,9 +1713,11 @@ mod tests {
             .unwrap()
             .split(PaneId(1), crate::split::Dir::Right, PaneId(2));
         let screen = Rect::new(0, 0, 120, 20);
-        // Sidebar: 30 wide, first entry on row 0 (no title), second on row 1.
-        assert_eq!(hit(&app, screen, 3, 0), Some(Target::Sidebar(PaneId(1))));
-        assert_eq!(hit(&app, screen, 3, 1), Some(Target::Sidebar(PaneId(2))));
+        // Sidebar: 30 wide, title on row 0, entries on rows 1 and 3.
+        assert_eq!(hit(&app, screen, 3, 0), None);
+        assert_eq!(hit(&app, screen, 3, 1), Some(Target::Sidebar(PaneId(1))));
+        assert_eq!(hit(&app, screen, 3, 2), None);
+        assert_eq!(hit(&app, screen, 3, 3), Some(Target::Sidebar(PaneId(2))));
         assert_eq!(hit(&app, screen, 3, 5), None);
         // Main is x 30..120: tiles of 45 columns.
         assert_eq!(hit(&app, screen, 31, 0), Some(Target::Header(PaneId(1))));
@@ -1643,7 +1740,24 @@ mod tests {
         app.panes[0].info.title = Some("fixing".into());
         let screen = Rect::new(0, 0, 120, 20);
         assert_eq!(hit(&app, screen, 3, 1), Some(Target::Sidebar(PaneId(1))));
-        assert_eq!(hit(&app, screen, 3, 2), Some(Target::Sidebar(PaneId(2))));
+        assert_eq!(hit(&app, screen, 3, 2), Some(Target::Sidebar(PaneId(1))));
+        assert_eq!(hit(&app, screen, 3, 3), None);
+        assert_eq!(hit(&app, screen, 3, 4), Some(Target::Sidebar(PaneId(2))));
+    }
+
+    #[test]
+    fn hit_sidebar_rows_of_a_full_list_have_no_gaps() {
+        let app = many(5);
+        // Title, five entries, status line: no room for the four gaps.
+        let screen = Rect::new(0, 0, 120, 10);
+        for row in 1..=5 {
+            let pane = Some(Target::Sidebar(PaneId(u32::from(row))));
+            assert_eq!(hit(&app, screen, 3, row), pane);
+        }
+        // One row more, and five entries with four gaps fit exactly.
+        let screen = Rect::new(0, 0, 120, 11);
+        assert_eq!(hit(&app, screen, 3, 2), None);
+        assert_eq!(hit(&app, screen, 3, 9), Some(Target::Sidebar(PaneId(5))));
     }
 
     #[test]
@@ -1652,9 +1766,9 @@ mod tests {
         app.panes[2].info.state = octo_protocol::AgentState::Waiting;
         app.sidebar_order = SidebarOrder::Attention;
         let screen = Rect::new(0, 0, 120, 20);
-        assert_eq!(hit(&app, screen, 3, 0), Some(Target::Sidebar(PaneId(3))));
-        assert_eq!(hit(&app, screen, 3, 1), Some(Target::Sidebar(PaneId(1))));
-        assert_eq!(hit(&app, screen, 3, 2), Some(Target::Sidebar(PaneId(2))));
+        assert_eq!(hit(&app, screen, 3, 1), Some(Target::Sidebar(PaneId(3))));
+        assert_eq!(hit(&app, screen, 3, 3), Some(Target::Sidebar(PaneId(1))));
+        assert_eq!(hit(&app, screen, 3, 5), Some(Target::Sidebar(PaneId(2))));
         assert!(render(&app).contains("octo · attention"));
     }
 

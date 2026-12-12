@@ -7,12 +7,14 @@ mod keys;
 mod mirror;
 mod notify;
 mod split;
+mod theme;
 mod view;
 mod widget;
 
 pub use age::age_label;
 pub use app::{Prefix, SidebarOrder};
 pub use notify::NotifyStyle;
+pub use theme::Theme;
 
 use std::io::{self, Write};
 use std::time::Duration;
@@ -46,6 +48,8 @@ pub struct TuiOptions {
     pub mouse: bool,
     /// How the sidebar orders the agents at startup.
     pub sidebar_order: SidebarOrder,
+    /// Colors of the UI chrome.
+    pub theme: Theme,
 }
 
 /// Why the TUI stopped.
@@ -112,6 +116,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
 
     let mut app = App::new(welcome, opts.cwd, opts.prefix, opts.mouse);
     app.sidebar_order = opts.sidebar_order;
+    app.theme = opts.theme;
     let mut tick = tokio::time::interval(TICK);
     let exit = 'main: loop {
         let size = terminal.size()?;

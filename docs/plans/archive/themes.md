@@ -1,3 +1,4 @@
+Status: done 2026-12-11
 # Themes and sidebar polish
 **Goal:** Draw all UI chrome from one palette, pick it with `theme = "<name>"` in the config, and make the sidebar and menus easier to scan.   **ADR:** to write (0019); config rules come from `docs/decisions/0009-config-file.md`
 ## Decisions
