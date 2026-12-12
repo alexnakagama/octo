@@ -1,3 +1,4 @@
+Status: done 2026-12-11
 # Welcome screen and dialogs
 **Goal:** Give the empty screen a logo and a built-in agent list, turn `y/n` status-line questions into centered dialogs, and fade the background behind centered overlays.
 **ADR:** builds on [0019](../../decisions/0019-themes.md) (color roles) and [0021](../../decisions/0021-ui-polish.md) (which left these parts unchanged)

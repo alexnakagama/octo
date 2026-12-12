@@ -17,7 +17,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0016](decisions/0016-activity-detail.md) (activity detail),
 [0018](decisions/0018-manual-splits.md) (manual splits),
 [0019](decisions/0019-themes.md) (themes),
-[0020](decisions/0020-theme-picker.md) (theme picker).
+[0020](decisions/0020-theme-picker.md) (theme picker),
+[0023](decisions/0023-welcome-and-dialogs.md) (welcome screen and dialogs).
 
 ## Processes
 

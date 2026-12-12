@@ -394,6 +394,11 @@ impl App {
             .filter(|p| p.info.workspace == self.current)
     }
 
+    /// Whether the current workspace has no panes.
+    pub fn workspace_empty(&self) -> bool {
+        self.current_panes().next().is_none()
+    }
+
     /// The panes of the current workspace in the order the sidebar shows them.
     pub fn sidebar_order(&self) -> Vec<PaneId> {
         let mut ids: Vec<PaneId> = self.current_panes().map(|p| p.info.id).collect();
@@ -1744,6 +1749,10 @@ impl App {
             self.mode = Mode::Prefix;
             return Vec::new();
         }
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() && self.workspace_empty() {
+            self.open_spawn();
+            return Vec::new();
+        }
         let Some(entry) = self.focused_entry() else {
             return Vec::new();
         };
@@ -1761,6 +1770,18 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Opens the agent list, or says why there is none.
+    fn open_spawn(&mut self) {
+        if self.profiles.is_empty() {
+            self.set_flash("the server offers no agent profiles");
+        } else {
+            self.mode = Mode::Spawn {
+                selected: 0,
+                worktree: false,
+            };
+        }
+    }
+
     fn on_key_prefix(&mut self, key: KeyEvent) -> Vec<Action> {
         if self.prefix.matches(&key) {
             // Prefix twice sends the prefix key itself.
@@ -1771,16 +1792,7 @@ impl App {
                 .unwrap_or_default();
         }
         match key.code {
-            KeyCode::Char('c') => {
-                if self.profiles.is_empty() {
-                    self.set_flash("the server offers no agent profiles");
-                } else {
-                    self.mode = Mode::Spawn {
-                        selected: 0,
-                        worktree: false,
-                    };
-                }
-            }
+            KeyCode::Char('c') => self.open_spawn(),
             KeyCode::Char('|') => self.open_split_pick(Dir::Right),
             KeyCode::Char('-') => self.open_split_pick(Dir::Down),
             KeyCode::Char('0') => self.unsplit(),
@@ -2478,6 +2490,28 @@ mod tests {
         assert_eq!(req.cwd.as_deref(), Some("/repo"));
         assert!(!req.worktree);
         assert_eq!(a.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn welcome_enter_opens_the_agent_list() {
+        let spawn = Mode::Spawn {
+            selected: 0,
+            worktree: false,
+        };
+        let mut a = app(vec![]);
+        a.on_key(press(KeyCode::Esc));
+        assert_eq!(a.mode, Mode::Normal);
+        assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+        assert_eq!(a.mode, spawn);
+
+        // An empty workspace next to one with a pane.
+        let mut a = app(vec![in_ws(1, 1, AgentState::Idle)]);
+        a.on_key(press(KeyCode::Enter));
+        assert_eq!(a.mode, Mode::Normal);
+        a.workspaces.push(ws(2, "other"));
+        a.switch_workspace(WorkspaceId(2));
+        assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+        assert_eq!(a.mode, spawn);
     }
 
     #[test]

@@ -2,10 +2,13 @@
 
 use octo_protocol::{AgentState, PaneId, PaneInfo, Size, WorkspaceId};
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph,
+};
 
 use crate::age::age_label;
 use crate::app::{
@@ -19,6 +22,22 @@ const SIDEBAR_WIDTH: u16 = 30;
 /// Below this total width the sidebar is hidden to leave room for the pane.
 const MIN_WIDTH_FOR_SIDEBAR: u16 = SIDEBAR_WIDTH + 40;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// The octopus and name on the welcome screen.
+const LOGO: [&str; 9] = [
+    r"         .-----.",
+    r"       .'       '.",
+    r"      /  o     o  \",
+    r"      |     u     |",
+    r"      '.         .'",
+    r"   .--' / /| |\ \ '--.",
+    r"  (  .-' / | | \ '-.  )",
+    r"   '-'  (_/   \_)  '-'",
+    r"         o c t o",
+];
+const TAGLINE: &str = "many arms, one terminal";
+/// The most columns a name or branch takes in the confirm dialog.
+const CONFIRM_WIDTH: usize = 48;
 
 pub struct Areas {
     /// The workspace bar, when there is more than one workspace.
@@ -337,8 +356,8 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Some(sidebar) = areas.sidebar {
         draw_sidebar(f, app, sidebar);
     }
-    if app.panes.is_empty() {
-        draw_empty(f, app, areas.main);
+    if app.workspace_empty() {
+        draw_welcome(f, app, areas.main);
     }
     let mut focused = None;
     for (id, header, term) in tile_areas(app, areas.main) {
@@ -362,11 +381,21 @@ pub fn draw(f: &mut Frame, app: &App) {
             d.rect,
         );
     }
+    if fades_background(app) {
+        let above = Rect {
+            height: areas.status.y.saturating_sub(f.area().y),
+            ..f.area()
+        };
+        fade(f.buffer_mut(), above, &theme);
+    }
     draw_status(f, app, areas.status);
     if app.mode == Mode::Prefix {
         draw_prefix_menu(f, app, areas.status);
     }
-    if let Mode::Spawn { selected, worktree } = app.mode {
+    if let Mode::Spawn { selected, worktree } = app.mode
+        && !app.workspace_empty()
+    {
+        // On the welcome screen the list is built in.
         draw_spawn_menu(f, app, selected, worktree);
     }
     if let Mode::SplitPick {
@@ -388,6 +417,36 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
     if let Mode::ThemePick { selected } = app.mode {
         draw_theme_menu(f, app, selected);
+    }
+    if let Mode::Confirm(pending) = app.mode {
+        draw_confirm(f, app, pending);
+    }
+}
+
+/// Whether a centered overlay is up. Menus that sit beside what they act on
+/// don't count, and the theme preview needs true colors.
+fn fades_background(app: &App) -> bool {
+    match app.mode {
+        // On the welcome screen the agent list is the screen itself.
+        Mode::Spawn { .. } => !app.workspace_empty(),
+        Mode::Confirm(_)
+        | Mode::SplitPick { .. }
+        | Mode::Overview { .. }
+        | Mode::Navigator { .. } => true,
+        _ => false,
+    }
+}
+
+/// Mutes the text in `area`. `DIM` is rendered inconsistently and the default
+/// theme's `Reset` colors can't be blended, so the foreground is replaced.
+fn fade(buf: &mut Buffer, area: Rect, theme: &Theme) {
+    let area = area.intersection(buf.area);
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buf[(x, y)];
+            cell.fg = theme.muted;
+            cell.modifier.remove(Modifier::BOLD);
+        }
     }
 }
 
@@ -669,21 +728,100 @@ fn sidebar_detail(app: &App, info: &PaneInfo, bar: Span<'static>, total: usize) 
     ])
 }
 
-fn draw_empty(f: &mut Frame, app: &App, main: Rect) {
-    if matches!(app.mode, Mode::Spawn { .. }) {
-        return; // The spawn menu says it all.
-    }
-    let style = Style::default().fg(app.theme().text).bg(app.theme().base);
+/// What an empty workspace shows: the logo, then either the agent list or how
+/// to open it. When rows run out the logo goes first, then the tagline.
+fn draw_welcome(f: &mut Frame, app: &App, main: Rect) {
+    let theme = app.theme();
+    let style = Style::default().fg(theme.text).bg(theme.base);
     f.render_widget(Block::default().style(style), main);
-    let msg = Paragraph::new(vec![
-        Line::from("No agents running.").bold(),
-        Line::from(""),
-        Line::from(format!("Press {} then c to start one.", app.prefix)),
-    ])
-    .centered();
-    let y = main.y + main.height / 2;
-    let area = Rect::new(main.x, y.saturating_sub(1), main.width, 3).intersection(main);
-    f.render_widget(msg, area);
+
+    let muted = |s: String| Line::from(s).fg(theme.muted);
+    let no_profiles = || Line::from("The server offers no agent profiles.");
+    // The body is a heading, the agent list (if open) and a footer.
+    let (head, items, selected, footer) = match app.mode {
+        Mode::Spawn { selected, worktree } if !app.profiles.is_empty() => (
+            Line::from("start an agent").bold(),
+            spawn_items(app),
+            selected,
+            vec![
+                muted(format!("worktree: {}", if worktree { "on" } else { "off" })),
+                muted("enter start  w worktree  esc close".into()),
+            ],
+        ),
+        _ if app.profiles.is_empty() => (no_profiles(), Vec::new(), 0, Vec::new()),
+        _ => (
+            Line::from("press enter to start an agent").bold(),
+            Vec::new(),
+            0,
+            vec![muted(format!(
+                "{p} c new agent  {p} d detach",
+                p = app.prefix
+            ))],
+        ),
+    };
+
+    let rows = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    let list = rows(items.len());
+    // A blank line sets the footer apart.
+    let gap = u16::from(!footer.is_empty());
+    let body = list.saturating_add(1 + gap + rows(footer.len()));
+    let logo_width = rows(LOGO.iter().map(|l| width(l)).max().unwrap_or(0));
+    let logo_rows = rows(LOGO.len()) + 1;
+    let tagline_rows = 2;
+    let tagline = body.saturating_add(tagline_rows) <= main.height;
+    let logo = tagline
+        && logo_width <= main.width
+        && body.saturating_add(tagline_rows + logo_rows) <= main.height;
+    let total = body
+        .saturating_add(if tagline { tagline_rows } else { 0 })
+        .saturating_add(if logo { logo_rows } else { 0 });
+
+    let mut y = main.y + main.height.saturating_sub(total) / 2;
+    let line = |f: &mut Frame, y: u16, line: Line| {
+        let area = Rect::new(main.x, y, main.width, 1).intersection(main);
+        f.render_widget(Paragraph::new(line).centered(), area);
+    };
+    if logo {
+        // Centered as one block: the lines differ in length.
+        let x = main.x + (main.width - logo_width) / 2;
+        let area = Rect::new(x, y, logo_width, rows(LOGO.len())).intersection(main);
+        let art: Vec<Line> = LOGO.iter().map(|&l| Line::from(l)).collect();
+        f.render_widget(Paragraph::new(art).fg(theme.accent), area);
+        y += logo_rows;
+    }
+    if tagline {
+        line(f, y, muted(TAGLINE.into()));
+        y += tagline_rows;
+    }
+
+    // On a tiny screen the list keeps its rows before the heading and footer.
+    let spare = main.height.saturating_sub(list);
+    if spare > 0 || list == 0 {
+        line(f, y, head);
+        y += 1;
+    }
+    if list > 0 {
+        let column = rows(app.profiles.iter().map(|p| width(p)).max().unwrap_or(0))
+            .saturating_add(6)
+            .max(20)
+            .min(main.width);
+        let footer_rows = rows(footer.len()).min(spare.saturating_sub(1));
+        let height = list.min(main.bottom().saturating_sub(y + footer_rows));
+        let x = main.x + (main.width - column) / 2;
+        let area = Rect::new(x, y, column, height).intersection(main);
+        let mut state = ListState::default().with_selected(Some(selected));
+        let widget = List::new(items).highlight_style(menu_highlight(&theme));
+        f.render_stateful_widget(widget, area, &mut state);
+        y += height;
+    }
+    // The gap is the first thing to give when the footer is squeezed.
+    if main.bottom().saturating_sub(y) > rows(footer.len()) {
+        y += gap;
+    }
+    for text in footer {
+        line(f, y, text);
+        y = y.saturating_add(1);
+    }
 }
 
 fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
@@ -827,39 +965,153 @@ fn draw_diff(f: &mut Frame, diff: &DiffView, theme: &Theme, area: Rect) {
     f.render_widget(Paragraph::new(lines).style(base), area);
 }
 
-/// The question the status line asks before a merge or discard.
-fn confirm_prompt(app: &App, pending: Pending) -> String {
+/// What the confirm dialog says about a pending action.
+struct ConfirmText {
+    title: &'static str,
+    /// What it affects, then what happens.
+    lines: Vec<String>,
+    /// What `y` does.
+    verb: &'static str,
+    color: Color,
+}
+
+fn confirm_text(app: &App, pending: Pending) -> ConfirmText {
+    let theme = app.theme();
     let info = app
         .panes
         .iter()
         .map(|p| &p.info)
         .find(|i| Some(i.id) == pending.pane());
+    let name = info.map_or_else(|| "this agent".to_owned(), display_name);
     let branch = info
         .and_then(|i| i.branch.as_deref())
         .unwrap_or("this worktree");
-    let warning = match info {
-        Some(i) if i.state == AgentState::Working => "agent is working: ",
-        _ => "",
-    };
-    match pending {
-        Pending::Merge(_) => format!("{warning}merge {branch} into its base branch? y/n"),
-        Pending::Discard(_) => {
-            format!("{warning}discard {branch} (deletes uncommitted work)? y/n")
-        }
-        Pending::ClosePane(_) => {
-            let name = info.map_or("this agent", |i| i.name.as_str());
-            format!("{warning}close {name}? y/n")
-        }
+    let stats = info
+        .and_then(|i| i.changes)
+        .map(|c| format!("  +{} −{}", c.insertions, c.deletions))
+        .unwrap_or_default();
+    // The branch is cut from the front, so that its end and the stats show.
+    let branch_line = format!(
+        "{}{stats}",
+        truncate_start(branch, CONFIRM_WIDTH.saturating_sub(width(&stats)))
+    );
+    let (title, mut lines, verb, color) = match pending {
+        Pending::Merge(_) => (
+            "merge branch",
+            vec![
+                branch_line,
+                "Squash-merged into its base branch;".to_owned(),
+                "then the agent is closed.".to_owned(),
+            ],
+            "merge",
+            theme.accent,
+        ),
+        Pending::Discard(_) => (
+            "discard worktree",
+            vec![
+                branch_line,
+                "Deletes the branch and any".to_owned(),
+                "uncommitted work.".to_owned(),
+            ],
+            "discard",
+            theme.error,
+        ),
+        Pending::ClosePane(_) => (
+            "close agent",
+            vec![
+                truncate(&name, CONFIRM_WIDTH),
+                "The agent is stopped.".to_owned(),
+            ],
+            "close",
+            theme.warn,
+        ),
         Pending::CloseWorkspace(id) => {
             let name = app
                 .workspaces
                 .iter()
                 .find(|w| w.id == id)
                 .map_or("this workspace", |w| w.name.as_str());
-            format!("close workspace {name} and kill its agents? y/n")
+            (
+                "close workspace",
+                vec![
+                    truncate(name, CONFIRM_WIDTH),
+                    "Its agents are killed.".to_owned(),
+                ],
+                "close",
+                theme.error,
+            )
         }
-        Pending::Quit => "quit octo and stop every agent? y/n".to_owned(),
+        Pending::Quit => (
+            "quit octo",
+            vec!["Every agent is stopped.".to_owned()],
+            "quit",
+            theme.error,
+        ),
+    };
+    if info.is_some_and(|i| i.state == AgentState::Working) {
+        lines.insert(0, "The agent is working.".to_owned());
     }
+    ConfirmText {
+        title,
+        lines,
+        verb,
+        color,
+    }
+}
+
+/// `y <verb>  esc cancel`, for the dialog and the status line.
+fn confirm_keys(app: &App, verb: &'static str) -> Vec<Span<'static>> {
+    let key = Style::default().fg(app.theme().accent).bold();
+    vec![
+        Span::styled("y", key),
+        Span::raw(format!(" {verb}  ")),
+        Span::styled("esc", key),
+        Span::raw(" cancel"),
+    ]
+}
+
+fn draw_confirm(f: &mut Frame, app: &App, pending: Pending) {
+    let text = confirm_text(app, pending);
+    // Above the status line, which names the keys even if this is cut short.
+    let mut screen = f.area();
+    screen.height = screen.height.saturating_sub(1);
+
+    let rows = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    let keys = Line::from(confirm_keys(app, text.verb));
+    let content = text
+        .lines
+        .iter()
+        .map(|l| width(l))
+        .max()
+        .unwrap_or(0)
+        .max(keys.width());
+    // A border and a space on each side.
+    let columns = rows(content).saturating_add(4).min(screen.width);
+    let height = rows(text.lines.len()).saturating_add(4).min(screen.height);
+    let area = Rect::new(
+        screen.x + (screen.width - columns) / 2,
+        screen.y + (screen.height - height) / 2,
+        columns,
+        height,
+    );
+    let theme = app.theme();
+    let block = overlay_block(&theme)
+        .border_style(Style::default().fg(text.color))
+        .title(format!(" {} ", text.title))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+
+    // The keys keep the last row; the blank line above them gives first.
+    let body = Rect {
+        height: inner.height.saturating_sub(1),
+        ..inner
+    };
+    let lines: Vec<Line> = text.lines.into_iter().map(Line::from).collect();
+    f.render_widget(Paragraph::new(lines), body);
+    let last = Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1);
+    f.render_widget(Paragraph::new(keys), last.intersection(inner));
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
@@ -933,10 +1185,11 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 Span::raw(" exit"),
             ]
         }
-        Mode::Confirm(pending) => vec![Span::styled(
-            format!(" {} ", confirm_prompt(app, pending)),
-            badge(theme.warn),
-        )],
+        Mode::Confirm(pending) => {
+            let mut spans = vec![Span::raw(" ")];
+            spans.extend(confirm_keys(app, confirm_text(app, pending).verb));
+            spans
+        }
         Mode::Menu { .. } => vec![
             Span::raw(" "),
             key("↑/↓"),
@@ -1200,6 +1453,21 @@ fn draw_theme_menu(f: &mut Frame, app: &App, selected: usize) {
     f.render_stateful_widget(List::new(items).block(block), area, &mut state);
 }
 
+/// The agent profiles as numbered menu rows.
+fn spawn_items(app: &App) -> Vec<ListItem<'static>> {
+    let muted = app.theme().muted;
+    app.profiles
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            ListItem::new(Line::from(vec![
+                Span::raw(format!(" {} ", i + 1)).fg(muted),
+                Span::raw(name.clone()),
+            ]))
+        })
+        .collect()
+}
+
 fn draw_spawn_menu(f: &mut Frame, app: &App, selected: usize, worktree: bool) {
     let height = u16::try_from(app.profiles.len())
         .unwrap_or(u16::MAX)
@@ -1214,18 +1482,7 @@ fn draw_spawn_menu(f: &mut Frame, app: &App, selected: usize, worktree: bool) {
     )
     .intersection(screen);
 
-    let items: Vec<ListItem> = app
-        .profiles
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            ListItem::new(Line::from(vec![
-                Span::raw(format!(" {} ", i + 1)).fg(app.theme().muted),
-                Span::raw(name.clone()),
-            ]))
-        })
-        .collect();
-    let list = List::new(items)
+    let list = List::new(spawn_items(app))
         .block(
             overlay_block(&app.theme())
                 .title(" start an agent ")
@@ -1569,6 +1826,96 @@ mod tests {
             .collect()
     }
 
+    /// An app with no panes, so the agent list is open.
+    fn welcome_app() -> App {
+        let mut app = many(0);
+        app.profiles = vec!["claude".into(), "codex".into(), "shell".into()];
+        app.mode = Mode::Spawn {
+            selected: 0,
+            worktree: false,
+        };
+        app
+    }
+
+    fn screen(app: &App, width: u16, height: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        (0..height).map(|y| row_text(&term, y) + "\n").collect()
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn welcome_lists_agents() {
+        assert!(LOGO.iter().all(|l| l.is_ascii()));
+        let mut app = welcome_app();
+        let text = screen(&app, 80, 24);
+        for part in [
+            LOGO[2],
+            TAGLINE,
+            "start an agent",
+            "1 claude",
+            "3 shell",
+            "worktree: off",
+            "esc close",
+        ] {
+            assert!(text.contains(part), "missing {part} in\n{text}");
+        }
+        assert!(!text.contains('╭'), "no popup:\n{text}");
+        press(&mut app, KeyCode::Char('w'));
+        assert!(screen(&app, 80, 24).contains("worktree: on"));
+        press(&mut app, KeyCode::Esc);
+        let text = screen(&app, 80, 24);
+        assert!(text.contains("press enter to start an agent"));
+        assert!(text.contains("c new agent"));
+        assert!(!text.contains("1 claude"));
+        app.profiles.clear();
+        assert!(screen(&app, 80, 24).contains("no agent profiles"));
+    }
+
+    #[test]
+    fn welcome_drops_the_logo_when_short() {
+        let app = welcome_app();
+        // One status row, so `main` is one shorter than the screen.
+        let text = screen(&app, 80, 10);
+        assert!(!text.contains(LOGO[2]), "{text}");
+        assert!(text.contains(TAGLINE));
+        assert!(text.contains("3 shell") && text.contains("esc close"));
+        let text = screen(&app, 80, 8);
+        assert!(!text.contains(TAGLINE), "{text}");
+        assert!(text.contains("3 shell") && text.contains("esc close"));
+    }
+
+    #[test]
+    fn welcome_fits_a_tiny_screen() {
+        let mut app = welcome_app();
+        for w in [1, 5, 12, 40] {
+            for h in 1..16 {
+                screen(&app, w, h);
+            }
+        }
+        // The selected agent stays in view.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        assert!(screen(&app, 30, 3).contains("3 shell"));
+    }
+
+    #[test]
+    fn welcome_shows_in_an_empty_workspace() {
+        let mut app = many(1);
+        app.profiles = vec!["claude".into()];
+        app.on_server(ServerMsg::WorkspaceAdded(octo_protocol::WorkspaceInfo {
+            id: WorkspaceId(2),
+            name: "two".into(),
+            cwd: None,
+        }));
+        assert!(!screen(&app, 110, 20).contains(TAGLINE));
+        app.switch_workspace(WorkspaceId(2));
+        assert!(screen(&app, 110, 20).contains(TAGLINE));
+    }
+
     fn command(app: &mut App, c: char) {
         app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
         app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
@@ -1839,19 +2186,112 @@ mod tests {
     }
 
     #[test]
-    fn status_line_asks_before_merging_or_discarding() {
+    fn confirm_asks_before_merging_or_discarding() {
         let mut app = worktree_app(AgentState::Idle, 1);
         command(&mut app, 'm');
-        let text = render(&app);
-        assert!(text.contains("merge octo/x into its base branch? y/n"));
-        assert!(!text.contains("agent is working"));
+        let text = screen(&app, 80, 24);
+        for part in [
+            "merge branch",
+            "octo/x  +1 −3",
+            "base branch",
+            "y merge  esc cancel",
+        ] {
+            assert!(text.contains(part), "missing {part} in\n{text}");
+        }
+        assert!(!text.contains("working."));
+        let status = text.lines().last().unwrap();
+        assert!(status.contains("y merge  esc cancel"), "{status}");
 
         let mut app = worktree_app(AgentState::Working, 1);
         command(&mut app, 'X');
-        assert!(
-            render(&app)
-                .contains("agent is working: discard octo/x (deletes uncommitted work)? y/n")
-        );
+        let text = screen(&app, 80, 24);
+        for part in [
+            "The agent is working.",
+            "discard worktree",
+            "uncommitted work",
+            "y discard",
+        ] {
+            assert!(text.contains(part), "missing {part} in\n{text}");
+        }
+    }
+
+    #[test]
+    fn confirm_colors_destructive_actions() {
+        let app = worktree_app(AgentState::Idle, 1);
+        let theme = app.theme();
+        let pane = PaneId(1);
+        for (pending, color) in [
+            (Pending::Merge(pane), theme.accent),
+            (Pending::ClosePane(pane), theme.warn),
+            (Pending::Discard(pane), theme.error),
+            (Pending::CloseWorkspace(WorkspaceId(1)), theme.error),
+            (Pending::Quit, theme.error),
+        ] {
+            let mut app = worktree_app(AgentState::Idle, 1);
+            app.mode = Mode::Confirm(pending);
+            let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            term.draw(|f| draw(f, &app)).unwrap();
+            let buf = term.backend().buffer();
+            let corner = buf.content().iter().find(|c| c.symbol() == "╭");
+            assert_eq!(corner.unwrap().fg, color, "{pending:?}");
+        }
+    }
+
+    #[test]
+    fn confirm_fits_a_tiny_screen() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        app.panes[0].info.branch = Some(format!("octo/{}-end", "long".repeat(30)));
+        app.mode = Mode::Confirm(Pending::Discard(PaneId(1)));
+        for w in [1, 4, 12, 40] {
+            for h in 1..12 {
+                screen(&app, w, h);
+            }
+        }
+        assert!(screen(&app, 80, 24).contains("-end  +1 −3"));
+        // The keys outlast the text above them.
+        assert!(screen(&app, 40, 5).contains("y discard"));
+    }
+
+    fn buffer(app: &App) -> Buffer {
+        let mut term = Terminal::new(TestBackend::new(110, 24)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        term.backend().buffer().clone()
+    }
+
+    #[test]
+    fn fade_mutes_panes_behind_a_dialog() {
+        let mut app = two_agent_app();
+        let muted = app.theme().muted;
+        let before = buffer(&app);
+        command(&mut app, 'q');
+        let after = buffer(&app);
+        // The sidebar and the pane are left of and above the dialog.
+        for y in 0..5 {
+            for x in 0..110 {
+                let (old, new) = (&before[(x, y)], &after[(x, y)]);
+                assert_eq!(new.symbol(), old.symbol(), "({x}, {y})");
+                assert_eq!(new.bg, old.bg, "({x}, {y})");
+                assert_eq!(new.fg, muted, "({x}, {y})");
+                assert!(!new.modifier.contains(Modifier::BOLD), "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn fade_skips_the_theme_picker_and_status_line() {
+        let mut app = two_agent_app();
+        let muted = app.theme().muted;
+        let before = buffer(&app);
+        command(&mut app, 't');
+        let after = buffer(&app);
+        for x in 0..30 {
+            assert_eq!(after[(x, 0)], before[(x, 0)]);
+        }
+
+        press(&mut app, KeyCode::Esc);
+        command(&mut app, 'q');
+        let after = buffer(&app);
+        assert!((0..110).any(|x| after[(x, 23)].fg != muted));
     }
 
     #[test]
