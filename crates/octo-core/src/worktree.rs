@@ -183,14 +183,14 @@ fn list(repo: &Path) -> Result<Vec<(PathBuf, Option<String>)>, WorktreeError> {
 }
 
 /// The branch checked out in `dir`, or `None` on a detached HEAD.
-fn current_branch(dir: &Path) -> Option<String> {
+pub(crate) fn current_branch(dir: &Path) -> Option<String> {
     git(dir, ["symbolic-ref", "--short", "-q", "HEAD"]).ok()
 }
 
 /// The commit to compare `tip` against: where it last met the base branch, so
 /// that what the base branch brought in doesn't count as the agent's work. Falls
 /// back to `wt.base` if that can't be told, or if the base branch was rewritten.
-fn current_base(wt: &Worktree, dir: &Path, tip: &str) -> String {
+pub(crate) fn current_base(wt: &Worktree, dir: &Path, tip: &str) -> String {
     let fork = || {
         let reference = format!("refs/heads/{}", wt.base_branch.as_ref()?);
         let fork = git(dir, ["merge-base", &reference, tip]).ok()?;
@@ -211,7 +211,7 @@ fn worktree_tip(wt: &Worktree) -> &'static str {
 }
 
 /// Also false if either commit doesn't exist.
-fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
+pub(crate) fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
     git(dir, ["merge-base", "--is-ancestor", ancestor, descendant]).is_ok()
 }
 
@@ -518,7 +518,7 @@ pub(crate) fn unmerged(dir: &Path) -> Result<Vec<String>, WorktreeError> {
     Ok(names.lines().map(str::to_string).collect())
 }
 
-fn refuse_unmerged(dir: &Path) -> Result<(), WorktreeError> {
+pub(crate) fn refuse_unmerged(dir: &Path) -> Result<(), WorktreeError> {
     let files = unmerged(dir)?;
     if files.is_empty() {
         return Ok(());
@@ -529,18 +529,18 @@ fn refuse_unmerged(dir: &Path) -> Result<(), WorktreeError> {
     )))
 }
 
-fn is_merging(dir: &Path) -> bool {
+pub(crate) fn is_merging(dir: &Path) -> bool {
     git(dir, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok()
 }
 
-fn commit_all(dir: &Path, message: &str) -> Result<(), WorktreeError> {
+pub(crate) fn commit_all(dir: &Path, message: &str) -> Result<(), WorktreeError> {
     git(dir, ["add", "--all"])?;
     git(dir, ["commit", "--quiet", "-m", message])?;
     Ok(())
 }
 
 /// No staged, modified or untracked files, whatever the user's config hides.
-fn is_clean(dir: &Path) -> Result<bool, WorktreeError> {
+pub(crate) fn is_clean(dir: &Path) -> Result<bool, WorktreeError> {
     Ok(git(dir, ["status", "--porcelain", "--untracked-files=normal"])?.is_empty())
 }
 
@@ -578,7 +578,7 @@ pub(crate) fn discard(wt: &Worktree) -> Result<(), WorktreeError> {
 }
 
 /// Runs git in `dir` and returns its trimmed stdout.
-fn git<I, S>(dir: &Path, args: I) -> Result<String, WorktreeError>
+pub(crate) fn git<I, S>(dir: &Path, args: I) -> Result<String, WorktreeError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -589,7 +589,7 @@ where
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
 }
 
-fn git_command(dir: &Path) -> Command {
+pub(crate) fn git_command(dir: &Path) -> Command {
     let mut command = Command::new("git");
     command.arg("-C").arg(dir);
     command

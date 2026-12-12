@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use octo_protocol::PullRequest;
 use serde::{Deserialize, Serialize};
 
 /// Bump on every incompatible change to the types below.
@@ -55,6 +56,9 @@ pub struct SavedPane {
     /// Index into [`Manifest::workspaces`].
     #[serde(default)]
     pub workspace: usize,
+    /// The pull request opened from the worktree.
+    #[serde(default)]
+    pub pr: Option<PullRequest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +159,11 @@ mod tests {
                 }),
                 agent_session: Some("session-1".into()),
                 workspace: 1,
+                pr: Some(PullRequest {
+                    number: 7,
+                    url: "https://github.com/o/r/pull/7".into(),
+                    branch: "octo/claude".into(),
+                }),
             }],
             workspaces: vec![
                 SavedWorkspace {
@@ -194,6 +203,18 @@ mod tests {
         assert_eq!(loaded.workspaces.len(), 1);
         assert_eq!(loaded.workspaces[0].name, "main");
         assert_eq!(loaded.panes[0].workspace, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn loads_a_pane_saved_before_pull_requests() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("m.json");
+        std::fs::write(
+            &path,
+            r#"{"version":2,"repos":[],"panes":[{"name":"a","profile":"shell","command":[],"cwd":null,"worktree":null,"agent_session":null,"workspace":0}]}"#,
+        )?;
+        assert_eq!(load(&path)?.panes[0].pr, None);
         Ok(())
     }
 

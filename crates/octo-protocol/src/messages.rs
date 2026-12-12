@@ -127,6 +127,15 @@ pub struct BaseStatus {
     pub conflicts: Vec<String>,
 }
 
+/// A GitHub pull request opened from a pane's worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequest {
+    pub number: u64,
+    pub url: String,
+    /// Name of the branch on the remote, which can differ from the local one.
+    pub branch: String,
+}
+
 /// Identifies a workspace (a named group of panes) for the lifetime of a daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct WorkspaceId(pub u32);
@@ -172,6 +181,8 @@ pub struct PaneInfo {
     pub changes: Option<DiffStat>,
     /// `None` until the server has measured it, or without a base branch.
     pub base: Option<BaseStatus>,
+    /// The pull request opened from the worktree, if any.
+    pub pr: Option<PullRequest>,
     /// The pane was brought back from a previous daemon's saved state.
     pub restored: bool,
     /// When `state` last changed, in Unix epoch milliseconds (see [`now_ms`](crate::now_ms)).
@@ -293,6 +304,13 @@ pub enum ClientMsg {
     /// Close the pane and delete its worktree and branch, with any changes.
     Discard {
         pane: PaneId,
+    },
+    /// Push a pane's worktree and open a pull request titled `title`, or with
+    /// `None` push to the one it already has. The reply is
+    /// [`ServerMsg::Notice`] or [`ServerMsg::Error`].
+    OpenPr {
+        pane: PaneId,
+        title: Option<String>,
     },
     /// Block until the pane reaches one of the `until` states; the reply is
     /// [`ServerMsg::Waited`]. With `change`, the pane must first leave the

@@ -13,7 +13,7 @@ pub use frame::{FrameError, MAX_FRAME_LEN, read_msg, write_msg};
 pub use messages::*;
 
 /// Bump on every incompatible change to the messages below.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// The current wall-clock time in Unix epoch milliseconds, or 0 if the clock
 /// is before the epoch.

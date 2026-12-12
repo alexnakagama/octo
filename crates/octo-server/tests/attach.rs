@@ -462,6 +462,82 @@ async fn worktree_conflict_is_resolved_after_an_update() {
     );
 }
 
+/// A push that hangs and then fails, so that `gh` is never run.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_pr_does_not_block_later_requests() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, socket) = start_server().await;
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare"]);
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    git(repo.path(), &["config", "user.name", "octo"]);
+    git(repo.path(), &["config", "user.email", "octo@localhost"]);
+    git(repo.path(), &["config", "commit.gpgsign", "false"]);
+    git(
+        repo.path(),
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+    );
+    let url = remote.path().to_str().unwrap();
+    git(repo.path(), &["remote", "add", "origin", url]);
+    // Overrides any global `core.hooksPath`.
+    let hooks = repo.path().join(".git/hooks");
+    git(
+        repo.path(),
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("pre-push");
+    std::fs::write(&hook, "#!/bin/sh\nsleep 2\necho slow-hook >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+    let spawn = ClientMsg::Spawn(SpawnRequest {
+        command: vec![
+            "sh".into(),
+            "-c".into(),
+            "echo work > new.txt; sleep 30".into(),
+        ],
+        cwd: Some(repo.path().to_str().unwrap().to_owned()),
+        worktree: true,
+        ..SpawnRequest::profile("test")
+    });
+    attach.send(&spawn).await.unwrap();
+    let msgs = recv_until(
+        &mut attach,
+        |m| matches!(m, ServerMsg::PaneUpdated(i) if i.changes.is_some_and(|c| c.files == 1)),
+    )
+    .await;
+    let Some(ServerMsg::PaneUpdated(info)) = msgs.last() else {
+        unreachable!()
+    };
+
+    let open = ClientMsg::OpenPr {
+        pane: info.id,
+        title: Some("work".into()),
+    };
+    attach.send(&open).await.unwrap();
+    let create = ClientMsg::CreateWorkspace {
+        name: None,
+        cwd: None,
+    };
+    attach.send(&create).await.unwrap();
+
+    let failed =
+        |m: &ServerMsg| matches!(m, ServerMsg::Error { message } if message.contains("slow-hook"));
+    let msgs = recv_until(&mut attach, |m| {
+        matches!(m, ServerMsg::WorkspaceCreated { .. })
+    })
+    .await;
+    assert!(!msgs.iter().any(failed), "answered in order: {msgs:?}");
+    recv_until(&mut attach, failed).await;
+
+    // A control connection gets the same reply.
+    let reply = control(&socket).await.request(&open).await.unwrap();
+    assert!(failed(&reply), "{reply:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rejects_protocol_mismatch_and_shuts_down() {
     let (_dir, socket) = start_server().await;

@@ -21,7 +21,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0023](decisions/0023-welcome-and-dialogs.md) (welcome screen and dialogs),
 [0024](decisions/0024-review-comments.md) (review comments),
 [0025](decisions/0025-update-from-base.md) (update from base),
-[0026](decisions/0026-overview-cards.md) (overview cards).
+[0026](decisions/0026-overview-cards.md) (overview cards),
+[0027](decisions/0027-open-pr.md) (pull requests).
 
 ## Processes
 
@@ -55,7 +56,7 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 | Crate           | Owns                                                        | Entry points |
 |-----------------|-------------------------------------------------------------|--------------|
 | `octo-protocol` | `ClientMsg`/`ServerMsg`, framing, `PROTOCOL_VERSION`, paths | `src/messages.rs`, `src/frame.rs` |
-| `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state, git worktrees (diff, merge, update, discard), the saved-panes file, workspaces | `src/engine.rs`, `src/pane.rs`, `src/worktree.rs`, `src/manifest.rs` |
+| `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state, git worktrees (diff, merge, update, discard, pull requests), the saved-panes file, workspaces | `src/engine.rs`, `src/pane.rs`, `src/worktree.rs`, `src/pr.rs`, `src/manifest.rs` |
 | `octo-server`   | Socket listener, one task per connection, resync, periodic tasks | `src/lib.rs` (`run`), `src/connection.rs` |
 | `octo-client`   | Connect + handshake, autostart, typed send/recv             | `src/lib.rs` |
 | `octo-tui`      | `App` state (pure), layout/drawing, diff view, key encoding, mirrors | `src/app.rs`, `src/view.rs`, `src/lib.rs` (`run`) |
@@ -127,7 +128,9 @@ answer with a `Notice` or an `Error`
 `MergeConflict` or `UpdateConflict` instead: only an update leaves it in the worktree
 ([ADR 0025](decisions/0025-update-from-base.md)). Comments on the diff, and the prompt
 about conflicts, are composed in the client and sent to the agent as ordinary `Input`
-([ADR 0024](decisions/0024-review-comments.md)).
+([ADR 0024](decisions/0024-review-comments.md)). `OpenPr` pushes with `git` and opens
+the PR with `gh`; it can take minutes, so its `Notice` or `Error` arrives after the
+replies to later requests ([ADR 0027](decisions/0027-open-pr.md)).
 
 **Scripting.** `octo wait` sends `Wait` on a Control connection. The server subscribes
 to engine events before reading the pane's state, then answers `Waited` when the
@@ -144,7 +147,8 @@ running until the state matches or the pane goes away
   measures worktree changes on a blocking thread; one task that saves the panes;
   unless notifications are off, one task that watches for panes to notify about, plus
   a short-lived task per notifier process. A resumed pane also gets a thread that
-  watches it for 2 s, to start it fresh if resuming fails.
+  watches it for 2 s, to start it fresh if resuming fails. Each `OpenPr` gets a thread
+  of its own, which shutdown doesn't wait for.
 - Client: one input thread (crossterm `read`), one server-reader task, and the main
   `select!` loop.
 
@@ -166,6 +170,8 @@ running until the state matches or the pane goes away
   ([ADR 0006](decisions/0006-review-and-merge.md)).
 - Updating is manual, uses the local base branch (no fetch) and has no abort key
   ([ADR 0025](decisions/0025-update-from-base.md)).
+- Pull requests need `gh`, don't work from forks, and aren't tracked after they're
+  opened ([ADR 0027](decisions/0027-open-pr.md)).
 - The diff view is a snapshot; `R` fetches it again.
 - Unsent review comments are lost on detach
   ([ADR 0024](decisions/0024-review-comments.md)).

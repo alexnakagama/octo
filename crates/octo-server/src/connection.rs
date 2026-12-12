@@ -12,7 +12,7 @@ use octo_protocol::{
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::wait::{Outcome, Waiter};
 
@@ -55,6 +55,19 @@ pub(crate) async fn serve(
                         until,
                         change,
                     } => wait(&engine, pane, until, change).await,
+                    ClientMsg::OpenPr { pane, title } => {
+                        let (tx, rx) = oneshot::channel();
+                        let started = open_pr(&engine, pane, title, |reply| {
+                            // Fails only if this connection is gone.
+                            let _ = tx.send(reply);
+                        });
+                        match started {
+                            Ok(()) => rx.await.unwrap_or_else(|_| ServerMsg::Error {
+                                message: "opening the pull request failed".to_owned(),
+                            }),
+                            Err(e) => no_thread(&e),
+                        }
+                    }
                     msg => handle(&engine, msg, &shutdown),
                 };
                 write_msg(&mut wr, &reply).await?;
@@ -176,6 +189,7 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
             };
         }
         ClientMsg::Discard { pane } => return notice(engine.discard(pane)),
+        ClientMsg::OpenPr { .. } => Err("open_pr is answered off the connection".to_owned()),
         ClientMsg::Update { pane } => {
             return match engine.update(pane) {
                 Err(CoreError::Conflict { files }) => ServerMsg::UpdateConflict { pane, files },
@@ -258,6 +272,28 @@ async fn wait(engine: &Engine, pane: PaneId, until: Vec<WaitFor>, change: bool) 
     }
 }
 
+/// Pushes and opens the pull request on a thread of its own: it waits on the
+/// network, which must stall neither the client nor a tokio worker. Unlike
+/// `spawn_blocking`, the thread does not hold up daemon shutdown.
+fn open_pr(
+    engine: &Engine,
+    pane: PaneId,
+    title: Option<String>,
+    reply: impl FnOnce(ServerMsg) + Send + 'static,
+) -> std::io::Result<()> {
+    let engine = engine.clone();
+    std::thread::Builder::new()
+        .name("open-pr".to_owned())
+        .spawn(move || reply(notice(engine.open_pr(pane, title.as_deref()))))?;
+    Ok(())
+}
+
+fn no_thread(e: &std::io::Error) -> ServerMsg {
+    ServerMsg::Error {
+        message: format!("cannot open the pull request: {e}"),
+    }
+}
+
 fn notice(result: Result<String, CoreError>) -> ServerMsg {
     match result {
         Ok(message) => ServerMsg::Notice { message },
@@ -292,16 +328,29 @@ impl Attached {
         let welcome = welcome(&self.engine);
         self.send(&welcome).await?;
         self.send_all_snapshots().await?;
+        // Replies that arrive after later requests have been answered.
+        let (late, mut replies) = mpsc::channel(8);
 
         loop {
             tokio::select! {
                 msg = requests.recv() => {
                     let Some(msg) = msg else { return Ok(()) };
-                    let reply = handle(&self.engine, msg, &self.shutdown);
+                    let reply = match msg {
+                        ClientMsg::OpenPr { pane, title } => {
+                            let late = late.clone();
+                            let started = open_pr(&self.engine, pane, title, move |reply| {
+                                // Fails only if this connection is gone.
+                                let _ = late.blocking_send(reply);
+                            });
+                            started.map_or_else(|e| no_thread(&e), |()| ServerMsg::Ok)
+                        }
+                        msg => handle(&self.engine, msg, &self.shutdown),
+                    };
                     if reply != ServerMsg::Ok {
                         self.send(&reply).await?;
                     }
                 }
+                Some(reply) = replies.recv() => self.send(&reply).await?,
                 ev = events.recv() => match ev {
                     Ok(ev) => self.forward(ev).await?,
                     Err(RecvError::Lagged(n)) => {

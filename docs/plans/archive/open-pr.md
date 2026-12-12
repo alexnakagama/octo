@@ -1,3 +1,4 @@
+Status: done 2026-12-12
 # Push a worktree and open a pull request
 **Goal:** prefix `P` on a worktree pane asks for a title, pushes the branch and opens a GitHub PR.
 The pane stays open and shows `#N`; `P` again pushes new commits to the same PR.

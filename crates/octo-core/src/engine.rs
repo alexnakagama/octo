@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use octo_protocol::{
     Activity, AgentState, BaseStatus, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId, PaneInfo,
-    PaneSize, Size, SpawnRequest, WorkspaceId, WorkspaceInfo,
+    PaneSize, PullRequest, Size, SpawnRequest, WorkspaceId, WorkspaceInfo,
 };
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::broadcast;
@@ -14,6 +14,7 @@ use tokio::sync::broadcast;
 use crate::agent::{AgentTracker, Heuristics};
 use crate::manifest::{SavedPane, SavedWorkspace, SavedWorktree};
 use crate::pane::{Pane, PaneParts, PaneState};
+use crate::pr;
 use crate::profile::{self, AgentProfile, PromptMode};
 use crate::sync::lock;
 use crate::term::Emulator;
@@ -43,6 +44,8 @@ pub struct EngineConfig {
     pub agent_hooks: Option<PathBuf>,
     /// The agents a pane can be spawned from, in menu order.
     pub profiles: Vec<AgentProfile>,
+    /// The GitHub CLI used to open pull requests.
+    pub gh: PathBuf,
 }
 
 impl Default for EngineConfig {
@@ -53,6 +56,7 @@ impl Default for EngineConfig {
             heuristics: Heuristics::default(),
             agent_hooks: None,
             profiles: profile::builtin(),
+            gh: PathBuf::from("gh"),
         }
     }
 }
@@ -126,6 +130,8 @@ struct Inner {
     /// Held while merging or updating: two merges into one checkout would undo
     /// each other.
     merging: Mutex<()>,
+    /// Panes with a pull request on its way.
+    publishing: Mutex<BTreeSet<PaneId>>,
 }
 
 impl Engine {
@@ -146,6 +152,7 @@ impl Engine {
                 size: Mutex::new(Size::DEFAULT),
                 events,
                 merging: Mutex::new(()),
+                publishing: Mutex::new(BTreeSet::new()),
             }),
         }
     }
@@ -342,6 +349,7 @@ impl Engine {
                     worktree: pane.worktree.as_ref().map(SavedWorktree::from),
                     agent_session: st.agent_session.clone(),
                     workspace: index.get(&st.info.workspace).copied().unwrap_or(0),
+                    pr: st.info.pr.clone(),
                 }
             })
             .collect();
@@ -547,6 +555,7 @@ impl Engine {
             branch: worktree.as_ref().map(|wt| wt.branch.clone()),
             changes: None,
             base: None,
+            pr: restoring.and_then(|saved| saved.pr.clone()),
             restored: restoring.is_some(),
             state_since: octo_protocol::now_ms(),
             activity: None,
@@ -693,14 +702,7 @@ impl Engine {
             let st = lock(&target.state);
             (st.info.name.clone(), st.info.state)
         };
-        let refusal = match state {
-            AgentState::Working => Some("the agent is working"),
-            AgentState::Exited { .. } => Some("the pane has exited"),
-            _ => None,
-        };
-        if let Some(reason) = refusal {
-            return Err(CoreError::Worktree(reason.to_string()));
-        }
+        refuse_busy(state)?;
         let updated = worktree::update(wt, &format!("{name} ({})", wt.branch));
         // Also after a failure, which may have left conflicts or a commit.
         self.measure(&target);
@@ -710,6 +712,84 @@ impl Engine {
             1 => format!("merged 1 commit from {base} into {}", wt.branch),
             n => format!("merged {n} commits from {base} into {}", wt.branch),
         })
+    }
+
+    /// Pushes a pane's worktree, committing what is uncommitted first, and
+    /// opens a pull request titled `title`. A pane that has one is pushed to it
+    /// instead, and needs no title. Returns a notice.
+    ///
+    /// Refused while the agent is working, like [`update`](Self::update). Uses
+    /// the network, so it can block for minutes.
+    pub fn open_pr(&self, pane: PaneId, title: Option<&str>) -> Result<String, CoreError> {
+        let refuse = |reason: String| Err(CoreError::Worktree(reason));
+        let target = self.pane(pane)?;
+        let wt = worktree_of(&target)?;
+        let Some(_publishing) = Publishing::start(&self.inner.publishing, pane) else {
+            return refuse("already pushing this pane".to_string());
+        };
+        let known = lock(&target.state).info.pr.clone();
+        let title = title.map(str::trim).filter(|t| !t.is_empty());
+        if known.is_none() && title.is_none() {
+            return refuse("a pull request needs a title".to_string());
+        }
+        // Only the local step: the network must not hold up merges.
+        let prepared = {
+            let _merging = lock(&self.inner.merging);
+            // It may have been merged or discarded while we waited.
+            self.pane(pane)?;
+            let (name, state) = {
+                let st = lock(&target.state);
+                (st.info.name.clone(), st.info.state)
+            };
+            refuse_busy(state)?;
+            let prepared = pr::prepare(wt, &format!("{name} ({})", wt.branch));
+            // Also after a failure, which may have left a commit.
+            self.measure(&target);
+            prepared.map_err(worktree_error)?
+        };
+
+        let gh = &self.inner.config.gh;
+        let done = if let Some(known) = known {
+            if !pr::push_again(gh, wt, &prepared, &known).map_err(worktree_error)? {
+                self.set_pr(&target, None);
+                return refuse(format!(
+                    "PR #{} is no longer open; press P again to open a new one",
+                    known.number
+                ));
+            }
+            format!("pushed to PR #{}: {}", known.number, known.url)
+        } else {
+            let title = title.unwrap_or_default();
+            let (opened, created) =
+                pr::publish(gh, wt, &prepared, title).map_err(worktree_error)?;
+            let verb = if created { "opened" } else { "pushed to" };
+            let done = format!("{verb} PR #{}: {}", opened.number, opened.url);
+            self.set_pr(&target, Some(opened));
+            done
+        };
+        let base = &prepared.base;
+        Ok(match prepared.unpushed_base {
+            0 => done,
+            1 => format!("{done} (includes 1 unpushed commit of {base})"),
+            n => format!("{done} (includes {n} unpushed commits of {base})"),
+        })
+    }
+
+    /// Records the pane's pull request, unless the pane is gone.
+    fn set_pr(&self, pane: &Pane, pr: Option<PullRequest>) {
+        // Holding the map keeps this update ahead of any `PaneRemoved`.
+        let panes = lock(&self.inner.panes);
+        if !panes.contains_key(&pane.id) {
+            return;
+        }
+        let mut st = lock(&pane.state);
+        if st.info.pr != pr {
+            st.info.pr = pr;
+            let _ = self
+                .inner
+                .events
+                .send(EngineEvent::PaneUpdated(st.info.clone()));
+        }
     }
 
     /// Closes a pane and deletes its worktree and branch, **including any work
@@ -928,7 +1008,39 @@ fn orphan(wt: &Worktree) -> SavedPane {
         worktree: Some(wt.into()),
         agent_session: None,
         workspace: 0,
+        pr: None,
     }
+}
+
+/// Marks a pane as having a pull request on its way until dropped.
+struct Publishing<'a> {
+    panes: &'a Mutex<BTreeSet<PaneId>>,
+    pane: PaneId,
+}
+
+impl<'a> Publishing<'a> {
+    /// `None` if the pane already has one on its way.
+    fn start(panes: &'a Mutex<BTreeSet<PaneId>>, pane: PaneId) -> Option<Self> {
+        // Not `then_some`: a guard made and dropped would unmark the other one.
+        lock(panes).insert(pane).then(|| Publishing { panes, pane })
+    }
+}
+
+impl Drop for Publishing<'_> {
+    fn drop(&mut self) {
+        lock(self.panes).remove(&self.pane);
+    }
+}
+
+/// Refuses to commit under an agent that could be editing the files, or in a
+/// pane that has exited.
+fn refuse_busy(state: AgentState) -> Result<(), CoreError> {
+    let reason = match state {
+        AgentState::Working => "the agent is working",
+        AgentState::Exited { .. } => "the pane has exited",
+        _ => return Ok(()),
+    };
+    Err(CoreError::Worktree(reason.to_string()))
 }
 
 fn worktree_of(pane: &Pane) -> Result<&Worktree, CoreError> {
@@ -1660,6 +1772,83 @@ mod tests {
     }
 
     #[test]
+    fn open_pr_opens_one_and_then_pushes_to_it() -> TestResult {
+        let f = crate::pr::tests::Fixture::new()?;
+        crate::worktree::tests::run(
+            f.repo.path(),
+            &["commit", "--quiet", "--allow-empty", "-m", "local"],
+        )?;
+        let config = || EngineConfig {
+            gh: f.gh(),
+            ..EngineConfig::default()
+        };
+        let engine = Engine::new(config());
+        let id = engine.spawn(in_worktree(f.repo.path(), "sleep 5"))?;
+        let path = PathBuf::from(engine.panes()[0].cwd.clone().ok_or("no cwd")?);
+        std::fs::write(path.join("one.txt"), "one\n")?;
+
+        assert_eq!(
+            engine.open_pr(id, Some("Title"))?,
+            format!(
+                "opened PR #7: https://github.com/o/r/pull/7 (includes 1 unpushed commit of {})",
+                f.base
+            )
+        );
+        let pr = engine.panes()[0].pr.clone().ok_or("no pr")?;
+        assert_eq!((pr.number, pr.branch.as_str()), (7, "octo/test"));
+
+        std::fs::write(path.join("two.txt"), "two\n")?;
+        let notice = engine.open_pr(id, None)?;
+        assert!(notice.starts_with("pushed to PR #7: "), "{notice}");
+        let head = crate::worktree::tests::run(&path, &["rev-parse", "HEAD"])?;
+        assert_eq!(f.remote_tip("octo/test")?, head);
+
+        // Saved, and restored with the pane.
+        let (_, saved) = engine.saved();
+        engine.shutdown();
+        let engine = Engine::new(config());
+        let id = engine.restore(&saved[0], WorkspaceId(1))?;
+        assert_eq!(engine.panes()[0].pr, Some(pr));
+
+        f.set("state", "MERGED")?;
+        assert!(matches!(
+            engine.open_pr(id, None),
+            Err(CoreError::Worktree(m)) if m.starts_with("PR #7 is no longer open")
+        ));
+        assert_eq!(engine.panes()[0].pr, None);
+        assert_eq!(engine.saved().1[0].pr, None);
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn open_pr_refuses_and_can_be_retried() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
+        let refused = |title| match engine.open_pr(id, title) {
+            Err(CoreError::Worktree(m)) => m,
+            other => format!("{other:?}"),
+        };
+
+        assert_eq!(refused(None), "a pull request needs a title");
+        assert_eq!(refused(Some("  ")), "a pull request needs a title");
+        engine.hook(id, HookEvent::Working, None, None)?;
+        assert_eq!(refused(Some("t")), "the agent is working");
+        engine.hook(id, HookEvent::Idle, None, None)?;
+        {
+            let _first = Publishing::start(&engine.inner.publishing, id).ok_or("taken")?;
+            assert_eq!(refused(Some("t")), "already pushing this pane");
+            assert_eq!(refused(Some("t")), "already pushing this pane");
+        }
+        // Every refusal above let go of the pane.
+        assert!(refused(Some("t")).contains("has no remote"));
+        assert!(refused(Some("t")).contains("has no remote"));
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
     fn discard_deletes_the_work_and_closes_the_pane() -> TestResult {
         let repo = crate::worktree::tests::repo()?;
         let engine = Engine::new(EngineConfig::default());
@@ -1729,6 +1918,7 @@ mod tests {
             worktree: None,
             agent_session: Some("abc".into()),
             workspace: 0,
+            pr: None,
         })
     }
 

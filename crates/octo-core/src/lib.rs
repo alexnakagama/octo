@@ -7,6 +7,7 @@ pub mod agent;
 mod engine;
 pub mod manifest;
 mod pane;
+mod pr;
 pub mod profile;
 mod sync;
 pub mod term;

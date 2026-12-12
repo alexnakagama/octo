@@ -208,6 +208,8 @@ pub enum PromptFor {
     RenamePane(PaneId),
     /// A comment on the selected rows of [`App::diff`].
     Comment,
+    /// The title of the pull request to open from a pane's worktree.
+    PullRequest(PaneId),
 }
 
 /// An action awaiting confirmation.
@@ -263,7 +265,7 @@ fn is_shell(info: &PaneInfo) -> bool {
 fn prompt_closed(what: PromptFor) -> Mode {
     match what {
         PromptFor::Comment => Mode::Diff,
-        PromptFor::Rename(_) | PromptFor::RenamePane(_) => Mode::Normal,
+        PromptFor::Rename(_) | PromptFor::RenamePane(_) | PromptFor::PullRequest(_) => Mode::Normal,
     }
 }
 
@@ -1038,6 +1040,7 @@ impl App {
     fn reviewed_pane(&self) -> Option<PaneId> {
         match self.mode {
             Mode::Diff | Mode::Prompt(PromptFor::Comment) => self.diff.as_ref().map(|d| d.pane),
+            Mode::Prompt(PromptFor::PullRequest(pane)) => Some(pane),
             Mode::Confirm(pending) => pending.pane(),
             _ => None,
         }
@@ -1521,6 +1524,12 @@ impl App {
         }
     }
 
+    /// Pushes `pane`'s worktree. A title opens a new pull request.
+    fn open_pr(&mut self, pane: PaneId, title: Option<String>) -> Action {
+        self.set_flash("pushing…");
+        Action::Send(ClientMsg::OpenPr { pane, title })
+    }
+
     /// Edits [`App::input`]; Enter applies it, Esc drops it.
     fn on_key_prompt(&mut self, key: KeyEvent, what: PromptFor) -> Vec<Action> {
         match key.code {
@@ -1551,6 +1560,10 @@ impl App {
                     }
                     PromptFor::Rename(_) => {}
                     PromptFor::Comment => self.save_comment(text),
+                    PromptFor::PullRequest(pane) if !text.is_empty() => {
+                        return vec![self.open_pr(pane, Some(text.to_owned()))];
+                    }
+                    PromptFor::PullRequest(_) => {}
                 }
             }
             KeyCode::Backspace => {
@@ -2298,6 +2311,17 @@ impl App {
                     self.offer(Pending::Resolve(pane), pane, &conflicts, "update");
                 }
             }
+            KeyCode::Char('P') => {
+                if let Some(pane) = self.focused_worktree()
+                    && let Some(entry) = self.focused_entry()
+                {
+                    if entry.info.pr.is_some() {
+                        return vec![self.open_pr(pane, None)];
+                    }
+                    self.input = entry.info.name.clone();
+                    self.mode = Mode::Prompt(PromptFor::PullRequest(pane));
+                }
+            }
             KeyCode::Char('X') => {
                 if let Some(pane) = self.focused_worktree() {
                     self.mode = Mode::Confirm(Pending::Discard(pane));
@@ -2432,7 +2456,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use octo_protocol::AgentState;
+    use octo_protocol::{AgentState, PullRequest};
 
     use super::*;
     use crate::split::Dir;
@@ -2449,6 +2473,7 @@ mod tests {
             branch: None,
             changes: None,
             base: None,
+            pr: None,
             restored: false,
             state_since: 0,
             activity: None,
@@ -4110,6 +4135,58 @@ mod tests {
     fn command(a: &mut App, c: char) -> Vec<Action> {
         a.on_key(prefix());
         a.on_key(press(KeyCode::Char(c)))
+    }
+
+    fn open_pr(title: Option<&str>) -> Action {
+        Action::Send(ClientMsg::OpenPr {
+            pane: PaneId(1),
+            title: title.map(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn pull_request_asks_for_a_title_first() {
+        let mut a = with_worktree();
+        assert!(command(&mut a, 'P').is_empty());
+        assert_eq!(a.mode, Mode::Prompt(PromptFor::PullRequest(PaneId(1))));
+        assert_eq!(a.input, a.panes[0].info.name);
+
+        a.on_key(press(KeyCode::Char('!')));
+        let title = format!("{}!", a.panes[0].info.name);
+        assert_eq!(a.on_key(press(KeyCode::Enter)), vec![open_pr(Some(&title))]);
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.flash(), Some("pushing…"));
+    }
+
+    #[test]
+    fn pull_request_without_a_title_sends_nothing() {
+        let mut a = with_worktree();
+        command(&mut a, 'P');
+        a.input = "  ".into();
+        assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.flash(), None);
+    }
+
+    #[test]
+    fn pull_request_that_exists_is_pushed_to_at_once() {
+        let mut a = with_worktree();
+        a.panes[0].info.pr = Some(PullRequest {
+            number: 7,
+            url: "https://github.com/o/r/pull/7".into(),
+            branch: "octo/p1".into(),
+        });
+        assert_eq!(command(&mut a, 'P'), vec![open_pr(None)]);
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.flash(), Some("pushing…"));
+    }
+
+    #[test]
+    fn pull_request_prompt_closes_with_its_pane() {
+        let mut a = with_worktree();
+        command(&mut a, 'P');
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
+        assert_eq!(a.mode, Mode::Normal);
     }
 
     fn diff_reply(pane: u32) -> ServerMsg {

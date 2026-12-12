@@ -186,6 +186,22 @@ a shell pane only gets the file names). Press `u` to be asked again. To give up,
 `git merge --abort` in the worktree. When `m` hits a conflict, it leaves your checkout
 as it was and offers the update.
 
+### Opening a pull request
+
+Prefix `P` asks for a title, commits uncommitted work, pushes the branch and opens a
+GitHub pull request. It needs the [`gh` CLI](https://cli.github.com), logged in
+(`gh auth login`), and a remote that is the repository the PR targets. Press `P` again
+to push new commits to the same PR; the sidebar shows its number as `#N`. Pushing is
+refused while the agent is working or has exited, and is never forced.
+
+**Secrets:** everything not ignored is committed and pushed, new files included. Check
+the diff (`v`) first.
+
+git and `gh` can't ask for a password here, and use the environment the daemon started
+with. If authentication fails after `SSH_AUTH_SOCK` or `GH_TOKEN` changed, restart it
+with `octo kill-server`, which stops its agents (the panes come back at the next
+start). Merging (`m`) or discarding (`X`) the pane leaves the PR open on GitHub.
+
 ## Scripting
 
 Scripts can drive panes and block until an agent finishes:

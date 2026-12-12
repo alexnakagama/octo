@@ -683,6 +683,14 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
         String::new()
     };
     pad -= base.chars().count();
+    let pr = p
+        .info
+        .pr
+        .as_ref()
+        .map(|pr| format!(" #{}", pr.number))
+        .filter(|pr| pr.len() <= pad)
+        .unwrap_or_default();
+    pad -= pr.len();
     // A full bar marks the focused agent; a thin one, agents that are on screen
     // in a split but not focused.
     let focused = app.focused() == Some(p.info.id);
@@ -701,6 +709,7 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
         Span::styled(format!("{glyph} "), Style::default().fg(color)),
         Span::raw(name),
         Span::raw(base).fg(base_color),
+        Span::raw(pr).fg(muted),
         Span::raw(added).fg(app.theme().ok),
         Span::raw(removed).fg(app.theme().error),
         Span::raw(" ".repeat(pad + 1)),
@@ -1132,6 +1141,9 @@ fn confirm_text(app: &App, pending: Pending) -> ConfirmText {
     };
     // Both close the agent, and its drafts go with it.
     if let Pending::Merge(pane) | Pending::Discard(pane) = pending {
+        if let Some(pr) = info.and_then(|i| i.pr.as_ref()) {
+            lines.push(format!("PR #{} stays open on GitHub.", pr.number));
+        }
         match app.drafts.get(&pane).map_or(0, Vec::len) {
             0 => {}
             1 => lines.push("1 unsent comment will be lost".to_owned()),
@@ -1284,6 +1296,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 PromptFor::Rename(_) => "rename workspace",
                 PromptFor::RenamePane(_) => "rename agent",
                 PromptFor::Comment => "comment",
+                PromptFor::PullRequest(_) => "PR title (commits and pushes everything)",
             };
             // The end of a long input is where the typing happens.
             let room = usize::from(area.width).saturating_sub(width(label) + 4);
@@ -1421,6 +1434,7 @@ fn key_groups(review: bool) -> Vec<KeyGroup> {
                 ("v", "diff"),
                 ("m", "merge"),
                 ("u", "update"),
+                ("P", "pull request"),
                 ("X", "discard"),
             ],
         ));
@@ -1845,15 +1859,22 @@ fn draw_card(f: &mut Frame, app: &App, entry: &PaneEntry, selected: bool, area: 
     block = block.title_top(title);
 
     let mut left = room;
+    let mut stats = Line::default();
     if let Some(c) = info.changes.filter(|c| c.insertions > 0 || c.deletions > 0) {
-        let stats = Line::from(vec![
-            Span::raw(format!(" +{}", c.insertions)).fg(theme.ok),
-            Span::raw(format!(" −{} ", c.deletions)).fg(theme.error),
-        ]);
-        if stats.width() <= room {
-            left = room.saturating_sub(stats.width() + 1);
-            block = block.title_bottom(stats.right_aligned());
+        stats.push_span(Span::raw(format!(" +{}", c.insertions)).fg(theme.ok));
+        stats.push_span(Span::raw(format!(" −{} ", c.deletions)).fg(theme.error));
+    }
+    if let Some(pr) = &info.pr {
+        // The stats win over the number when both don't fit.
+        let gap = if stats.spans.is_empty() { " " } else { "" };
+        let number = Span::raw(format!(" #{}{gap}", pr.number)).fg(theme.muted);
+        if stats.width() + number.width() <= room {
+            stats.spans.insert(0, number);
         }
+    }
+    if !stats.spans.is_empty() && stats.width() <= room {
+        left = room.saturating_sub(stats.width() + 1);
+        block = block.title_bottom(stats.right_aligned());
     }
     let text_room = left.saturating_sub(2);
     let detail = match &info.activity {
@@ -2023,6 +2044,7 @@ mod tests {
                     branch: None,
                     changes: None,
                     base: None,
+                    pr: None,
                     restored: false,
                     state_since: 0,
                     activity: None,
@@ -2072,6 +2094,7 @@ mod tests {
                         deletions: 3,
                     }),
                     base: None,
+                    pr: None,
                     restored: false,
                     state_since: 0,
                     activity: None,
@@ -2342,6 +2365,51 @@ mod tests {
         let text = render(&app);
         assert!(!text.contains("conflict"), "{text}");
         assert!(text.contains("+12 −3"), "{text}");
+    }
+
+    fn pull_request(number: u64) -> Option<octo_protocol::PullRequest> {
+        Some(octo_protocol::PullRequest {
+            number,
+            url: format!("https://github.com/o/r/pull/{number}"),
+            branch: "octo/x".into(),
+        })
+    }
+
+    #[test]
+    fn sidebar_shows_the_pr_if_there_is_room() {
+        let mut app = worktree_app(AgentState::Idle, 12);
+        app.panes[0].info.base = base(2, &[]);
+        app.panes[0].info.pr = pull_request(7);
+        assert!(render(&app).contains("↓2 #7 +12 −3"));
+
+        app.panes[0].info.name = "agent-name-long".into();
+        let text = render(&app);
+        assert!(!text.contains("#7"), "{text}");
+        assert!(text.contains("+12 −3"), "{text}");
+    }
+
+    #[test]
+    fn overview_card_shows_the_pr_first() {
+        let mut app = worktree_app(AgentState::Idle, 12);
+        app.panes[0].info.pr = pull_request(7);
+        app.mode = Mode::Overview { selected: 0 };
+        let text = screen(&app, 100, 24);
+        assert!(text.contains("#7 +12 −3"), "{text}");
+
+        app.panes[0].info.changes = None;
+        let text = screen(&app, 100, 24);
+        assert!(text.contains(" #7 "), "{text}");
+    }
+
+    #[test]
+    fn merge_dialog_shows_the_pr_stays_open() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.panes[0].info.pr = pull_request(7);
+        for pending in [Pending::Merge(PaneId(1)), Pending::Discard(PaneId(1))] {
+            app.mode = Mode::Confirm(pending);
+            let text = screen(&app, 80, 24);
+            assert!(text.contains("PR #7 stays open on GitHub."), "{text}");
+        }
     }
 
     #[test]
@@ -2956,6 +3024,7 @@ mod tests {
                 branch: None,
                 changes: None,
                 base: None,
+                pr: None,
                 restored: false,
                 state_since: 0,
                 activity: None,
