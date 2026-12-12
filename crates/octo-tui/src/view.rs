@@ -12,8 +12,10 @@ use ratatui::widgets::{
 
 use crate::age::age_label;
 use crate::app::{
-    App, DiffView, MENU, MenuFor, Mode, NavRow, Pending, PromptFor, SidebarOrder, SplitChoice,
+    App, DiffView, MENU, MenuFor, Mode, NavRow, PaneEntry, Pending, PromptFor, SidebarOrder,
+    SplitChoice,
 };
+use crate::cards::{self, Grid};
 use crate::review::{Comment, RowKind};
 use crate::split::{Dir, Divider, MIN_TILE};
 use crate::theme::Theme;
@@ -154,8 +156,9 @@ pub enum Target {
     },
     /// The diff view drawn over the focused pane.
     Diff,
+    /// A card or list row of the overview, indexing [`App::overview_order`].
     OverviewRow(usize),
-    /// Outside the overview list, while it is open.
+    /// Outside every card, or the list, while the overview is open.
     OverviewOutside,
     NavigatorRow(NavRow),
     /// Outside the navigator, while it is open.
@@ -174,7 +177,11 @@ pub enum Target {
 /// layout helpers it uses.
 pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
     let pos = ratatui::layout::Position::new(col, row);
-    if let Mode::Overview { .. } = app.mode {
+    if let Mode::Overview { selected } = app.mode {
+        if let Some(grid) = overview_grid(app, screen) {
+            let card = grid.cards(selected).into_iter().find(|c| c.1.contains(pos));
+            return Some(card.map_or(Target::OverviewOutside, |(i, _)| Target::OverviewRow(i)));
+        }
         let area = overview_area(screen, app.overview_order().len());
         if !area.contains(pos) {
             return Some(Target::OverviewOutside);
@@ -1221,7 +1228,15 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         ],
         Mode::Overview { .. } | Mode::Navigator { .. } => vec![
             Span::raw(" "),
-            key("↑/↓"),
+            key(
+                if matches!(app.mode, Mode::Overview { .. })
+                    && overview_grid(app, f.area()).is_some()
+                {
+                    "←↑↓→"
+                } else {
+                    "↑/↓"
+                },
+            ),
             Span::raw(" choose  "),
             key("enter"),
             Span::raw(" focus  "),
@@ -1710,9 +1725,44 @@ fn overview_area(screen: Rect, n: usize) -> Rect {
     .intersection(screen)
 }
 
-/// Every pane as one row: waiting ones first (oldest first), then the rest.
+/// The cards of the overview, above the status line; `None` when they don't
+/// fit and the list is shown instead.
+fn overview_grid(app: &App, screen: Rect) -> Option<Grid> {
+    let status = layout(screen, app.show_sidebar, app.show_bar()).status;
+    let area = Rect {
+        height: status.y.saturating_sub(screen.y),
+        ..screen
+    };
+    Grid::new(area, app.overview_order().len())
+}
+
+/// How many cards sit side by side in the overview; 1 for its list.
+pub fn overview_cols(app: &App, screen: Rect) -> usize {
+    overview_grid(app, screen).map_or(1, |grid| grid.cols())
+}
+
+/// Every pane, waiting ones first (oldest first), then the rest: a card each,
+/// or a row each when the screen is too small for cards.
 fn draw_overview(f: &mut Frame, app: &App, selected: usize) {
     let order = app.overview_order();
+    if let Some(grid) = overview_grid(app, f.area()) {
+        let status = layout(f.area(), app.show_sidebar, app.show_bar()).status;
+        let above = Rect {
+            height: status.y.saturating_sub(f.area().y),
+            ..f.area()
+        };
+        f.render_widget(Clear, above);
+        let selected = selected.min(order.len().saturating_sub(1));
+        for (i, area) in grid.cards(selected) {
+            let entry = order
+                .get(i)
+                .and_then(|id| app.panes.iter().find(|p| p.info.id == *id));
+            if let Some(entry) = entry {
+                draw_card(f, app, entry, i == selected, area);
+            }
+        }
+        return;
+    }
     let area = overview_area(f.area(), order.len());
     let inner_width = usize::from(area.width.saturating_sub(2));
     let now = octo_protocol::now_ms();
@@ -1754,6 +1804,82 @@ fn draw_overview(f: &mut Frame, app: &App, selected: usize) {
     let mut state = ListState::default().with_selected(Some(selected));
     f.render_widget(Clear, area);
     f.render_stateful_widget(list, area, &mut state);
+}
+
+/// One agent: its name and state on the top border, what it is doing and its
+/// changes on the bottom one, the end of its screen inside.
+fn draw_card(f: &mut Frame, app: &App, entry: &PaneEntry, selected: bool, area: Rect) {
+    let theme = app.theme();
+    let info = &entry.info;
+    let (glyph, color) = state_glyph(info.state, app.frame, &theme);
+    let border = if selected {
+        theme.accent
+    } else if info.state == AgentState::Waiting {
+        theme.waiting
+    } else {
+        theme.border
+    };
+    let mut block = Block::bordered()
+        .border_type(if selected {
+            BorderType::Thick
+        } else {
+            BorderType::Plain
+        })
+        .border_style(Style::default().fg(border));
+    // What a border line holds between its corners.
+    let room = usize::from(area.width.saturating_sub(2));
+
+    let name = truncate(&display_name(info), room.saturating_sub(4));
+    let title = Line::from(vec![
+        Span::styled(format!(" {glyph} "), Style::default().fg(color)),
+        Span::raw(name).fg(theme.text).bold(),
+        Span::raw(" "),
+    ]);
+    let age = state_age(info);
+    let gap = if age.is_empty() { "" } else { " " };
+    let state = format!(" {}{gap}{age} ", info.state.label());
+    // One column of border stays between the two.
+    if title.width() + width(&state) < room {
+        block = block.title_top(Line::from(state).fg(color).right_aligned());
+    }
+    block = block.title_top(title);
+
+    let mut left = room;
+    if let Some(c) = info.changes.filter(|c| c.insertions > 0 || c.deletions > 0) {
+        let stats = Line::from(vec![
+            Span::raw(format!(" +{}", c.insertions)).fg(theme.ok),
+            Span::raw(format!(" −{} ", c.deletions)).fg(theme.error),
+        ]);
+        if stats.width() <= room {
+            left = room.saturating_sub(stats.width() + 1);
+            block = block.title_bottom(stats.right_aligned());
+        }
+    }
+    let text_room = left.saturating_sub(2);
+    let detail = match &info.activity {
+        Some(a) => {
+            let color = if a.kind == octo_protocol::ActivityKind::Permission {
+                theme.waiting
+            } else {
+                theme.muted
+            };
+            Some((truncate(&a.text, text_room), color))
+        }
+        None => info
+            .branch
+            .as_ref()
+            .or(info.cwd.as_ref())
+            .map(|p| (truncate_start(p, text_room), theme.muted)),
+    };
+    if let Some((text, color)) = detail.filter(|(text, _)| !text.is_empty()) {
+        block = block.title_bottom(Line::from(format!(" {text} ")).fg(color));
+    }
+
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let screen = entry.mirror.live();
+    let rows = cards::preview_rows(&screen, inner.height);
+    f.render_widget(TermView::new(&screen).rows(&rows), inner);
 }
 
 /// The index of `selected` in the navigator and the first row shown when only
@@ -2257,10 +2383,58 @@ mod tests {
         app.on_server(ServerMsg::PaneUpdated(info));
         command(&mut app, 'o');
         let text = render(&app);
-        assert!(text.contains("overview"));
         assert!(text.contains("waiting"));
         assert!(text.contains("all tests green"));
         assert!(text.contains("7s"));
+        assert!(text.contains("octo/x"));
+        assert!(text.contains("+1 −3"));
+    }
+
+    /// The buffer of the overview with `selected` picked.
+    fn overview(app: &mut App, selected: usize, width: u16, height: u16) -> Buffer {
+        app.mode = Mode::Overview { selected };
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        term.backend().buffer().clone()
+    }
+
+    #[test]
+    fn overview_card_keeps_the_colors_of_the_output() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        app.on_server(ServerMsg::Output {
+            pane: PaneId(1),
+            seq: 1,
+            data: b"\x1b[32mgreen".to_vec(),
+        });
+        let buf = overview(&mut app, 0, 80, 10);
+        // Inside the card, whose border starts at the corner of the screen.
+        assert_eq!(buf[(1, 1)].symbol(), "g");
+        assert_eq!(buf[(1, 1)].fg, Color::Indexed(2));
+    }
+
+    #[test]
+    fn overview_borders_mark_the_selected_and_waiting_cards() {
+        let mut app = many(3);
+        let mut info = app.panes[1].info.clone();
+        info.state = AgentState::Waiting;
+        app.on_server(ServerMsg::PaneUpdated(info));
+        // Order: the waiting agent-2, then agent-1 and agent-3.
+        let buf = overview(&mut app, 1, 80, 20);
+        let theme = app.theme();
+        let corner = |x: u16, y: u16| (buf[(x, y)].symbol().to_owned(), buf[(x, y)].fg);
+        assert_eq!(corner(0, 0), ("┌".into(), theme.waiting));
+        assert_eq!(corner(40, 0), ("┏".into(), theme.accent));
+        assert_eq!(corner(0, 9), ("┌".into(), theme.border));
+    }
+
+    #[test]
+    fn overview_keys_follow_the_layout() {
+        let mut app = many(3);
+        command(&mut app, 'o');
+        assert_eq!(overview_cols(&app, Rect::new(0, 0, 80, 20)), 2);
+        assert!(screen(&app, 80, 20).contains("←↑↓→"));
+        assert_eq!(overview_cols(&app, Rect::new(0, 0, 80, 7)), 1);
+        assert!(!screen(&app, 80, 7).contains("←↑↓→"));
     }
 
     fn set_activity(app: &mut App, kind: octo_protocol::ActivityKind, text: &str) {
@@ -2345,12 +2519,12 @@ mod tests {
             "Allow Bash: ls",
         );
         command(&mut app, 'o');
-        let mut term = Terminal::new(TestBackend::new(110, 10)).unwrap();
-        term.draw(|f| draw(f, &app)).unwrap();
-        // The pane behind the overlay still shows the output; the overview row must not.
-        let row = (0..10)
-            .map(|y| row_text(&term, y))
-            .find(|r| r.contains("Allow Bash: ls"))
+        // Too short for cards. The pane behind the list still shows the output;
+        // the overview row must not.
+        let text = screen(&app, 110, 7);
+        let row = text
+            .lines()
+            .find(|r| r.contains('│') && r.contains("Allow Bash: ls"))
             .expect("overview row with the activity");
         assert!(!row.contains("all tests green"));
     }
@@ -3040,12 +3214,28 @@ mod tests {
     }
 
     #[test]
-    fn hit_in_overview_only_tests_the_overlay() {
-        let mut app = many(2);
+    fn hit_in_overview_finds_cards() {
+        let mut app = many(3);
         app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
         app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::Overview { .. }));
-        let screen = Rect::new(0, 0, 120, 20);
+        // Two cards over one, above the status line.
+        let screen = Rect::new(0, 0, 80, 20);
+        let at = |col, row| hit(&app, screen, col, row);
+        assert_eq!(at(0, 0), Some(Target::OverviewRow(0)));
+        assert_eq!(at(79, 8), Some(Target::OverviewRow(1)));
+        assert_eq!(at(20, 12), Some(Target::OverviewRow(2)));
+        assert_eq!(at(60, 12), Some(Target::OverviewOutside));
+        assert_eq!(at(0, 19), Some(Target::OverviewOutside));
+    }
+
+    #[test]
+    fn overview_falls_back_to_the_list_on_a_small_screen() {
+        let mut app = many(2);
+        command(&mut app, 'o');
+        let screen = Rect::new(0, 0, 120, 7);
+        assert!(overview_grid(&app, screen).is_none());
+        assert!(self::screen(&app, 120, 7).contains(" overview "));
         let area = overview_area(screen, 2);
         assert_eq!(
             hit(&app, screen, area.x + 2, area.y + 2),

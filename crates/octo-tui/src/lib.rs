@@ -3,6 +3,7 @@
 
 mod age;
 mod app;
+mod cards;
 mod clipboard;
 mod keys;
 mod mirror;
@@ -134,6 +135,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
             app.show_sidebar,
             app.show_bar(),
         );
+        app.overview_cols = view::overview_cols(&app, Rect::new(0, 0, size.width, size.height));
         let tiles = view::tile_areas(&app, areas.main);
         let sizes = tiles
             .iter()

@@ -42,6 +42,11 @@ the overview (`Ctrl-B o`), `octo ls` (`DOING` column and `--json`) and
 notifications. Panes with a permission prompt come first in `Ctrl-B a` and `o`.
 Agents without hooks show none.
 
+The overview shows a card per agent with the end of its screen, without the input
+box, and a list if the terminal is too small for cards. Move with the arrows or
+`h`/`j`/`k`/`l`, then press Enter or click a card
+([ADR 0026](decisions/0026-overview-cards.md)).
+
 **Secrets:** tool input such as a Bash command is shown as is, so it also ends up in
 desktop notifications, `OCTO_NOTIFY_BODY` and `octo ls`.
 

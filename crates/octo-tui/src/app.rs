@@ -412,6 +412,9 @@ pub struct App {
     /// Show only the focused pane.
     pub zoomed: bool,
     pub frame: usize,
+    /// Cards side by side in the overview, 1 for its list; the run loop sets
+    /// it from the screen size.
+    pub overview_cols: usize,
     flash: Option<(String, Instant)>,
     /// The size each pane was last asked to be.
     sent_sizes: HashMap<PaneId, Size>,
@@ -482,6 +485,7 @@ impl App {
             sidebar_order: SidebarOrder::default(),
             zoomed: false,
             frame: 0,
+            overview_cols: 1,
             flash: None,
             sent_sizes: HashMap::new(),
             sent_default: None,
@@ -1169,12 +1173,14 @@ impl App {
         let order = self.overview_order();
         let last = order.len().saturating_sub(1);
         match key.code {
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down | KeyCode::Char('j') => self.overview_move_rows(selected, 1),
+            KeyCode::Up | KeyCode::Char('k') => self.overview_move_rows(selected, -1),
+            KeyCode::Right | KeyCode::Char('l') => {
                 self.mode = Mode::Overview {
                     selected: (selected + 1).min(last),
                 };
             }
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Left | KeyCode::Char('h') => {
                 self.mode = Mode::Overview {
                     selected: selected.saturating_sub(1).min(last),
                 };
@@ -1189,6 +1195,22 @@ impl App {
             _ => {}
         }
         Vec::new()
+    }
+
+    /// Moves the overview selection one row down (`dir` > 0) or up.
+    fn overview_move_rows(&mut self, selected: usize, dir: isize) {
+        let cols = self.overview_cols.max(1);
+        let last = self.overview_order().len().saturating_sub(1);
+        let selected = selected.min(last);
+        let selected = if dir < 0 {
+            selected.checked_sub(cols).unwrap_or(selected)
+        } else if selected / cols < last / cols {
+            // The last row may be shorter.
+            (selected + cols).min(last)
+        } else {
+            selected
+        };
+        self.mode = Mode::Overview { selected };
     }
 
     /// Opens the theme picker on the theme in use.
@@ -1850,10 +1872,7 @@ impl App {
         // Overview: the wheel moves the selection.
         if let Mode::Overview { selected } = self.mode {
             if dir != 0 {
-                let last = self.overview_order().len().saturating_sub(1);
-                self.mode = Mode::Overview {
-                    selected: selected.saturating_add_signed(-dir).min(last),
-                };
+                self.overview_move_rows(selected, -dir);
             }
             return (dir != 0).then(Vec::new);
         }
@@ -3292,6 +3311,33 @@ mod tests {
         a.on_key(press(KeyCode::Enter));
         assert_eq!(a.mode, Mode::Normal);
         assert_eq!(a.focused(), Some(PaneId(3)));
+    }
+
+    #[test]
+    fn overview_moves_through_the_grid() {
+        let mut a = app((1..=5).map(|i| info(i, AgentState::Idle)).collect());
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('o')));
+        // Two rows: 0 1 2 over 3 4.
+        a.overview_cols = 3;
+        let mut go = |code| {
+            a.on_key(press(code));
+            match a.mode {
+                Mode::Overview { selected } => selected,
+                _ => panic!("left the overview"),
+            }
+        };
+        assert_eq!(go(KeyCode::Up), 0);
+        assert_eq!(go(KeyCode::Left), 0);
+        assert_eq!(go(KeyCode::Char('l')), 1);
+        assert_eq!(go(KeyCode::Down), 4);
+        assert_eq!(go(KeyCode::Down), 4);
+        assert_eq!(go(KeyCode::Char('k')), 1);
+        assert_eq!(go(KeyCode::Right), 2);
+        // Nothing below in the shorter row: its last card.
+        assert_eq!(go(KeyCode::Char('j')), 4);
+        assert_eq!(go(KeyCode::Right), 4);
+        assert_eq!(go(KeyCode::Char('h')), 3);
     }
 
     #[test]

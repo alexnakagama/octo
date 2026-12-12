@@ -1,3 +1,4 @@
+Status: done 2026-12-12
 # Live agent cards in the overview
 **Goal:** prefix `o` shows a grid of cards, each a live, colored crop of one agent's screen, instead of one text row per agent.
 **ADR:** builds on [0013](../../decisions/0013-attention-queue.md), [0014](../../decisions/0014-mouse-support.md), [0016](../../decisions/0016-activity-detail.md); new one in task 7.

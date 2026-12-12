@@ -20,7 +20,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0020](decisions/0020-theme-picker.md) (theme picker),
 [0023](decisions/0023-welcome-and-dialogs.md) (welcome screen and dialogs),
 [0024](decisions/0024-review-comments.md) (review comments),
-[0025](decisions/0025-update-from-base.md) (update from base).
+[0025](decisions/0025-update-from-base.md) (update from base),
+[0026](decisions/0026-overview-cards.md) (overview cards).
 
 ## Processes
 
@@ -97,7 +98,7 @@ escape sequence, see [Notifications](agents.md#notifications)). While no client 
 attached, the daemon does it instead (`notify.rs`), by running a desktop notifier or
 `OCTO_NOTIFY_CMD` ([ADR 0007](decisions/0007-daemon-notifications.md)). Every state
 change stamps `PaneInfo.state_since` (Unix ms); `Ctrl-B a` jumps to the
-longest-waiting pane, `Ctrl-B o` lists all panes by wait, and `octo ls` shows the
+longest-waiting pane, `Ctrl-B o` shows all panes by wait, and `octo ls` shows the
 age ([ADR 0013](decisions/0013-attention-queue.md)). Hooks also carry an
 `Activity` (`PaneInfo.activity`): one line such as `Edit src/pane.rs` or a permission
 prompt, built by `octo hook` from the payload. A hook replaces it, a state change

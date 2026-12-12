@@ -11,6 +11,7 @@ use crate::select::Selection;
 pub struct TermView<'a> {
     screen: &'a vt100::Screen,
     selection: Option<&'a Selection>,
+    rows: Option<&'a [u16]>,
 }
 
 impl<'a> TermView<'a> {
@@ -18,6 +19,7 @@ impl<'a> TermView<'a> {
         TermView {
             screen,
             selection: None,
+            rows: None,
         }
     }
 
@@ -25,6 +27,14 @@ impl<'a> TermView<'a> {
     pub fn selection(self, sel: Option<&'a Selection>) -> Self {
         TermView {
             selection: sel,
+            ..self
+        }
+    }
+
+    /// Draws these screen rows, top down, instead of the screen from its top.
+    pub fn rows(self, rows: &'a [u16]) -> Self {
+        TermView {
+            rows: Some(rows),
             ..self
         }
     }
@@ -64,9 +74,13 @@ fn style(cell: &vt100::Cell) -> Style {
 impl Widget for TermView<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let (rows, cols) = self.screen.size();
-        let rows = rows.get().min(area.height);
         let cols = cols.get().min(area.width);
-        for row in 0..rows {
+        // Screen rows to draw, one per line of `area`.
+        let lines = (0..area.height).map_while(|line| match self.rows {
+            Some(chosen) => chosen.get(usize::from(line)).map(|&row| (line, row)),
+            None => (line < rows.get()).then_some((line, line)),
+        });
+        for (line, row) in lines {
             for col in 0..cols {
                 let Some(cell) = self.screen.cell(row, col) else {
                     continue;
@@ -75,18 +89,17 @@ impl Widget for TermView<'_> {
                 if cell.is_wide_continuation() {
                     continue;
                 }
-                let Some(out) = buf.cell_mut((area.x + col, area.y + row)) else {
+                let (x, y) = (area.x + col, area.y + line);
+                let Some(out) = buf.cell_mut((x, y)) else {
                     continue;
                 };
-                if cell.has_contents() {
+                // A wide char cut by the right edge would cover what is next to it.
+                if cell.has_contents() && !(cell.is_wide() && col + 1 == area.width) {
                     out.set_symbol(cell.contents());
                 }
                 out.set_style(style(cell));
                 // Toggled, so text that is already inverse still stands out.
-                if self
-                    .selection
-                    .is_some_and(|s| s.contains(area.x + col, area.y + row))
-                {
+                if self.selection.is_some_and(|s| s.contains(x, y)) {
                     out.modifier.toggle(Modifier::REVERSED);
                 }
             }
@@ -118,6 +131,34 @@ mod tests {
         assert!(first.modifier.contains(Modifier::BOLD));
         assert_eq!(buf[(2, 0)].symbol(), "!");
         assert_eq!(buf[(2, 0)].fg, Color::Reset);
+    }
+
+    #[test]
+    fn draws_chosen_rows_top_down() {
+        let rows = NonZeroU16::new(3).unwrap();
+        let cols = NonZeroU16::new(3).unwrap();
+        let mut p = vt100::Parser::new(rows, cols, 0);
+        p.process(b"a\r\nb\r\nc");
+        let area = Rect::new(0, 0, 3, 3);
+        let mut buf = Buffer::empty(area);
+        TermView::new(p.screen())
+            .rows(&[0, 2])
+            .render(area, &mut buf);
+        assert_eq!(buf[(0, 0)].symbol(), "a");
+        assert_eq!(buf[(0, 1)].symbol(), "c");
+        assert_eq!(buf[(0, 2)].symbol(), " ");
+    }
+
+    #[test]
+    fn wide_char_cut_by_the_edge_is_blank() {
+        let rows = NonZeroU16::new(1).unwrap();
+        let cols = NonZeroU16::new(6).unwrap();
+        let mut p = vt100::Parser::new(rows, cols, 0);
+        p.process("ab\x1b[41m界".as_bytes());
+        let mut buf = Buffer::empty(Rect::new(0, 0, 6, 1));
+        TermView::new(p.screen()).render(Rect::new(0, 0, 3, 1), &mut buf);
+        assert_eq!(buf[(2, 0)].symbol(), " ");
+        assert_eq!(buf[(2, 0)].bg, Color::Indexed(1));
     }
 
     #[test]

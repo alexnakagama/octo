@@ -1,6 +1,7 @@
 //! Client-side copy of a pane's screen, rebuilt from snapshots and output
 //! (ADR 0002).
 
+use std::borrow::Cow;
 use std::num::NonZeroU16;
 
 use octo_protocol::Size;
@@ -66,17 +67,21 @@ impl PaneMirror {
         self.parser.screen().scrollback_len()
     }
 
+    /// The screen at the bottom of the output, ignoring the scroll offset.
+    pub fn live(&self) -> Cow<'_, vt100::Screen> {
+        let screen = self.parser.screen();
+        if screen.scrollback() == 0 {
+            Cow::Borrowed(screen)
+        } else {
+            let mut live = screen.clone();
+            live.set_scrollback(0);
+            Cow::Owned(live)
+        }
+    }
+
     /// Last non-blank row of the live screen, trimmed. Ignores the scroll offset.
     pub fn last_line(&self) -> Option<String> {
-        let live;
-        let screen = if self.scroll_offset() == 0 {
-            self.parser.screen()
-        } else {
-            let mut s = self.parser.screen().clone();
-            s.set_scrollback(0);
-            live = s;
-            &live
-        };
+        let screen = self.live();
         let (_, cols) = screen.size();
         screen
             .rows(0, cols.get())
@@ -95,8 +100,11 @@ mod tests {
         let mut m = PaneMirror::new(Size { rows: 3, cols: 10 });
         assert_eq!(m.last_line(), None);
         m.apply(1, b"one\r\ntwo\r\nthree\r\nfour  ");
+        assert!(matches!(m.live(), Cow::Borrowed(_)));
         m.scroll_to(1);
         assert_eq!(m.last_line().as_deref(), Some("four"));
+        assert_eq!(m.live().contents(), "two\nthree\nfour  ");
+        assert_eq!(m.scroll_offset(), 1);
         m.scroll_to(0);
         m.apply(2, b"\x1b[2J");
         assert_eq!(m.last_line(), None);
