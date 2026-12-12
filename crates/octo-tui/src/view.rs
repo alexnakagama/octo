@@ -14,8 +14,8 @@ use ratatui::widgets::{
 
 use crate::age::age_label;
 use crate::app::{
-    App, DiffView, MENU, MenuFor, Mode, NavRow, PaneEntry, Pending, PromptFor, SidebarOrder,
-    SplitChoice,
+    App, DiffView, MENU, MenuFor, Mode, NavRow, PaneEntry, Pending, PromptFor, ReplyKind,
+    SidebarOrder, SplitChoice,
 };
 use crate::cards::{self, Grid};
 use crate::review::{self, Comment, RowKind};
@@ -1340,23 +1340,27 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             key("esc"),
             Span::raw(" cancel"),
         ],
-        Mode::Overview { .. } | Mode::Navigator { .. } => vec![
-            Span::raw(" "),
-            key(
-                if matches!(app.mode, Mode::Overview { .. })
-                    && overview_grid(app, f.area()).is_some()
-                {
-                    "←↑↓→"
-                } else {
-                    "↑/↓"
-                },
-            ),
-            Span::raw(" choose  "),
-            key("enter"),
-            Span::raw(" focus  "),
-            key("esc"),
-            Span::raw(" close"),
-        ],
+        Mode::Overview { .. } if app.reply.is_some() => reply_status(app, area.width),
+        Mode::Overview { .. } | Mode::Navigator { .. } => {
+            let overview = matches!(app.mode, Mode::Overview { .. });
+            let arrows = if overview && overview_grid(app, f.area()).is_some() {
+                "←↑↓→"
+            } else {
+                "↑/↓"
+            };
+            let mut spans = vec![
+                Span::raw(" "),
+                key(arrows),
+                Span::raw(" choose  "),
+                key("enter"),
+                Span::raw(" focus  "),
+            ];
+            if overview {
+                spans.extend([key("r"), Span::raw(" reply  ")]);
+            }
+            spans.extend([key("esc"), Span::raw(" close")]);
+            spans
+        }
         Mode::PrPreview => vec![
             Span::raw(" "),
             key("↑/↓"),
@@ -1449,6 +1453,45 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             .style(Style::default().fg(theme.text).bg(theme.status_bg)),
         area,
     );
+}
+
+/// The status line while a reply is open on an overview card.
+fn reply_status(app: &App, columns: u16) -> Vec<Span<'static>> {
+    let theme = app.theme();
+    let Some(reply) = app.reply.as_ref() else {
+        return Vec::new();
+    };
+    let name = app
+        .panes
+        .iter()
+        .find(|p| p.info.id == reply.pane)
+        .map_or("", |p| p.info.name.as_str());
+    let badge = Style::default().bg(theme.accent).fg(theme.on_accent).bold();
+    match reply.kind {
+        ReplyKind::Text => {
+            let label = format!(" reply to {name}: ");
+            // A flash, such as why Enter didn't send, must stay in sight.
+            let flash = app.flash().map_or(0, |msg| width(msg) + 2);
+            let room = usize::from(columns).saturating_sub(width(&label) + flash + 2);
+            vec![Span::styled(
+                format!("{label}{}▏", truncate_start(&app.input, room)),
+                badge,
+            )]
+        }
+        ReplyKind::Keys => {
+            let key_style = Style::default().fg(theme.accent).bold();
+            vec![
+                Span::styled(format!(" answer {name}: "), badge),
+                Span::raw(" "),
+                Span::styled("1/2/3", key_style),
+                Span::raw(" choose  "),
+                Span::styled("d", key_style),
+                Span::raw(" deny  "),
+                Span::styled("esc", key_style),
+                Span::raw(" cancel"),
+            ]
+        }
+    }
 }
 
 /// The status line of the diff view: the comment under the cursor, or else
@@ -1862,9 +1905,9 @@ fn overview_grid(app: &App, screen: Rect) -> Option<Grid> {
     Grid::new(area, app.overview_order().len())
 }
 
-/// How many cards sit side by side in the overview; 1 for its list.
+/// How many cards sit side by side in the overview; 0 for its list.
 pub fn overview_cols(app: &App, screen: Rect) -> usize {
-    overview_grid(app, screen).map_or(1, |grid| grid.cols())
+    overview_grid(app, screen).map_or(0, |grid| grid.cols())
 }
 
 /// Every pane, waiting ones first (oldest first), then the rest: a card each,
@@ -2681,6 +2724,26 @@ mod tests {
     }
 
     #[test]
+    fn reply_status_shows_the_input_or_the_keys() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.panes[0].info.command = vec!["claude".into()];
+        let name = app.panes[0].info.name.clone();
+        command(&mut app, 'o');
+        assert!(screen(&app, 80, 20).contains("r reply"));
+        app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert!(screen(&app, 80, 20).contains(&format!("reply to {name}: g▏")));
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        set_activity(&mut app, octo_protocol::ActivityKind::Permission, "run rm");
+        app.overview_cols = 2;
+        app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        let text = screen(&app, 80, 20);
+        assert!(text.contains(&format!("answer {name}:")));
+        assert!(text.contains("1/2/3 choose  d deny  esc cancel"));
+    }
+
+    #[test]
     fn overview_card_keeps_the_colors_of_the_output() {
         let mut app = worktree_app(AgentState::Working, 1);
         app.on_server(ServerMsg::Output {
@@ -2715,7 +2778,7 @@ mod tests {
         command(&mut app, 'o');
         assert_eq!(overview_cols(&app, Rect::new(0, 0, 80, 20)), 2);
         assert!(screen(&app, 80, 20).contains("←↑↓→"));
-        assert_eq!(overview_cols(&app, Rect::new(0, 0, 80, 7)), 1);
+        assert_eq!(overview_cols(&app, Rect::new(0, 0, 80, 7)), 0);
         assert!(!screen(&app, 80, 7).contains("←↑↓→"));
     }
 

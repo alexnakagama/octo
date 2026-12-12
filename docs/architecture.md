@@ -23,7 +23,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0025](decisions/0025-update-from-base.md) (update from base),
 [0026](decisions/0026-overview-cards.md) (overview cards),
 [0027](decisions/0027-open-pr.md) (pull requests),
-[0028](decisions/0028-pr-tracking.md) (pull request tracking).
+[0028](decisions/0028-pr-tracking.md) (pull request tracking),
+[0029](decisions/0029-overview-reply.md) (reply from the overview).
 
 ## Processes
 

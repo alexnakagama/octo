@@ -47,6 +47,13 @@ box, and a list if the terminal is too small for cards. Move with the arrows or
 `h`/`j`/`k`/`l`, then press Enter or click a card
 ([ADR 0026](decisions/0026-overview-cards.md)).
 
+Press `r` to reply to the selected agent. At a permission prompt, `1`/`2`/`3`
+choose and `d` denies, without Enter (not in the list). Otherwise type one line and
+press Enter. `Esc` cancels. After sending, the selection moves to the next waiting
+agent ([ADR 0029](decisions/0029-overview-reply.md)). Agents without hooks never
+report a permission prompt, so check the card before pressing Enter: it could accept
+one.
+
 **Secrets:** tool input such as a Bash command is shown as is, so it also ends up in
 desktop notifications, `OCTO_NOTIFY_BODY` and `octo ls`.
 

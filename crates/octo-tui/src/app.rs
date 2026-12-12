@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use octo_client::Welcome;
 use octo_protocol::{
-    ActivityKind, AgentState, BaseStatus, ClientMsg, PaneId, PaneInfo, PaneSize, PrChecks,
-    PrFeedback, PrState, PrTrouble, ServerMsg, Size, SpawnRequest, WorkspaceId, WorkspaceInfo,
+    Activity, ActivityKind, AgentState, BaseStatus, ClientMsg, PaneId, PaneInfo, PaneSize,
+    PrChecks, PrFeedback, PrState, PrTrouble, ServerMsg, Size, SpawnRequest, WorkspaceId,
+    WorkspaceInfo,
 };
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -256,6 +257,25 @@ impl Pending {
     }
 }
 
+/// An answer being given to an agent from its overview card. The text of a
+/// [`ReplyKind::Text`] one is in [`App::input`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    pub pane: PaneId,
+    pub kind: ReplyKind,
+    /// The pane's `state_since` and activity when this was opened.
+    since: u64,
+    activity: Option<Activity>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyKind {
+    /// A line of text, pasted and submitted.
+    Text,
+    /// Keys answering a permission prompt.
+    Keys,
+}
+
 /// Why a review can't be typed into this pane now.
 fn refuses_review(info: &PaneInfo) -> Option<&'static str> {
     if info.state.is_exited() {
@@ -412,8 +432,10 @@ pub struct App {
     /// The panes on screen, laid out as split tiles.
     pub splits: Option<Splits>,
     pub mode: Mode,
-    /// The text being typed in [`Mode::Prompt`].
+    /// The text being typed in [`Mode::Prompt`] or in a [`Reply`].
     pub input: String,
+    /// Open on top of [`Mode::Overview`]; it then takes every key.
+    pub reply: Option<Reply>,
     /// A workspace we asked for, to switch to once we know it.
     pending_workspace: Option<WorkspaceId>,
     awaiting_workspace: bool,
@@ -421,8 +443,9 @@ pub struct App {
     pub diff: Option<DiffView>,
     /// Review comments not sent yet, kept until the pane goes.
     pub drafts: HashMap<PaneId, Vec<Comment>>,
-    /// The pane a review was pasted into, and when; its Enter is still to go.
-    pending_enter: Option<(PaneId, Instant, &'static str)>,
+    /// Pastes whose Enter is still to go: the pane, when it was pasted and
+    /// what it was. At most one per pane.
+    pending_enter: Vec<(PaneId, Instant, &'static str)>,
     pub profiles: Vec<String>,
     pub prefix: Prefix,
     pub show_sidebar: bool,
@@ -430,7 +453,7 @@ pub struct App {
     /// Show only the focused pane.
     pub zoomed: bool,
     pub frame: usize,
-    /// Cards side by side in the overview, 1 for its list; the run loop sets
+    /// Cards side by side in the overview, 0 for its list; the run loop sets
     /// it from the screen size.
     pub overview_cols: usize,
     /// Columns and rows of text the preview shows, as last drawn.
@@ -491,6 +514,7 @@ impl App {
             splits: first.map(Splits::new),
             panes,
             input: String::new(),
+            reply: None,
             pending_workspace: None,
             awaiting_workspace: false,
             workspaces,
@@ -499,7 +523,7 @@ impl App {
             mode,
             diff: None,
             drafts: HashMap::new(),
-            pending_enter: None,
+            pending_enter: Vec::new(),
             profiles: welcome.profiles,
             prefix,
             show_sidebar: true,
@@ -736,25 +760,24 @@ impl App {
         self.submit_review();
     }
 
-    /// Sends the Enter a pasted review is waiting for, once it is due.
+    /// Sends the Enters that pasted text is waiting for, once they are due.
     fn submit_review(&mut self) {
-        let Some((pane, _, what)) = self
-            .pending_enter
-            .filter(|(_, at, _)| at.elapsed() >= ENTER_DELAY)
-        else {
-            return;
-        };
-        self.pending_enter = None;
-        let refusal = match self.panes.iter().find(|p| p.info.id == pane) {
-            Some(entry) => refuses_review(&entry.info),
-            None => Some("the pane is gone"),
-        };
-        match refusal {
-            Some(why) => self.set_flash(format!("{what} not submitted: {why}")),
-            None => self.queued.push(Action::Send(ClientMsg::Input {
-                pane,
-                data: b"\r".to_vec(),
-            })),
+        let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_enter)
+            .into_iter()
+            .partition(|(_, at, _)| at.elapsed() >= ENTER_DELAY);
+        self.pending_enter = waiting;
+        for (pane, _, what) in due {
+            let refusal = match self.panes.iter().find(|p| p.info.id == pane) {
+                Some(entry) => refuses_review(&entry.info),
+                None => Some("the pane is gone"),
+            };
+            match refusal {
+                Some(why) => self.set_flash(format!("{what} not submitted: {why}")),
+                None => self.queued.push(Action::Send(ClientMsg::Input {
+                    pane,
+                    data: b"\r".to_vec(),
+                })),
+            }
         }
     }
 
@@ -770,11 +793,11 @@ impl App {
             return Vec::new();
         };
         let prompt = review::format_prompt(drafts);
-        let Some(paste) = self.paste_to_agent(pane, &prompt) else {
+        let Some(paste) = self.paste_to_agent(pane, &prompt, "review") else {
             return Vec::new();
         };
         // Only a shell is left without an Enter on the way.
-        if self.pending_enter.is_none_or(|(to, ..)| to != pane) {
+        if !self.awaits_enter(pane) {
             self.set_flash("review pasted, press Enter to send");
         }
         self.drafts.remove(&pane);
@@ -783,8 +806,9 @@ impl App {
     }
 
     /// Pastes `text` into a pane's agent; the Enter follows from
-    /// [`Self::tick`], except into a shell. None after flashing a refusal.
-    fn paste_to_agent(&mut self, pane: PaneId, text: &str) -> Option<Action> {
+    /// [`Self::tick`], except into a shell. `what` names the text if the Enter
+    /// is refused. None after flashing a refusal.
+    fn paste_to_agent(&mut self, pane: PaneId, text: &str, what: &'static str) -> Option<Action> {
         let Some(entry) = self.panes.iter().find(|p| p.info.id == pane) else {
             self.set_flash("can't send: the pane is gone");
             return None;
@@ -799,10 +823,15 @@ impl App {
             return None;
         }
         if !is_shell(&entry.info) {
-            self.pending_enter = Some((pane, Instant::now(), "review"));
+            self.pending_enter.retain(|(to, ..)| *to != pane);
+            self.pending_enter.push((pane, Instant::now(), what));
         }
         let data = format!("\x1b[200~{text}\x1b[201~").into_bytes();
         Some(Action::Send(ClientMsg::Input { pane, data }))
+    }
+
+    fn awaits_enter(&self, pane: PaneId) -> bool {
+        self.pending_enter.iter().any(|(to, ..)| *to == pane)
     }
 
     /// Records the sizes wanted for new panes (`default`) and for the visible
@@ -891,7 +920,18 @@ impl App {
     }
 
     pub fn on_server(&mut self, msg: ServerMsg) {
+        let selected = match self.mode {
+            Mode::Overview { selected } => self.overview_order().get(selected).copied(),
+            _ => None,
+        };
         self.apply(msg);
+        // A change of order must not leave another card selected.
+        if let Some(id) = selected {
+            self.overview_select(id);
+        }
+        if !matches!(self.mode, Mode::Overview { .. }) {
+            self.reply = None;
+        }
         // A pane that lost the focus, was removed or got covered by the diff
         // is no longer being selected in.
         let covered = self.diff.is_some() || self.pr_preview.is_some();
@@ -1125,13 +1165,12 @@ impl App {
         let Some(preview) = self.pr_preview.take() else {
             return Vec::new();
         };
-        let Some(paste) = self.paste_to_agent(preview.pane, &preview.text) else {
+        let Some(paste) = self.paste_to_agent(preview.pane, &preview.text, "PR feedback") else {
             self.pr_preview = Some(preview);
             return Vec::new();
         };
-        match &mut self.pending_enter {
-            Some((to, _, what)) if *to == preview.pane => *what = "PR feedback",
-            _ => self.set_flash("PR feedback pasted, press Enter to send"),
+        if !self.awaits_enter(preview.pane) {
+            self.set_flash("PR feedback pasted, press Enter to send");
         }
         self.leave_review();
         vec![paste]
@@ -1225,6 +1264,11 @@ impl App {
         if self.reviewed_pane() == Some(id) {
             self.leave_review();
         }
+        if self.reply.as_ref().is_some_and(|r| r.pane == id) {
+            let name = self.panes[pos].info.name.clone();
+            self.close_reply();
+            self.set_flash(format!("{name} is gone, reply dropped"));
+        }
         if matches!(self.mode, Mode::Menu { on: MenuFor::Pane { pane, .. }, .. } if pane == id) {
             self.mode = Mode::Normal;
         }
@@ -1311,6 +1355,16 @@ impl App {
         order
     }
 
+    /// Selects pane `id` in the overview, if it is open and lists that pane.
+    fn overview_select(&mut self, id: PaneId) {
+        if !matches!(self.mode, Mode::Overview { .. }) {
+            return;
+        }
+        if let Some(selected) = self.overview_order().iter().position(|&p| p == id) {
+            self.mode = Mode::Overview { selected };
+        }
+    }
+
     fn on_key_overview(&mut self, key: KeyEvent, selected: usize) -> Vec<Action> {
         let order = self.overview_order();
         let last = order.len().saturating_sub(1);
@@ -1334,9 +1388,164 @@ impl App {
                 self.mode = Mode::Normal;
             }
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('o') => self.mode = Mode::Normal,
+            KeyCode::Char('r') => {
+                if let Some(&id) = order.get(selected) {
+                    self.open_reply(id);
+                }
+            }
             _ => {}
         }
         Vec::new()
+    }
+
+    /// Opens a reply to pane `id`, or flashes why it can't have one.
+    fn open_reply(&mut self, id: PaneId) {
+        let Some(info) = self.panes.iter().map(|p| &p.info).find(|i| i.id == id) else {
+            return;
+        };
+        let asking = info
+            .activity
+            .as_ref()
+            .is_some_and(|a| a.kind == ActivityKind::Permission);
+        let kind = if asking {
+            ReplyKind::Keys
+        } else {
+            ReplyKind::Text
+        };
+        let refusal = if is_shell(info) {
+            Some("it is a shell")
+        } else if info.state.is_exited() {
+            Some("the agent has exited")
+        } else if info.state == AgentState::Working {
+            Some("the agent is working")
+        } else if kind == ReplyKind::Keys && self.overview_cols == 0 {
+            Some("the list doesn't show the prompt")
+        } else {
+            None
+        };
+        if let Some(why) = refusal {
+            self.set_flash(format!("can't reply: {why}"));
+            return;
+        }
+        self.reply = Some(Reply {
+            pane: id,
+            kind,
+            since: info.state_since,
+            activity: info.activity.clone(),
+        });
+        self.input.clear();
+    }
+
+    fn close_reply(&mut self) {
+        self.reply = None;
+        self.input.clear();
+    }
+
+    fn on_key_reply(&mut self, key: KeyEvent) -> Vec<Action> {
+        let Some(kind) = self.reply.as_ref().map(|r| r.kind) else {
+            return Vec::new();
+        };
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match (kind, key.code) {
+            (_, KeyCode::Esc) => self.close_reply(),
+            (ReplyKind::Text, KeyCode::Enter) => return self.send_reply_text(),
+            (ReplyKind::Text, KeyCode::Backspace) => {
+                self.input.pop();
+            }
+            (ReplyKind::Text, KeyCode::Char(c)) if plain => self.input.push(c),
+            (ReplyKind::Keys, KeyCode::Char(c @ ('1' | '2' | '3'))) if plain => {
+                return self.send_reply_key(c as u8);
+            }
+            // Deny: Esc itself only cancels the reply.
+            (ReplyKind::Keys, KeyCode::Char('d')) if plain => return self.send_reply_key(0x1b),
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// Pastes the typed reply and moves on. A refusal keeps the box and its
+    /// text.
+    fn send_reply_text(&mut self) -> Vec<Action> {
+        if self.input.trim().is_empty() {
+            return Vec::new();
+        }
+        let Some(reply) = self.reply.as_mut() else {
+            return Vec::new();
+        };
+        let pane = reply.pane;
+        let Some(info) = self.panes.iter().map(|p| &p.info).find(|i| i.id == pane) else {
+            return Vec::new();
+        };
+        // Activity alone may change: a notification can follow the end of a
+        // turn.
+        if info.state_since != reply.since {
+            reply.since = info.state_since;
+            reply.activity = info.activity.clone();
+            let flash = format!("{} has moved on, check again", info.name);
+            self.set_flash(flash);
+            return Vec::new();
+        }
+        let text = self.input.clone();
+        let Some(paste) = self.paste_to_agent(pane, &text, "reply") else {
+            return Vec::new();
+        };
+        self.reply_sent(pane);
+        vec![paste]
+    }
+
+    /// Answers a permission prompt with one key, unless what was on screen when
+    /// the reply opened may be gone.
+    fn send_reply_key(&mut self, key: u8) -> Vec<Action> {
+        let Some(reply) = self.reply.as_ref() else {
+            return Vec::new();
+        };
+        let pane = reply.pane;
+        let Some(info) = self.panes.iter().map(|p| &p.info).find(|i| i.id == pane) else {
+            return Vec::new();
+        };
+        if info.state != AgentState::Waiting
+            || info.state_since != reply.since
+            || info.activity != reply.activity
+        {
+            let flash = format!("{} has moved on, check again", info.name);
+            self.close_reply();
+            self.set_flash(flash);
+            return Vec::new();
+        }
+        if self.overview_cols == 0 {
+            self.set_flash("can't reply: the list doesn't show the prompt");
+            return Vec::new();
+        }
+        self.reply_sent(pane);
+        vec![Action::Send(ClientMsg::Input {
+            pane,
+            data: vec![key],
+        })]
+    }
+
+    fn reply_sent(&mut self, pane: PaneId) {
+        self.close_reply();
+        if let Some(next) = self.next_to_answer(pane) {
+            self.overview_select(next);
+        }
+    }
+
+    /// The waiting agent after `sent`, in the order [`Self::focus_next_waiting`]
+    /// visits them.
+    fn next_to_answer(&self, sent: PaneId) -> Option<PaneId> {
+        let waiting = |id: &PaneId| {
+            self.panes
+                .iter()
+                .any(|p| p.info.id == *id && p.info.state == AgentState::Waiting)
+        };
+        let list: Vec<PaneId> = self.waiting_by_age().into_iter().filter(waiting).collect();
+        let next = list
+            .iter()
+            .position(|&id| id == sent)
+            .map_or(0, |i| (i + 1) % list.len());
+        list.get(next).copied().filter(|&id| id != sent)
     }
 
     /// Moves the overview selection one row down (`dir` > 0) or up.
@@ -1538,7 +1747,8 @@ impl App {
 
     pub fn on_paste(&mut self, text: String) -> Vec<Action> {
         self.selection = None;
-        if let Mode::Prompt(_) = self.mode {
+        let replying = self.reply.as_ref().map(|r| r.kind);
+        if matches!(self.mode, Mode::Prompt(_)) || replying == Some(ReplyKind::Text) {
             // The box is one line, and pasting must not submit it.
             let text = text.replace("\r\n", "\n").replace(['\r', '\n'], " ");
             self.input.extend(text.chars().filter(|c| !c.is_control()));
@@ -1581,6 +1791,7 @@ impl App {
             Mode::Scroll => self.on_key_scroll(key),
             Mode::Diff => self.on_key_diff(key),
             Mode::Confirm(pending) => self.on_key_confirm(key, pending),
+            Mode::Overview { .. } if self.reply.is_some() => self.on_key_reply(key),
             Mode::Overview { selected } => self.on_key_overview(key, selected),
             Mode::Navigator { selected } => self.on_key_navigator(key, selected),
             Mode::Prompt(what) => self.on_key_prompt(key, what),
@@ -1825,6 +2036,10 @@ impl App {
         // see it.
         if let Some(actions) = self.on_selecting(&ev) {
             return actions;
+        }
+        // The card being replied to must stay the selected one.
+        if self.reply.is_some() {
+            return Vec::new();
         }
         if self.mode == Mode::PrPreview {
             let lines = WHEEL_LINES;
@@ -2281,13 +2496,7 @@ impl App {
             return None;
         };
         let prompt = review::conflict_prompt(&base.branch, &base.conflicts);
-        let paste = self.paste_to_agent(pane, &prompt)?;
-        if let Some((to, _, what)) = &mut self.pending_enter
-            && *to == pane
-        {
-            *what = "conflict prompt";
-        }
-        Some(paste)
+        self.paste_to_agent(pane, &prompt, "conflict prompt")
     }
 
     /// The focused pane, if it has a worktree to review; says so otherwise.
@@ -3533,6 +3742,197 @@ mod tests {
         a.on_key(press(KeyCode::Esc));
         assert_eq!(a.mode, Mode::Normal);
         assert_eq!(a.focused(), Some(PaneId(1)));
+    }
+
+    #[test]
+    fn overview_selection_follows_its_pane() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('o')));
+        a.on_key(press(KeyCode::Right));
+        assert_eq!(a.mode, Mode::Overview { selected: 1 });
+        // Waiting agents go first, so pane 2 moves to the front.
+        a.on_server(ServerMsg::PaneUpdated(info(2, AgentState::Waiting)));
+        assert_eq!(a.mode, Mode::Overview { selected: 0 });
+        a.on_server(ServerMsg::PaneAdded(info(3, AgentState::Waiting)));
+        let selected = a.overview_order().iter().position(|&id| id == PaneId(2));
+        assert_eq!(
+            a.mode,
+            Mode::Overview {
+                selected: selected.unwrap()
+            }
+        );
+    }
+
+    /// The overview of one agent in `state`, with `r` pressed on it.
+    fn replying(state: AgentState, activity: Option<ActivityKind>) -> App {
+        let mut i = info(1, state);
+        i.command = vec!["claude".into()];
+        i.activity = activity.map(|kind| Activity {
+            kind,
+            text: "run rm".into(),
+        });
+        let mut a = app(vec![i]);
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('o')));
+        a.on_key(press(KeyCode::Char('r')));
+        a
+    }
+
+    fn reply_kind(a: &App) -> Option<ReplyKind> {
+        a.reply.as_ref().map(|r| r.kind)
+    }
+
+    #[test]
+    fn reply_opens_edits_and_cancels() {
+        let mut a = replying(AgentState::Waiting, Some(ActivityKind::TurnDone));
+        assert_eq!(reply_kind(&a), Some(ReplyKind::Text));
+        type_text(&mut a, "qoj");
+        a.on_key(press(KeyCode::Backspace));
+        a.on_paste("a\r\nb".into());
+        assert_eq!(a.input, "qoa b");
+        a.on_key(press(KeyCode::Esc));
+        assert_eq!(a.reply, None);
+        assert_eq!(a.mode, Mode::Overview { selected: 0 });
+
+        let mut a = replying(AgentState::Waiting, Some(ActivityKind::Permission));
+        assert_eq!(reply_kind(&a), Some(ReplyKind::Keys));
+        a.on_paste("yes".into());
+        type_text(&mut a, "x");
+        assert!(a.input.is_empty());
+    }
+
+    #[test]
+    fn reply_is_refused_where_it_cannot_be_given() {
+        for state in [AgentState::Working, AgentState::Exited { code: Some(0) }] {
+            let a = replying(state, None);
+            assert_eq!(a.reply, None);
+            assert!(a.flash().is_some_and(|f| f.starts_with("can't reply")));
+        }
+        let mut a = replying(AgentState::Waiting, Some(ActivityKind::Permission));
+        a.on_key(press(KeyCode::Esc));
+        a.overview_cols = 0;
+        a.on_key(press(KeyCode::Char('r')));
+        assert_eq!(a.reply, None);
+
+        a.panes[0].info.command = vec!["/bin/zsh".into()];
+        a.panes[0].info.activity = None;
+        a.on_key(press(KeyCode::Char('r')));
+        assert_eq!(a.flash(), Some("can't reply: it is a shell"));
+    }
+
+    #[test]
+    fn reply_holds_the_mouse_and_goes_with_its_pane() {
+        let mut a = replying(AgentState::Idle, None);
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        a.on_mouse(click, Some(Target::OverviewOutside));
+        assert_eq!(a.mode, Mode::Overview { selected: 0 });
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
+        assert_eq!(a.reply, None);
+        assert_eq!(a.flash(), Some("p1 is gone, reply dropped"));
+    }
+
+    fn input_to(pane: u32, data: &[u8]) -> Action {
+        Action::Send(ClientMsg::Input {
+            pane: PaneId(pane),
+            data: data.to_vec(),
+        })
+    }
+
+    fn update_first(a: &mut App, change: impl FnOnce(&mut PaneInfo)) {
+        let mut info = a.panes[0].info.clone();
+        change(&mut info);
+        a.on_server(ServerMsg::PaneUpdated(info));
+    }
+
+    #[test]
+    fn reply_keys_are_sent_as_they_are() {
+        for (key, data) in [('1', b"1"), ('2', b"2"), ('3', b"3"), ('d', b"\x1b")] {
+            let mut a = replying(AgentState::Waiting, Some(ActivityKind::Permission));
+            assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+            assert!(a.on_key(press(KeyCode::Char('4'))).is_empty());
+            assert_eq!(a.on_key(press(KeyCode::Char(key))), vec![input_to(1, data)]);
+            assert_eq!(a.reply, None);
+        }
+    }
+
+    #[test]
+    fn reply_to_a_stale_prompt_sends_nothing() {
+        let changes: [fn(&mut PaneInfo); 3] = [
+            |i| i.state = AgentState::Idle,
+            |i| i.state_since += 1,
+            |i| i.activity = None,
+        ];
+        for change in changes {
+            let mut a = replying(AgentState::Waiting, Some(ActivityKind::Permission));
+            update_first(&mut a, change);
+            assert!(a.on_key(press(KeyCode::Char('1'))).is_empty());
+            assert_eq!(a.reply, None);
+            assert_eq!(a.flash(), Some("p1 has moved on, check again"));
+        }
+    }
+
+    #[test]
+    fn reply_to_a_stale_text_sends_on_the_second_enter() {
+        let mut a = replying(AgentState::Idle, None);
+        a.on_server(ServerMsg::Snapshot {
+            pane: PaneId(1),
+            seq: 0,
+            size: Size { rows: 3, cols: 40 },
+            data: b"\x1b[?2004h".to_vec(),
+        });
+        assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+        type_text(&mut a, "go");
+        update_first(&mut a, |i| i.state_since += 1);
+        assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+        assert_eq!(a.input, "go");
+        assert_eq!(a.flash(), Some("p1 has moved on, check again"));
+        assert_eq!(
+            a.on_key(press(KeyCode::Enter)),
+            vec![input_to(1, b"\x1b[200~go\x1b[201~")]
+        );
+        assert_eq!(a.reply, None);
+        std::thread::sleep(ENTER_DELAY);
+        a.tick();
+        assert_eq!(a.take_actions(), vec![input_to(1, b"\r")]);
+    }
+
+    #[test]
+    fn reply_moves_on_to_the_next_waiting_agent() {
+        let waiting = |id, since| {
+            let mut i = info(id, AgentState::Waiting);
+            i.command = vec!["claude".into()];
+            i.state_since = since;
+            i.activity = Some(Activity {
+                kind: ActivityKind::Permission,
+                text: String::new(),
+            });
+            i
+        };
+        let mut a = app(vec![
+            waiting(1, 100),
+            waiting(2, 200),
+            info(3, AgentState::Idle),
+        ]);
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('o')));
+        a.on_key(press(KeyCode::Left));
+        a.on_key(press(KeyCode::Char('r')));
+        a.on_key(press(KeyCode::Char('1')));
+        assert_eq!(a.mode, Mode::Overview { selected: 1 });
+        update_first(&mut a, |i| i.state = AgentState::Idle);
+        let selected = a.overview_order()[0];
+        assert_eq!(selected, PaneId(2));
+        assert_eq!(a.mode, Mode::Overview { selected: 0 });
+        // Nobody else is waiting: the selection stays.
+        a.on_key(press(KeyCode::Char('r')));
+        a.on_key(press(KeyCode::Char('1')));
+        assert_eq!(a.mode, Mode::Overview { selected: 0 });
     }
 
     #[test]
@@ -4859,7 +5259,39 @@ mod tests {
         let mut a = with_review("/bin/zsh");
         assert_eq!(a.on_key(press(KeyCode::Char('s'))).len(), 1);
         assert_eq!(a.flash(), Some("review pasted, press Enter to send"));
-        assert_eq!(a.pending_enter, None);
+        assert!(a.pending_enter.is_empty());
+    }
+
+    #[test]
+    fn enters_for_two_panes_are_both_sent() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        for (i, pane) in [PaneId(1), PaneId(2)].into_iter().enumerate() {
+            a.panes[i].info.command = vec!["claude".into()];
+            a.on_server(ServerMsg::Snapshot {
+                pane,
+                seq: 0,
+                size: Size { rows: 3, cols: 40 },
+                data: b"\x1b[?2004h".to_vec(),
+            });
+        }
+        assert!(a.paste_to_agent(PaneId(1), "a", "reply").is_some());
+        assert!(a.paste_to_agent(PaneId(2), "b", "reply").is_some());
+        // A new paste replaces the entry of its pane.
+        assert!(a.paste_to_agent(PaneId(1), "c", "reply").is_some());
+        assert_eq!(a.pending_enter.len(), 2);
+        std::thread::sleep(ENTER_DELAY);
+        a.tick();
+        let enter_to = |pane| {
+            Action::Send(ClientMsg::Input {
+                pane,
+                data: b"\r".to_vec(),
+            })
+        };
+        assert_eq!(
+            a.take_actions(),
+            vec![enter_to(PaneId(2)), enter_to(PaneId(1))]
+        );
+        assert!(a.pending_enter.is_empty());
     }
 
     #[test]

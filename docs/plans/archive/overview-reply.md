@@ -1,3 +1,4 @@
+Status: done 2026-12-12
 # Reply from the overview
 **Goal:** answer agents one after another from the overview (`Ctrl-B o`): `r` opens a reply on the selected card, sending moves on to the next waiting agent.   **ADR:** to write (0029); amends [0026](../../decisions/0026-overview-cards.md)
 ## Decisions

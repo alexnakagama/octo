@@ -4,6 +4,7 @@ Status: Accepted
 Date: 2026-12-12
 Amends: [ADR 0013](0013-attention-queue.md), [ADR 0014](0014-mouse-support.md),
 [ADR 0016](0016-activity-detail.md)
+Amended by: [ADR 0029](0029-overview-reply.md)
 
 ## Context
 
@@ -42,7 +43,7 @@ them starts (after any `│`) with `>`, `❯` or `›` and isn't a numbered choi
 
 **Keys and mouse.** Arrows and `h`/`j`/`k`/`l` move through the grid; the wheel moves
 by rows. A click anywhere on a card, border included, focuses it. `App` holds no
-rects: the run loop only tells it the column count (`overview_cols`, 1 for the list).
+rects: the run loop only tells it the column count (`overview_cols`, 0 for the list).
 
 No protocol, config, theme or dependency change.
 
@@ -55,8 +56,9 @@ No protocol, config, theme or dependency change.
   live permission prompt (only a test imitating one) or against Codex, whose input
   may stay visible.
 - Cropping keeps the left edge, so long lines are cut.
-- The selection is an index into a live order, so an agent that starts waiting can
-  move another card under it. The list did the same, but it shows more in a grid.
+- The selection follows its pane when the order changes
+  ([ADR 0029](0029-overview-reply.md)), so cards can move around it.
 - A pane left in scroll mode has its screen and history copied on each redraw of its
   card.
-- You can't type into or answer an agent from its card.
+- A card takes no input of its own; `r` replies to its agent
+  ([ADR 0029](0029-overview-reply.md)).
