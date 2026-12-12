@@ -19,10 +19,12 @@ use crate::app::{
 };
 use crate::cards::{self, Grid};
 use crate::commands::{Command, Entry, GROUPS, Group};
+use crate::logo;
 use crate::palette::{PaletteLine, PaletteRow};
 use crate::review::{self, Comment, RowKind};
 use crate::spawn::{Field, SpawnForm, suggest_name};
 use crate::split::{Dir, Divider, MIN_TILE};
+use crate::status;
 use crate::theme::Theme;
 use crate::widget::TermView;
 
@@ -37,18 +39,6 @@ const MIN_WIDTH_FOR_RAIL: u16 = RAIL_WIDTH + 40;
 const WELCOME_COLUMNS: u16 = 60;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// The octopus and name on the welcome screen.
-const LOGO: [&str; 9] = [
-    r"         .-----.",
-    r"       .'       '.",
-    r"      /  o     o  \",
-    r"      |     u     |",
-    r"      '.         .'",
-    r"   .--' / /| |\ \ '--.",
-    r"  (  .-' / | | \ '-.  )",
-    r"   '-'  (_/   \_)  '-'",
-    r"         o c t o",
-];
 const TAGLINE: &str = "many arms, one terminal";
 /// The most columns a name or branch takes in the confirm dialog.
 const CONFIRM_WIDTH: usize = 48;
@@ -319,7 +309,7 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
     None
 }
 
-fn state_glyph(state: AgentState, frame: usize, theme: &Theme) -> (&'static str, Color) {
+pub fn state_glyph(state: AgentState, frame: usize, theme: &Theme) -> (&'static str, Color) {
     match state {
         AgentState::Starting => ("◌", theme.starting),
         AgentState::Working => (SPINNER[frame % SPINNER.len()], theme.working),
@@ -365,7 +355,7 @@ fn pr_color(info: &PaneInfo, theme: &Theme) -> Color {
 }
 
 /// The terminal columns `s` takes.
-fn width(s: &str) -> usize {
+pub fn width(s: &str) -> usize {
     Span::raw(s).width()
 }
 
@@ -374,7 +364,7 @@ fn char_width(c: char) -> usize {
 }
 
 /// `s` cut to at most `max` columns, ending in `…` if anything was dropped.
-fn truncate(s: &str, max: usize) -> String {
+pub fn truncate(s: &str, max: usize) -> String {
     if width(s) <= max {
         return s.to_owned();
     }
@@ -400,7 +390,7 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 /// Like [`truncate`], but keeps the end of `s`.
-fn truncate_start(s: &str, max: usize) -> String {
+pub fn truncate_start(s: &str, max: usize) -> String {
     if width(s) <= max {
         return s.to_owned();
     }
@@ -481,7 +471,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         };
         fade(f.buffer_mut(), above, &theme);
     }
-    draw_status(f, app, areas.status);
+    status::draw(f, app, areas.status);
     if app.mode == Mode::Prefix {
         draw_prefix_menu(f, app, areas.status);
     }
@@ -552,7 +542,7 @@ fn renames_in_place(app: &App, screen: Rect, what: PromptFor) -> bool {
 }
 
 /// `key action` pairs, as the status line and the dialogs list them.
-fn hints(theme: &Theme, pairs: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
+pub fn hints(theme: &Theme, pairs: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
     let key_style = Style::default().fg(theme.accent).bold();
     let mut spans = Vec::new();
     for (i, &(key, action)) in pairs.iter().enumerate() {
@@ -1302,12 +1292,11 @@ fn draw_welcome(f: &mut Frame, app: &App, main: Rect) {
     // A blank line sets the form or the footer apart.
     let gap = u16::from(!form.is_empty() || !footer.is_empty());
     let body = form_rows.saturating_add(1 + gap + rows(footer.len()));
-    let logo_width = rows(LOGO.iter().map(|l| width(l)).max().unwrap_or(0));
-    let logo_rows = rows(LOGO.len()) + 1;
+    let logo_rows = logo::HEIGHT + 1;
     let tagline_rows = 2;
     let tagline = body.saturating_add(tagline_rows) <= main.height;
     let logo = tagline
-        && logo_width <= main.width
+        && logo::WIDTH <= main.width
         && body.saturating_add(tagline_rows + logo_rows) <= main.height;
     let total = body
         .saturating_add(if tagline { tagline_rows } else { 0 })
@@ -1320,10 +1309,9 @@ fn draw_welcome(f: &mut Frame, app: &App, main: Rect) {
     };
     if logo {
         // Centered as one block: the lines differ in length.
-        let x = main.x + (main.width - logo_width) / 2;
-        let area = Rect::new(x, y, logo_width, rows(LOGO.len())).intersection(main);
-        let art: Vec<Line> = LOGO.iter().map(|&l| Line::from(l)).collect();
-        f.render_widget(Paragraph::new(art).fg(theme.accent), area);
+        let x = main.x + (main.width - logo::WIDTH) / 2;
+        let area = Rect::new(x, y, logo::WIDTH, logo::HEIGHT).intersection(main);
+        f.render_widget(Paragraph::new(logo::lines(app.frame, &theme)), area);
         y += logo_rows;
     }
     if tagline {
@@ -1513,7 +1501,7 @@ fn draw_diff(f: &mut Frame, diff: &DiffView, drafts: &[Comment], theme: &Theme, 
 }
 
 /// File contents may hold tabs or escapes; never send them raw.
-fn printable(s: &str) -> String {
+pub fn printable(s: &str) -> String {
     s.replace('\t', "    ")
         .chars()
         .filter(|c| !c.is_control())
@@ -1521,16 +1509,16 @@ fn printable(s: &str) -> String {
 }
 
 /// What the confirm dialog says about a pending action.
-struct ConfirmText {
+pub struct ConfirmText {
     title: String,
     /// What it affects, then what happens.
     lines: Vec<String>,
     /// What `y` does.
-    verb: &'static str,
+    pub verb: &'static str,
     color: Color,
 }
 
-fn confirm_text(app: &App, pending: Pending) -> ConfirmText {
+pub fn confirm_text(app: &App, pending: Pending) -> ConfirmText {
     let theme = app.theme();
     let info = app
         .panes
@@ -1677,7 +1665,7 @@ fn confirm_text(app: &App, pending: Pending) -> ConfirmText {
 }
 
 /// `y <verb>  esc cancel`, for the dialog and the status line.
-fn confirm_keys(app: &App, verb: &'static str) -> Vec<Span<'static>> {
+pub fn confirm_keys(app: &App, verb: &'static str) -> Vec<Span<'static>> {
     let key = Style::default().fg(app.theme().accent).bold();
     vec![
         Span::styled("y", key),
@@ -1777,175 +1765,8 @@ fn draw_pr_preview(f: &mut Frame, app: &App) {
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn draw_status(f: &mut Frame, app: &App, area: Rect) {
-    let theme = &app.theme();
-    let key_style = Style::default().fg(theme.accent).bold();
-    let badge = |bg: Color| Style::default().bg(bg).fg(theme.on_accent).bold();
-    let key = |k: &'static str| Span::styled(k, key_style);
-    let mut spans: Vec<Span> = match app.mode {
-        Mode::Prefix => vec![
-            Span::styled(" PREFIX ", badge(theme.accent)),
-            Span::raw(" press a key  "),
-            key("esc"),
-            Span::raw(" cancel"),
-        ],
-        Mode::Spawn => vec![
-            Span::raw(" "),
-            key("enter"),
-            Span::raw(" start  "),
-            key("^J"),
-            Span::raw(" new line  "),
-            key("tab"),
-            Span::raw(" next field  "),
-            key("^N"),
-            Span::raw(" start another  "),
-            key("esc"),
-            Span::raw(" cancel"),
-        ],
-        Mode::SplitPick { .. } => vec![
-            Span::raw(" "),
-            key("↑/↓"),
-            Span::raw(" choose  "),
-            key("enter"),
-            Span::raw(" start  "),
-            key("esc"),
-            Span::raw(" cancel"),
-        ],
-        Mode::Overview { .. } if app.reply.is_some() => {
-            let mut spans = vec![Span::raw(" ")];
-            spans.extend(reply_keys(app));
-            spans
-        }
-        Mode::Overview { .. } | Mode::Navigator { .. } => {
-            let overview = matches!(app.mode, Mode::Overview { .. });
-            let arrows = if overview && overview_grid(app, f.area()).is_some() {
-                "←↑↓→"
-            } else {
-                "↑/↓"
-            };
-            let mut spans = vec![
-                Span::raw(" "),
-                key(arrows),
-                Span::raw(" choose  "),
-                key("enter"),
-                Span::raw(" focus  "),
-            ];
-            if overview {
-                spans.extend([key("r"), Span::raw(" reply  ")]);
-            }
-            spans.extend([key("esc"), Span::raw(" close")]);
-            spans
-        }
-        Mode::PrPreview => vec![
-            Span::raw(" "),
-            key("↑/↓"),
-            Span::raw(" scroll  "),
-            key("enter"),
-            Span::raw(" send  "),
-            key("esc"),
-            Span::raw(" cancel"),
-        ],
-        Mode::Scroll => {
-            let (offset, len) = app.focused_entry().map_or((0, 0), |e| {
-                (e.mirror.scroll_offset(), e.mirror.scrollback_len())
-            });
-            vec![
-                Span::styled(format!(" SCROLL +{offset}/{len} "), badge(theme.warn)),
-                Span::raw(" "),
-                key("↑↓"),
-                Span::raw(" "),
-                key("PgUp/PgDn"),
-                Span::raw(" "),
-                key("g/G"),
-                Span::raw("  "),
-                key("q"),
-                Span::raw(" exit"),
-            ]
-        }
-        Mode::Diff => diff_status(app, area.width),
-        Mode::Confirm(pending) => {
-            let mut spans = vec![Span::raw(" ")];
-            spans.extend(confirm_keys(app, confirm_text(app, pending).verb));
-            spans
-        }
-        Mode::Menu { .. } => vec![
-            Span::raw(" "),
-            key("↑/↓"),
-            Span::raw(" choose  "),
-            key("enter"),
-            Span::raw(" pick  "),
-            key("r"),
-            Span::raw(" rename  "),
-            key("c"),
-            Span::raw(" close  "),
-            key("esc"),
-            Span::raw(" cancel"),
-        ],
-        Mode::Prompt(PromptFor::Rename(_) | PromptFor::RenamePane(_)) => {
-            let mut spans = vec![Span::raw(" ")];
-            spans.extend(hints(theme, &[("enter", "save"), ("esc", "cancel")]));
-            spans
-        }
-        Mode::Prompt(what) => {
-            let label = match what {
-                PromptFor::Comment => "comment",
-                PromptFor::PullRequest(_) => "PR title (commits and pushes everything)",
-                // Handled above: they are typed where the name is.
-                PromptFor::Rename(_) | PromptFor::RenamePane(_) => "rename",
-            };
-            // The end of a long input is where the typing happens.
-            let room = usize::from(area.width).saturating_sub(width(label) + 4);
-            vec![Span::styled(
-                format!(" {label}: {}▏", truncate_start(&app.input, room)),
-                badge(theme.accent),
-            )]
-        }
-        Mode::Palette { .. } => vec![
-            Span::raw(" "),
-            key("↑/↓"),
-            Span::raw(" select  "),
-            key("enter"),
-            Span::raw(" run  "),
-            key("esc"),
-            Span::raw(" close"),
-        ],
-        Mode::ThemePick { .. } => vec![
-            Span::raw(" "),
-            key("↑/↓"),
-            Span::raw(" choose  "),
-            key("enter"),
-            Span::raw(" save  "),
-            key("esc"),
-            Span::raw(" cancel"),
-        ],
-        Mode::Normal => vec![
-            Span::raw(" "),
-            Span::styled(app.prefix.to_string(), key_style),
-            Span::raw(" commands"),
-            Span::raw(format!("  ·  {} agents", app.panes.len())).fg(theme.muted),
-        ],
-    };
-    let waiting = app.waiting_count();
-    if waiting > 0 {
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(
-            format!(" {waiting} waiting "),
-            badge(theme.waiting),
-        ));
-    }
-    if let Some(msg) = app.flash() {
-        spans.push(Span::raw("  "));
-        spans.push(Span::raw(msg.to_owned()).fg(theme.warn));
-    }
-    f.render_widget(
-        Paragraph::new(Line::from(spans))
-            .style(Style::default().fg(theme.text).bg(theme.status_bg)),
-        area,
-    );
-}
-
 /// The keys of the open reply.
-fn reply_keys(app: &App) -> Vec<Span<'static>> {
+pub fn reply_keys(app: &App) -> Vec<Span<'static>> {
     let theme = app.theme();
     match app.reply.as_ref().map(|r| r.kind) {
         Some(ReplyKind::Text) => hints(&theme, &[("enter", "send"), ("esc", "cancel")]),
@@ -1981,76 +1802,6 @@ fn draw_card_reply(f: &mut Frame, app: &App, kind: ReplyKind, area: Rect) {
         Paragraph::new(line).style(Style::default().fg(theme.text)),
         row,
     );
-}
-
-/// The status line of the diff view: the comment under the cursor, or else
-/// the keys.
-fn diff_status(app: &App, columns: u16) -> Vec<Span<'static>> {
-    let theme = app.theme();
-    let diff = app.diff.as_ref();
-    let drafts = diff
-        .and_then(|d| app.drafts.get(&d.pane))
-        .map_or(&[][..], Vec::as_slice);
-    let mut badge = " DIFF".to_owned();
-    if diff.is_some_and(|d| d.truncated) {
-        badge.push_str(" (truncated)");
-    }
-    match drafts.len() {
-        0 => {}
-        1 => badge.push_str(" · 1 comment"),
-        n => badge.push_str(&format!(" · {n} comments")),
-    }
-    badge.push(' ');
-    let mut spans = vec![
-        Span::styled(
-            badge,
-            Style::default().bg(theme.warn).fg(theme.on_accent).bold(),
-        ),
-        Span::raw(" "),
-    ];
-
-    // The one that `c` would edit comes before others that cover the row.
-    let under = diff.and_then(|d| {
-        let at = d.cursor;
-        let covers = |c: &&Comment| (c.rows.0..=c.rows.1).contains(&at);
-        let ending = drafts.iter().rfind(|c| c.rows.1 == at);
-        ending.or_else(|| drafts.iter().rfind(covers))
-    });
-    if let Some(comment) = under {
-        // Room is left for what follows on the line.
-        let waiting = match app.waiting_count() {
-            0 => 0,
-            n => width(&format!("   {n} waiting ")),
-        };
-        let flash = app.flash().map_or(0, |m| width(m) + 2);
-        let used: usize = spans.iter().map(Span::width).sum();
-        let room = usize::from(columns).saturating_sub(used + waiting + flash);
-        let outdated = if comment.outdated { "(outdated) " } else { "" };
-        let text = format!("{outdated}{}", printable(&comment.text));
-        spans.push(Span::raw(truncate(&text, room)));
-        return spans;
-    }
-
-    let key = |k: &'static str| Span::styled(k, Style::default().fg(theme.accent).bold());
-    spans.extend([
-        key("↑↓"),
-        Span::raw(" "),
-        key("PgUp/PgDn"),
-        Span::raw(" "),
-        key("g/G"),
-        Span::raw("  "),
-        key("c"),
-        Span::raw(" comment  "),
-        key("s"),
-        Span::raw(" send  "),
-        key("R"),
-        Span::raw(" refresh  "),
-        key("m"),
-        Span::raw(" merge  "),
-        key("q"),
-        Span::raw(" exit"),
-    ]);
-    spans
 }
 
 /// One group as lines (title first), and the width they need.
@@ -2430,7 +2181,7 @@ fn overview_area(screen: Rect, n: usize) -> Rect {
 
 /// The cards of the overview, above the status line; `None` when they don't
 /// fit and the list is shown instead.
-fn overview_grid(app: &App, screen: Rect) -> Option<Grid> {
+pub fn overview_grid(app: &App, screen: Rect) -> Option<Grid> {
     let status = layout(screen, app.wide_sidebar, app.show_bar()).status;
     let area = Rect {
         height: status.y.saturating_sub(screen.y),
@@ -2962,13 +2713,28 @@ mod tests {
         app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
     }
 
+    /// A row of the logo that never moves.
+    const EYES: &str = r"/  o     o  \";
+
+    #[test]
+    fn welcome_logo_waves_its_tentacles() {
+        let mut app = welcome_app();
+        let rest = screen(&app, 80, 24);
+        app.frame = 4;
+        let waved = screen(&app, 80, 24);
+        let top = rest.lines().position(|l| l.contains(".-----.")).unwrap();
+        for (row, (a, b)) in rest.lines().zip(waved.lines()).enumerate() {
+            let tentacles = (top + 5..top + 8).contains(&row);
+            assert_eq!(a != b, tentacles, "row {row}:\n{rest}\n{waved}");
+        }
+    }
+
     #[test]
     fn welcome_lists_agents() {
-        assert!(LOGO.iter().all(|l| l.is_ascii()));
         let mut app = welcome_app();
         let text = screen(&app, 80, 24);
         for part in [
-            LOGO[2],
+            EYES,
             TAGLINE,
             "start an agent",
             "task      ▏",
@@ -2996,7 +2762,7 @@ mod tests {
         let app = welcome_app();
         // One status row, so `main` is one shorter than the screen.
         let text = screen(&app, 80, 14);
-        assert!(!text.contains(LOGO[2]), "{text}");
+        assert!(!text.contains(EYES), "{text}");
         assert!(text.contains(TAGLINE));
         assert!(text.contains("task") && text.contains("worktree"));
         let text = screen(&app, 80, 10);
@@ -3747,7 +3513,7 @@ mod tests {
         app.input = format!("start {} end", "x".repeat(100));
         let text = screen(&app, 40, 10);
         let status = text.lines().last().unwrap();
-        assert!(status.contains("comment: …"), "{status}");
+        assert!(status.starts_with(" COMMENT  …"), "{status}");
         assert!(status.contains("x end▏"), "{status}");
     }
 
@@ -4016,8 +3782,10 @@ mod tests {
         assert_eq!(style(3, 1), (Color::Magenta, row_bg)); // glyph
         assert_eq!(style(5, 1), (Color::Reset, row_bg)); // name
         let status_bg = Color::Indexed(234);
-        assert_eq!(style(0, 9), (Color::Reset, status_bg));
-        assert_eq!(style(1, 9), (Color::Cyan, status_bg)); // prefix key
+        let badge_bg = Color::Indexed(240);
+        assert_eq!(style(1, 9), (Color::Reset, badge_bg)); // mode badge
+        assert_eq!(style(50, 9), (Color::Reset, status_bg));
+        assert_eq!(style(98, 9), (Color::Cyan, status_bg)); // prefix key
     }
 
     #[test]

@@ -1,6 +1,7 @@
 # ADR 0023: Welcome screen and dialogs
 
-Status: Accepted, amended by [ADR 0034](0034-new-agent-dialog.md) (the agent list is now a form)
+Status: Accepted, amended by [ADR 0034](0034-new-agent-dialog.md) (the agent list is now a form) and
+[ADR 0035](0035-status-line-and-logo.md) (the logo has a gradient and moves)
 Date: 2026-12-11
 
 Builds on the color roles of [ADR 0019](0019-themes.md). Changes the empty screen,
@@ -74,4 +75,4 @@ No new theme roles, config keys, dependencies or protocol fields.
   so Enter opens the list again. It does not start a second agent by itself.
 - The agent list and the dialog buttons can't be clicked, as in
   [ADR 0014](0014-mouse-support.md).
-- The logo is static.
+- The logo is static (changed by ADR 0035).

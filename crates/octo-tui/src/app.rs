@@ -469,6 +469,16 @@ struct View {
     splits: Option<Splits>,
 }
 
+/// How many agents are in each state, as the status line shows it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StateCounts {
+    /// Those that need the user, whatever their state.
+    pub waiting: usize,
+    pub working: usize,
+    pub idle: usize,
+    pub exited: usize,
+}
+
 pub struct App {
     /// Every pane of the session, in every workspace.
     pub panes: Vec<PaneEntry>,
@@ -793,6 +803,26 @@ impl App {
             .iter()
             .filter(|p| p.info.needs_attention())
             .count()
+    }
+
+    /// Agents of every workspace by state. Each one is counted once, and
+    /// needing attention wins over the state.
+    pub fn state_counts(&self) -> StateCounts {
+        let mut counts = StateCounts::default();
+        for p in &self.panes {
+            let n = if p.info.needs_attention() {
+                &mut counts.waiting
+            } else {
+                match p.info.state {
+                    AgentState::Waiting => &mut counts.waiting,
+                    AgentState::Working | AgentState::Starting => &mut counts.working,
+                    AgentState::Idle => &mut counts.idle,
+                    AgentState::Exited { .. } => &mut counts.exited,
+                }
+            };
+            *n += 1;
+        }
+        counts
     }
 
     fn set_flash(&mut self, msg: impl Into<String>) {
@@ -4470,6 +4500,30 @@ mod tests {
         assert_eq!(a.overview_order(), [4, 3, 1, 2].map(PaneId));
         assert_eq!(a.waiting_count(), 3);
         assert_eq!(a.waiting_in(WorkspaceId(1)), 3);
+    }
+
+    #[test]
+    fn state_counts_count_every_agent_once() {
+        let a = app(vec![
+            info(1, AgentState::Starting),
+            info(2, AgentState::Working),
+            info(3, AgentState::Waiting),
+            info(4, AgentState::Idle),
+            in_ws(5, 2, AgentState::Exited { code: Some(0) }),
+            failing_pr(6, AgentState::Idle),
+        ]);
+        let c = a.state_counts();
+        assert_eq!(
+            c,
+            StateCounts {
+                waiting: 2,
+                working: 2,
+                idle: 1,
+                exited: 1,
+            }
+        );
+        assert_eq!(c.waiting, a.waiting_count());
+        assert_eq!(c.waiting + c.working + c.idle + c.exited, a.panes.len());
     }
 
     #[test]

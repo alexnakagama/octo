@@ -60,6 +60,9 @@ impl Default for Theme {
     }
 }
 
+/// Coral to violet, for themes whose colors can't be blended.
+const LOGO_RAMP: [u8; 7] = [209, 210, 211, 212, 177, 141, 135];
+
 type Preset = (&'static str, fn() -> Theme);
 
 /// Every theme by the name used to pick it.
@@ -75,10 +78,35 @@ const fn rgb(hex: u32) -> Color {
     Color::from_u32(hex)
 }
 
+/// The color a fraction `t` of the way from `a` to `b`.
+fn lerp(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> Color {
+    let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+    Color::Rgb(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
 impl Theme {
     /// Every preset by name, in the order they are listed.
     pub fn presets() -> impl ExactSizeIterator<Item = (&'static str, Theme)> {
         PRESETS.iter().map(|(name, preset)| (*name, preset()))
+    }
+
+    /// The logo's color a fraction `t` (0 to 1) along its gradient.
+    pub fn logo_color(&self, t: f32) -> Color {
+        let t = t.clamp(0.0, 1.0);
+        match (self.accent, self.waiting, self.error) {
+            (Color::Rgb(ar, ag, ab), Color::Rgb(wr, wg, wb), Color::Rgb(er, eg, eb)) => {
+                let (accent, waiting, error) = ((ar, ag, ab), (wr, wg, wb), (er, eg, eb));
+                if t <= 0.5 {
+                    lerp(accent, waiting, t * 2.0)
+                } else {
+                    lerp(waiting, error, t * 2.0 - 1.0)
+                }
+            }
+            _ => {
+                let step = (t * (LOGO_RAMP.len() - 1) as f32).round() as usize;
+                Color::Indexed(LOGO_RAMP[step])
+            }
+        }
     }
 
     /// The preset called `name`.
@@ -229,6 +257,24 @@ mod tests {
         for ((name, theme), (expected, preset)) in listed.into_iter().zip(PRESETS) {
             assert_eq!((name, theme), (expected, preset()));
         }
+    }
+
+    #[test]
+    fn logo_color_blends_rgb_themes() {
+        let theme = Theme::catppuccin_mocha();
+        assert_eq!(theme.logo_color(-1.0), theme.accent);
+        assert_eq!(theme.logo_color(0.5), theme.waiting);
+        assert_eq!(theme.logo_color(2.0), theme.error);
+        assert_ne!(theme.logo_color(0.25), theme.accent);
+        assert_ne!(theme.logo_color(0.25), theme.waiting);
+    }
+
+    #[test]
+    fn logo_color_uses_a_ramp_for_named_colors() {
+        let theme = Theme::default();
+        assert_eq!(theme.logo_color(-1.0), Color::Indexed(209));
+        assert_eq!(theme.logo_color(0.5), Color::Indexed(212));
+        assert_eq!(theme.logo_color(2.0), Color::Indexed(135));
     }
 
     #[test]

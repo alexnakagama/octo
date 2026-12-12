@@ -28,7 +28,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0031](decisions/0031-command-palette.md) (command palette),
 [0032](decisions/0032-grouped-sidebar.md) (grouped sidebar),
 [0033](decisions/0033-slim-sidebar.md) (slim sidebar),
-[0034](decisions/0034-new-agent-dialog.md) (new agent dialog).
+[0034](decisions/0034-new-agent-dialog.md) (new agent dialog),
+[0035](decisions/0035-status-line-and-logo.md) (status line and living logo).
 
 ## Processes
 
