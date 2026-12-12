@@ -1,3 +1,5 @@
+Status: done 2026-12-12
+
 # New agent dialog
 **Goal:** `Ctrl-B c`, the welcome screen and the split picker's "new …" rows open one form: task, agent, name, worktree. The agent starts already working on the task.   **ADR:** 0034 (written last); amends 0005, 0018, 0023
 

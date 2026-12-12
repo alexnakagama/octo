@@ -1,6 +1,6 @@
 # ADR 0005: Git worktree per agent
 
-Status: amended by [0006](0006-review-and-merge.md) (discarding a worktree uses `--force`)
+Status: amended by [0006](0006-review-and-merge.md) (discarding a worktree uses `--force`) and [0034](0034-new-agent-dialog.md) (the TUI toggle is a form field)
 Date: 2026-12-11
 
 ## Context

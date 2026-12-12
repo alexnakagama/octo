@@ -1,6 +1,6 @@
 //! Client state and input handling. No I/O: events in, [`Action`]s out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ use crate::mirror::PaneMirror;
 use crate::palette::{self, PaletteLine, PaletteRow};
 use crate::review::{self, Comment, Parsed, RowKind};
 use crate::select::Selection;
+use crate::spawn::{Field, SpawnForm};
 use crate::split::{Dir, Side, Splits};
 use crate::theme::Theme;
 use crate::view::Target;
@@ -133,19 +134,13 @@ pub enum Mode {
     Normal,
     /// The prefix key was pressed; the next key is an octo command.
     Prefix,
-    /// Choosing an agent profile to start.
-    Spawn {
-        selected: usize,
-        /// Give the agent its own git worktree.
-        worktree: bool,
-    },
+    /// Filling the new agent form, held in [`App::spawn`].
+    Spawn,
     /// Choosing what fills a new split of the focused pane; the rows are
     /// [`App::split_choices`].
     SplitPick {
         dir: Dir,
         selected: usize,
-        /// Give a new agent its own git worktree.
-        worktree: bool,
     },
     /// Looking through the focused pane's history; keys aren't forwarded.
     Scroll,
@@ -498,6 +493,12 @@ pub struct App {
     awaiting_workspace: bool,
     /// Set while [`Mode::Diff`] is open, or a merge is confirmed from it.
     pub diff: Option<DiffView>,
+    /// The new agent form; `Some` exactly while in [`Mode::Spawn`].
+    pub spawn: Option<SpawnForm>,
+    /// The worktree choice last sent, where the next form starts.
+    spawn_worktree: bool,
+    /// The forms of the starts not answered yet, oldest first.
+    sent_spawns: VecDeque<SpawnForm>,
     /// Review comments not sent yet, kept until the pane goes.
     pub drafts: HashMap<PaneId, Vec<Comment>>,
     /// Pastes whose Enter is still to go: the pane, when it was pasted and
@@ -548,14 +549,6 @@ impl App {
             .into_iter()
             .map(|info| PaneEntry::new(info, Size::DEFAULT))
             .collect();
-        let mode = if panes.is_empty() && !welcome.profiles.is_empty() {
-            Mode::Spawn {
-                selected: 0,
-                worktree: false,
-            }
-        } else {
-            Mode::Normal
-        };
         let mut workspaces = welcome.workspaces;
         workspaces.sort_by_key(|w| w.id);
         let current = workspaces.first().map_or(WorkspaceId(1), |w| w.id);
@@ -563,7 +556,8 @@ impl App {
             .iter()
             .find(|p| p.info.workspace == current)
             .map(|p| p.info.id);
-        App {
+        let empty = panes.is_empty() && !welcome.profiles.is_empty();
+        let mut app = App {
             focused: first,
             splits: first.map(Splits::new),
             panes,
@@ -574,8 +568,11 @@ impl App {
             workspaces,
             current,
             views: HashMap::new(),
-            mode,
+            mode: Mode::Normal,
             diff: None,
+            spawn: None,
+            spawn_worktree: false,
+            sent_spawns: VecDeque::new(),
             drafts: HashMap::new(),
             pending_enter: Vec::new(),
             profiles: welcome.profiles,
@@ -599,7 +596,11 @@ impl App {
             selection: None,
             mouse,
             saved_theme: Theme::default(),
+        };
+        if empty {
+            app.open_spawn(0, None);
         }
+        app
     }
 
     /// The colors to draw with: the highlighted preset while the theme picker
@@ -1044,6 +1045,7 @@ impl App {
                 }
             }
             ServerMsg::Spawned { pane } => {
+                self.sent_spawns.pop_front();
                 if self.panes.iter().any(|p| p.info.id == pane) {
                     self.show_new(pane);
                 } else {
@@ -1052,6 +1054,7 @@ impl App {
             }
             ServerMsg::Error { message } => {
                 self.pending_split = None;
+                self.reopen_spawn();
                 self.set_flash(message);
             }
             ServerMsg::Notice { message } => self.set_flash(message),
@@ -1162,6 +1165,20 @@ impl App {
         }
         self.diff = Some(diff);
         self.mode = Mode::Diff;
+    }
+
+    /// Brings back the form of a start that failed, unless the user is busy
+    /// with something else. The error doesn't say which request it answers,
+    /// so the oldest start still pending is taken to be it.
+    fn reopen_spawn(&mut self) {
+        let Some(form) = self.sent_spawns.pop_front() else {
+            return;
+        };
+        let blank = |f: &SpawnForm| f.task.is_empty() && f.name.is_none();
+        if self.mode == Mode::Normal || self.spawn.as_ref().is_some_and(blank) {
+            self.spawn = Some(form);
+            self.mode = Mode::Spawn;
+        }
     }
 
     /// Shows an agent we spawned, in the split the picker asked for if any.
@@ -1944,6 +1961,10 @@ impl App {
 
     pub fn on_paste(&mut self, text: String) -> Vec<Action> {
         self.selection = None;
+        if let Some(form) = self.spawn.as_mut() {
+            form.paste(&text);
+            return Vec::new();
+        }
         let replying = self.reply.as_ref().map(|r| r.kind);
         let palette = matches!(self.mode, Mode::Palette { .. });
         if palette || matches!(self.mode, Mode::Prompt(_)) || replying == Some(ReplyKind::Text) {
@@ -1983,12 +2004,8 @@ impl App {
                 self.mode = Mode::Normal;
                 self.on_key_prefix(key)
             }
-            Mode::Spawn { selected, worktree } => self.on_key_spawn(key, selected, worktree),
-            Mode::SplitPick {
-                dir,
-                selected,
-                worktree,
-            } => self.on_key_split_pick(key, dir, selected, worktree),
+            Mode::Spawn => self.on_key_spawn(key),
+            Mode::SplitPick { dir, selected } => self.on_key_split_pick(key, dir, selected),
             Mode::Scroll => self.on_key_scroll(key),
             Mode::Diff => self.on_key_diff(key),
             Mode::Confirm(pending) => self.on_key_confirm(key, pending),
@@ -2732,7 +2749,7 @@ impl App {
             return Vec::new();
         }
         if key.code == KeyCode::Enter && key.modifiers.is_empty() && self.workspace_empty() {
-            self.open_spawn();
+            self.open_spawn(0, None);
             return Vec::new();
         }
         let Some(entry) = self.focused_entry() else {
@@ -2752,15 +2769,14 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// Opens the agent list, or says why there is none.
-    fn open_spawn(&mut self) {
+    /// Opens the new agent form with the profile at index `profile` chosen,
+    /// or says why there is none.
+    fn open_spawn(&mut self, profile: usize, split: Option<(PaneId, Dir)>) {
         if self.profiles.is_empty() {
             self.set_flash("the server offers no agent profiles");
         } else {
-            self.mode = Mode::Spawn {
-                selected: 0,
-                worktree: false,
-            };
+            self.spawn = Some(SpawnForm::new(profile, self.spawn_worktree, split));
+            self.mode = Mode::Spawn;
         }
     }
 
@@ -2810,7 +2826,7 @@ impl App {
 
     fn run_command(&mut self, command: Command) -> Vec<Action> {
         match command {
-            Command::Spawn => self.open_spawn(),
+            Command::Spawn => self.open_spawn(0, None),
             Command::SplitRight => self.open_split_pick(Dir::Right),
             Command::SplitDown => self.open_split_pick(Dir::Down),
             Command::Unsplit => self.unsplit(),
@@ -2926,10 +2942,10 @@ impl App {
         Vec::new()
     }
 
-    /// The request to start an agent of the profile at index `profile` in the
-    /// current workspace.
-    fn spawn_request(&self, profile: usize, worktree: bool) -> Option<SpawnRequest> {
-        let profile = self.profiles.get(profile)?;
+    /// The request to start the agent `form` describes in the current
+    /// workspace.
+    fn spawn_request(&self, form: &SpawnForm) -> Option<SpawnRequest> {
+        let profile = self.profiles.get(form.profile)?;
         let ws_cwd = self
             .workspaces
             .iter()
@@ -2942,7 +2958,9 @@ impl App {
                 self.cwd.clone()
             },
             workspace: Some(self.current),
-            worktree,
+            worktree: form.worktree,
+            name: form.name(),
+            prompt: form.prompt(),
             ..SpawnRequest::profile(profile.clone())
         })
     }
@@ -2950,99 +2968,98 @@ impl App {
     /// Opens the split picker for the focused pane.
     pub(crate) fn open_split_pick(&mut self, dir: Dir) {
         if self.focused.is_some() {
-            self.mode = Mode::SplitPick {
-                dir,
-                selected: 0,
-                worktree: false,
-            };
+            self.mode = Mode::SplitPick { dir, selected: 0 };
         }
     }
 
-    fn on_key_split_pick(
-        &mut self,
-        key: KeyEvent,
-        dir: Dir,
-        selected: usize,
-        worktree: bool,
-    ) -> Vec<Action> {
+    fn on_key_split_pick(&mut self, key: KeyEvent, dir: Dir, selected: usize) -> Vec<Action> {
         let len = self.split_choices().len();
-        let set = |app: &mut App, selected: usize, worktree: bool| {
-            app.mode = Mode::SplitPick {
-                dir,
-                selected,
-                worktree,
-            };
+        let set = |app: &mut App, selected: usize| {
+            app.mode = Mode::SplitPick { dir, selected };
         };
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                set(self, (selected + len - 1) % len.max(1), worktree)
-            }
-            KeyCode::Down | KeyCode::Char('j') => set(self, (selected + 1) % len.max(1), worktree),
-            KeyCode::Char('w') => set(self, selected, !worktree),
-            KeyCode::Enter => return self.choose_split(dir, selected, worktree),
-            KeyCode::Char(d @ '1'..='9') => {
-                return self.choose_split(dir, usize::from(d as u8 - b'1'), worktree);
-            }
+            KeyCode::Up | KeyCode::Char('k') => set(self, (selected + len - 1) % len.max(1)),
+            KeyCode::Down | KeyCode::Char('j') => set(self, (selected + 1) % len.max(1)),
+            KeyCode::Enter => self.choose_split(dir, selected),
+            KeyCode::Char(d @ '1'..='9') => self.choose_split(dir, usize::from(d as u8 - b'1')),
             KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
             _ => {}
         }
         Vec::new()
     }
 
-    fn choose_split(&mut self, dir: Dir, index: usize, worktree: bool) -> Vec<Action> {
+    fn choose_split(&mut self, dir: Dir, index: usize) {
         self.mode = Mode::Normal;
         let (Some(at), Some(choice)) = (self.focused, self.split_choices().get(index).copied())
         else {
-            return Vec::new();
+            return;
         };
         match choice {
-            SplitChoice::Pane(id) => {
-                self.show_split(id, at, dir);
-                Vec::new()
-            }
-            SplitChoice::New(profile) => {
-                let Some(req) = self.spawn_request(profile, worktree) else {
-                    return Vec::new();
-                };
-                self.pending_split = Some((at, dir));
-                vec![Action::Send(ClientMsg::Spawn(req))]
-            }
+            SplitChoice::Pane(id) => self.show_split(id, at, dir),
+            SplitChoice::New(profile) => self.open_spawn(profile, Some((at, dir))),
         }
     }
 
-    fn on_key_spawn(&mut self, key: KeyEvent, selected: usize, worktree: bool) -> Vec<Action> {
-        let len = self.profiles.len();
-        let choose = |app: &mut App, i: usize| {
-            app.mode = Mode::Normal;
-            app.spawn_request(i, worktree)
-                .map(|req| vec![Action::Send(ClientMsg::Spawn(req))])
-                .unwrap_or_default()
+    fn on_key_spawn(&mut self, key: KeyEvent) -> Vec<Action> {
+        let len = self.profiles.len().max(1);
+        let Some(form) = self.spawn.as_mut() else {
+            self.mode = Mode::Normal;
+            return Vec::new();
         };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.mode = Mode::Spawn {
-                    selected: (selected + len - 1) % len.max(1),
-                    worktree,
-                };
+            KeyCode::Char('j') if ctrl => form.newline(),
+            KeyCode::Char('n') if ctrl => return self.send_spawn(true),
+            KeyCode::Enter if alt || shift => form.newline(),
+            KeyCode::Enter => return self.send_spawn(false),
+            KeyCode::BackTab | KeyCode::Up => form.field = form.field.prev(),
+            KeyCode::Tab if shift => form.field = form.field.prev(),
+            KeyCode::Tab | KeyCode::Down => form.field = form.field.next(),
+            KeyCode::Left => form.profile = (form.profile + len - 1) % len,
+            KeyCode::Right => form.profile = (form.profile + 1) % len,
+            KeyCode::Backspace => form.backspace(),
+            KeyCode::Char(c) if !ctrl && !alt => {
+                if c == ' ' && form.field == Field::Worktree {
+                    form.worktree = !form.worktree;
+                } else {
+                    form.type_char(c);
+                }
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.mode = Mode::Spawn {
-                    selected: (selected + 1) % len.max(1),
-                    worktree,
-                };
+            KeyCode::Esc => {
+                self.spawn = None;
+                self.mode = Mode::Normal;
             }
-            KeyCode::Char('w') => {
-                self.mode = Mode::Spawn {
-                    selected,
-                    worktree: !worktree,
-                };
-            }
-            KeyCode::Enter => return choose(self, selected),
-            KeyCode::Char(d @ '1'..='9') => return choose(self, usize::from(d as u8 - b'1')),
-            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
             _ => {}
         }
         Vec::new()
+    }
+
+    /// Starts the agent of the form, closing it unless `keep_open`, which
+    /// leaves it ready for another task.
+    fn send_spawn(&mut self, keep_open: bool) -> Vec<Action> {
+        let Some(mut form) = self.spawn.take() else {
+            return Vec::new();
+        };
+        let Some(req) = self.spawn_request(&form) else {
+            self.mode = Mode::Normal;
+            return Vec::new();
+        };
+        self.spawn_worktree = form.worktree;
+        self.sent_spawns.push_back(form.clone());
+        if let Some(split) = form.split.take() {
+            self.pending_split = Some(split);
+        }
+        if keep_open {
+            form.task.clear();
+            form.name = None;
+            form.field = Field::Task;
+            self.spawn = Some(form);
+        } else {
+            self.mode = Mode::Normal;
+        }
+        vec![Action::Send(ClientMsg::Spawn(req))]
     }
 }
 
@@ -3245,8 +3262,9 @@ mod tests {
     fn split_pick_new_agent_splits_when_it_arrives_in_either_order() {
         let mut a = app(vec![info(1, AgentState::Idle)]);
         a.open_split_pick(Dir::Right);
-        let out = a.on_key(press(KeyCode::Enter));
-        assert!(matches!(out[..], [Action::Send(ClientMsg::Spawn(_))]));
+        assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+        assert_eq!(a.mode, Mode::Spawn);
+        spawned(a.on_key(press(KeyCode::Enter)));
         a.on_server(ServerMsg::Spawned { pane: PaneId(2) });
         a.on_server(ServerMsg::PaneAdded(info(2, AgentState::Starting)));
         assert_eq!(
@@ -3256,6 +3274,8 @@ mod tests {
         assert_eq!(a.focused(), Some(PaneId(2)));
 
         a.open_split_pick(Dir::Down);
+        // The first agent is hidden no more, so the profiles come first.
+        a.on_key(press(KeyCode::Enter));
         a.on_key(press(KeyCode::Enter));
         a.on_server(ServerMsg::PaneAdded(info(3, AgentState::Starting)));
         a.on_server(ServerMsg::Spawned { pane: PaneId(3) });
@@ -3268,6 +3288,7 @@ mod tests {
         let mut a = app(vec![info(1, AgentState::Idle)]);
         a.open_split_pick(Dir::Right);
         a.on_key(press(KeyCode::Enter));
+        a.on_key(press(KeyCode::Enter));
         a.on_server(ServerMsg::Error {
             message: "no".into(),
         });
@@ -3277,10 +3298,35 @@ mod tests {
     }
 
     #[test]
+    fn split_pick_new_opens_the_form_for_that_profile() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.open_split_pick(Dir::Down);
+        // `w` is no shortcut here any more.
+        a.on_key(press(KeyCode::Char('w')));
+        a.on_key(press(KeyCode::Char('2')));
+        assert_eq!(a.mode, Mode::Spawn);
+        assert_eq!(
+            a.spawn,
+            Some(SpawnForm::new(1, false, Some((PaneId(1), Dir::Down))))
+        );
+        // A failed start keeps the split it was for.
+        spawned(a.on_key(press(KeyCode::Enter)));
+        fail(&mut a);
+        assert_eq!(
+            a.spawn.as_ref().unwrap().split,
+            Some((PaneId(1), Dir::Down))
+        );
+        a.on_key(press(KeyCode::Esc));
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.splits.as_ref().unwrap().leaves(), vec![PaneId(1)]);
+    }
+
+    #[test]
     fn split_pick_target_gone_falls_back_to_show() {
         let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
         a.open_split_pick(Dir::Right);
         a.on_key(press(KeyCode::Down));
+        a.on_key(press(KeyCode::Enter));
         a.on_key(press(KeyCode::Enter));
         a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
         a.on_server(ServerMsg::PaneAdded(info(3, AgentState::Idle)));
@@ -3494,14 +3540,9 @@ mod tests {
     #[test]
     fn empty_session_opens_spawn_menu_and_spawns_in_cwd() {
         let mut a = app(vec![]);
-        assert_eq!(
-            a.mode,
-            Mode::Spawn {
-                selected: 0,
-                worktree: false
-            }
-        );
-        a.on_key(press(KeyCode::Down));
+        assert_eq!(a.mode, Mode::Spawn);
+        assert_eq!(a.spawn, Some(SpawnForm::new(0, false, None)));
+        a.on_key(press(KeyCode::Right));
         let actions = a.on_key(press(KeyCode::Enter));
         let [Action::Send(ClientMsg::Spawn(req))] = actions.as_slice() else {
             panic!("expected spawn, got {actions:?}")
@@ -3514,10 +3555,7 @@ mod tests {
 
     #[test]
     fn welcome_enter_opens_the_agent_list() {
-        let spawn = Mode::Spawn {
-            selected: 0,
-            worktree: false,
-        };
+        let spawn = Mode::Spawn;
         let mut a = app(vec![]);
         a.on_key(press(KeyCode::Esc));
         assert_eq!(a.mode, Mode::Normal);
@@ -3534,16 +3572,123 @@ mod tests {
         assert_eq!(a.mode, spawn);
     }
 
+    /// The one spawn request in `actions`.
+    fn spawned(actions: Vec<Action>) -> SpawnRequest {
+        match <[Action; 1]>::try_from(actions) {
+            Ok([Action::Send(ClientMsg::Spawn(req))]) => req,
+            other => panic!("expected spawn, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn spawn_menu_toggles_worktree() {
+    fn spawn_form_sends_the_task_and_a_name() {
         let mut a = app(vec![]);
-        a.on_key(press(KeyCode::Char('w')));
-        a.on_key(press(KeyCode::Down));
-        let actions = a.on_key(press(KeyCode::Enter));
-        let [Action::Send(ClientMsg::Spawn(req))] = actions.as_slice() else {
-            panic!("expected spawn, got {actions:?}")
-        };
-        assert!(req.worktree);
+        // Former shortcuts type into the task, and Ctrl chars are not typed.
+        type_text(&mut a, "jkwq1 go");
+        a.on_key(ctrl('a'));
+        let req = spawned(a.on_key(press(KeyCode::Enter)));
+        assert_eq!(req.profile, "claude");
+        assert_eq!(req.prompt.as_deref(), Some("jkwq1 go"));
+        assert_eq!(req.name.as_deref(), Some("jkwq1-go"));
+        assert_eq!((a.mode, a.spawn), (Mode::Normal, None));
+    }
+
+    #[test]
+    fn spawn_form_adds_lines_without_starting() {
+        let mut a = app(vec![]);
+        type_text(&mut a, "a");
+        assert!(a.on_key(ctrl('j')).is_empty());
+        type_text(&mut a, "b");
+        for modifiers in [KeyModifiers::ALT, KeyModifiers::SHIFT] {
+            assert!(
+                a.on_key(KeyEvent::new(KeyCode::Enter, modifiers))
+                    .is_empty()
+            );
+        }
+        type_text(&mut a, "c");
+        let req = spawned(a.on_key(press(KeyCode::Enter)));
+        assert_eq!(req.prompt.as_deref(), Some("a\nb\n\nc"));
+    }
+
+    #[test]
+    fn spawn_form_takes_a_paste_and_starts_without_a_task() {
+        let mut a = app(vec![]);
+        assert!(a.on_paste("one\r\ntwo".into()).is_empty());
+        assert_eq!(a.spawn.as_ref().unwrap().task, "one\ntwo");
+        a.on_key(press(KeyCode::Esc));
+        assert_eq!(a.spawn, None);
+        a.on_key(press(KeyCode::Enter));
+        let req = spawned(a.on_key(press(KeyCode::Enter)));
+        assert_eq!((req.name, req.prompt), (None, None));
+    }
+
+    #[test]
+    fn spawn_form_stays_open_on_ctrl_n() {
+        let mut a = app(vec![]);
+        type_text(&mut a, "first");
+        a.on_key(press(KeyCode::Tab));
+        a.on_key(press(KeyCode::Right));
+        a.on_key(press(KeyCode::Tab));
+        type_text(&mut a, "x");
+        let req = spawned(a.on_key(ctrl('n')));
+        assert_eq!(req.prompt.as_deref(), Some("first"));
+        assert_eq!(req.name.as_deref(), Some("firstx"));
+        assert_eq!(a.mode, Mode::Spawn);
+        assert_eq!(a.spawn, Some(SpawnForm::new(1, false, None)));
+    }
+
+    #[test]
+    fn spawn_form_remembers_the_worktree_choice() {
+        let mut a = app(vec![]);
+        a.on_key(press(KeyCode::BackTab));
+        a.on_key(press(KeyCode::Char(' ')));
+        assert!(spawned(a.on_key(press(KeyCode::Enter))).worktree);
+        a.on_key(press(KeyCode::Enter));
+        assert!(a.spawn.as_ref().unwrap().worktree);
+        // A choice that was not sent is forgotten.
+        a.on_key(press(KeyCode::Up));
+        a.on_key(press(KeyCode::Char(' ')));
+        a.on_key(press(KeyCode::Esc));
+        a.on_key(press(KeyCode::Enter));
+        assert!(a.spawn.as_ref().unwrap().worktree);
+    }
+
+    fn fail(a: &mut App) {
+        a.on_server(ServerMsg::Error {
+            message: "not a git repository".into(),
+        });
+    }
+
+    #[test]
+    fn spawn_error_brings_the_form_back() {
+        let mut a = app(vec![]);
+        type_text(&mut a, "task");
+        a.on_key(press(KeyCode::Enter));
+        fail(&mut a);
+        assert_eq!(a.mode, Mode::Spawn);
+        assert_eq!(a.spawn.as_ref().unwrap().task, "task");
+        assert_eq!(a.flash(), Some("not a git repository"));
+
+        // Over the blank form Ctrl-N leaves, too.
+        a.on_key(ctrl('n'));
+        fail(&mut a);
+        assert_eq!(a.spawn.as_ref().unwrap().task, "task");
+
+        // But never over something typed since.
+        a.on_key(ctrl('n'));
+        type_text(&mut a, "next");
+        fail(&mut a);
+        assert_eq!(a.spawn.as_ref().unwrap().task, "next");
+        assert_eq!(a.flash(), Some("not a git repository"));
+    }
+
+    #[test]
+    fn spawn_error_after_the_answer_brings_nothing_back() {
+        let mut a = app(vec![]);
+        a.on_key(press(KeyCode::Enter));
+        a.on_server(ServerMsg::Spawned { pane: PaneId(1) });
+        fail(&mut a);
+        assert_eq!((a.mode, a.spawn), (Mode::Normal, None));
     }
 
     #[test]

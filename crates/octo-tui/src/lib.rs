@@ -12,6 +12,7 @@ mod notify;
 mod palette;
 mod review;
 mod select;
+mod spawn;
 mod split;
 mod theme;
 mod view;

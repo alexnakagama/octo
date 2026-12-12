@@ -1,6 +1,6 @@
 # ADR 0018: Manual splits
 
-Status: Accepted
+Status: Accepted, amended by [ADR 0034](0034-new-agent-dialog.md) ("new" rows open a form)
 Date: 2026-12-11
 
 Supersedes the automatic grid of [ADR 0011](0011-tiled-layouts.md). Per-pane

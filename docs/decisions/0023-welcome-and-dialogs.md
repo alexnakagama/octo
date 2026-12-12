@@ -1,6 +1,6 @@
 # ADR 0023: Welcome screen and dialogs
 
-Status: Accepted
+Status: Accepted, amended by [ADR 0034](0034-new-agent-dialog.md) (the agent list is now a form)
 Date: 2026-12-11
 
 Builds on the color roles of [ADR 0019](0019-themes.md). Changes the empty screen,

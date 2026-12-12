@@ -92,12 +92,20 @@ To start with no panes at all, stop the daemon with `octo kill-server --forget`.
 
 ### Initial prompt and `octo send`
 
-`octo new claude -p "fix the failing test"` starts the agent already working on a
-task. `-p` is octo's own flag and is not passed on to the agent. The prompt is
-not saved, so a restored pane doesn't get it again. For the built-in `claude` and
-`codex` profiles it is appended to the command as `-- <prompt>`; for `shell`,
-config profiles and custom `-- cmd` commands it is typed into the pane right after
-it starts.
+In the TUI, `Ctrl-B c` (and the welcome screen, and "new …" in the split picker)
+opens a form with a task, an agent, a name and a worktree toggle. Enter starts the
+agent on the task; Ctrl-N starts it and keeps the form open for the next one. Ctrl-J
+(or Alt-Enter, Shift-Enter) adds a line to the task, Tab and ↑/↓ change field, ←/→
+change the agent, Space toggles the worktree and Esc cancels. The name is suggested
+from the task until you edit it ([ADR 0034](decisions/0034-new-agent-dialog.md)).
+
+From the command line, `octo new claude -p "fix the failing test"` starts the agent
+already working on a task. `-p` is octo's own flag and is not passed on to the agent.
+The prompt is not saved, so a restored pane doesn't get it again. For the built-in
+`claude` and `codex` profiles it is appended to the command as `-- <prompt>`; for
+`shell`, config profiles and custom `-- cmd` commands it is typed into the pane right
+after it starts, line breaks included, followed by Enter, so a program such as a shell
+may run each line on its own.
 
 `octo send <pane> "<text>"` types text into a running pane and presses Enter
 (`--no-enter` skips it). `<pane>` is a pane id or a name; a name shared by several

@@ -1,6 +1,6 @@
 # ADR 0010: Initial prompt and `octo send`
 
-Status: Accepted
+Status: Accepted, amended by [ADR 0034](0034-new-agent-dialog.md) (the TUI sends a prompt)
 Date: 2026-12-11
 
 ## Context

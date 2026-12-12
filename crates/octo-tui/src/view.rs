@@ -21,6 +21,7 @@ use crate::cards::{self, Grid};
 use crate::commands::{Command, Entry, GROUPS, Group};
 use crate::palette::{PaletteLine, PaletteRow};
 use crate::review::{self, Comment, RowKind};
+use crate::spawn::{Field, SpawnForm, suggest_name};
 use crate::split::{Dir, Divider, MIN_TILE};
 use crate::theme::Theme;
 use crate::widget::TermView;
@@ -32,6 +33,8 @@ const MIN_WIDTH_FOR_SIDEBAR: u16 = SIDEBAR_WIDTH + 40;
 const RAIL_WIDTH: u16 = 5;
 /// Below this total width there is no rail either.
 const MIN_WIDTH_FOR_RAIL: u16 = RAIL_WIDTH + 40;
+/// Widest the welcome screen's new agent form gets.
+const WELCOME_COLUMNS: u16 = 60;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// The octopus and name on the welcome screen.
@@ -482,19 +485,14 @@ pub fn draw(f: &mut Frame, app: &App) {
     if app.mode == Mode::Prefix {
         draw_prefix_menu(f, app, areas.status);
     }
-    if let Mode::Spawn { selected, worktree } = app.mode
+    if let Some(form) = &app.spawn
         && !app.workspace_empty()
     {
         // On the welcome screen the list is built in.
-        draw_spawn_menu(f, app, selected, worktree);
+        draw_spawn_dialog(f, app, form);
     }
-    if let Mode::SplitPick {
-        dir,
-        selected,
-        worktree,
-    } = app.mode
-    {
-        draw_split_menu(f, app, dir, selected, worktree);
+    if let Mode::SplitPick { dir, selected } = app.mode {
+        draw_split_menu(f, app, dir, selected);
     }
     if let Mode::Overview { selected } = app.mode {
         draw_overview(f, app, selected);
@@ -607,7 +605,7 @@ fn fades_background(app: &App, screen: Rect) -> bool {
     }
     match app.mode {
         // On the welcome screen the agent list is the screen itself.
-        Mode::Spawn { .. } => !app.workspace_empty(),
+        Mode::Spawn => !app.workspace_empty(),
         Mode::Confirm(_)
         | Mode::SplitPick { .. }
         | Mode::Overview { .. }
@@ -1280,22 +1278,18 @@ fn draw_welcome(f: &mut Frame, app: &App, main: Rect) {
 
     let muted = |s: String| Line::from(s).fg(theme.muted);
     let no_profiles = || Line::from("The server offers no agent profiles.");
-    // The body is a heading, the agent list (if open) and a footer.
-    let (head, items, selected, footer) = match app.mode {
-        Mode::Spawn { selected, worktree } if !app.profiles.is_empty() => (
+    // The body is a heading over the new agent form (if open) or a footer.
+    let column = main.width.min(WELCOME_COLUMNS);
+    let (head, form, footer) = match &app.spawn {
+        Some(form) if !app.profiles.is_empty() => (
             Line::from("start an agent").bold(),
-            spawn_items(app),
-            selected,
-            vec![
-                muted(format!("worktree: {}", if worktree { "on" } else { "off" })),
-                muted("enter start  w worktree  esc close".into()),
-            ],
+            spawn_form_lines(app, form, column.into(), main.height.into()),
+            Vec::new(),
         ),
-        _ if app.profiles.is_empty() => (no_profiles(), Vec::new(), 0, Vec::new()),
+        _ if app.profiles.is_empty() => (no_profiles(), Vec::new(), Vec::new()),
         _ => (
             Line::from("press enter to start an agent").bold(),
             Vec::new(),
-            0,
             vec![muted(format!(
                 "{p} c new agent  {p} d detach",
                 p = app.prefix
@@ -1304,10 +1298,10 @@ fn draw_welcome(f: &mut Frame, app: &App, main: Rect) {
     };
 
     let rows = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
-    let list = rows(items.len());
-    // A blank line sets the footer apart.
-    let gap = u16::from(!footer.is_empty());
-    let body = list.saturating_add(1 + gap + rows(footer.len()));
+    let form_rows = rows(form.len());
+    // A blank line sets the form or the footer apart.
+    let gap = u16::from(!form.is_empty() || !footer.is_empty());
+    let body = form_rows.saturating_add(1 + gap + rows(footer.len()));
     let logo_width = rows(LOGO.iter().map(|l| width(l)).max().unwrap_or(0));
     let logo_rows = rows(LOGO.len()) + 1;
     let tagline_rows = 2;
@@ -1337,29 +1331,19 @@ fn draw_welcome(f: &mut Frame, app: &App, main: Rect) {
         y += tagline_rows;
     }
 
-    // On a tiny screen the list keeps its rows before the heading and footer.
-    let spare = main.height.saturating_sub(list);
-    if spare > 0 || list == 0 {
+    // On a tiny screen the form keeps its rows before the heading.
+    if main.height > form_rows {
         line(f, y, head);
         y += 1;
     }
-    if list > 0 {
-        let column = rows(app.profiles.iter().map(|p| width(p)).max().unwrap_or(0))
-            .saturating_add(6)
-            .max(20)
-            .min(main.width);
-        let footer_rows = rows(footer.len()).min(spare.saturating_sub(1));
-        let height = list.min(main.bottom().saturating_sub(y + footer_rows));
-        let x = main.x + (main.width - column) / 2;
-        let area = Rect::new(x, y, column, height).intersection(main);
-        let mut state = ListState::default().with_selected(Some(selected));
-        let widget = List::new(items).highlight_style(menu_highlight(&theme));
-        f.render_stateful_widget(widget, area, &mut state);
-        y += height;
-    }
-    // The gap is the first thing to give when the footer is squeezed.
-    if main.bottom().saturating_sub(y) > rows(footer.len()) {
+    // The gap is the first thing to give.
+    if main.bottom().saturating_sub(y) > form_rows.saturating_add(rows(footer.len())) {
         y += gap;
+    }
+    if !form.is_empty() {
+        let x = main.x + (main.width - column) / 2;
+        let area = Rect::new(x, y, column, form_rows).intersection(main);
+        f.render_widget(Paragraph::new(form), area);
     }
     for text in footer {
         line(f, y, text);
@@ -1805,7 +1789,20 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             key("esc"),
             Span::raw(" cancel"),
         ],
-        Mode::Spawn { .. } | Mode::SplitPick { .. } => vec![
+        Mode::Spawn => vec![
+            Span::raw(" "),
+            key("enter"),
+            Span::raw(" start  "),
+            key("^J"),
+            Span::raw(" new line  "),
+            key("tab"),
+            Span::raw(" next field  "),
+            key("^N"),
+            Span::raw(" start another  "),
+            key("esc"),
+            Span::raw(" cancel"),
+        ],
+        Mode::SplitPick { .. } => vec![
             Span::raw(" "),
             key("↑/↓"),
             Span::raw(" choose  "),
@@ -2211,51 +2208,162 @@ fn draw_theme_menu(f: &mut Frame, app: &App, selected: usize) {
     f.render_stateful_widget(List::new(items).block(block), area, &mut state);
 }
 
-/// The agent profiles as numbered menu rows.
-fn spawn_items(app: &App) -> Vec<ListItem<'static>> {
-    let muted = app.theme().muted;
-    app.profiles
-        .iter()
+/// Columns of the new agent form's labels.
+const SPAWN_LABEL: usize = 10;
+/// Most rows of the task shown at once.
+const TASK_ROWS: usize = 6;
+
+/// The new agent form in at most `height` rows of `width` columns. When short,
+/// the blank rows go first, then the fields without the focus.
+fn spawn_form_lines(
+    app: &App,
+    form: &SpawnForm,
+    width: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
+    let theme = app.theme();
+    let room = width.saturating_sub(SPAWN_LABEL);
+    let focused = |field: Field| form.field == field;
+    let cursor = |field: Field| if focused(field) { "▏" } else { "" };
+    let muted = Style::default().fg(theme.muted);
+
+    // A column is kept free for the cursor.
+    let task = review::wrap(&form.task, room.saturating_sub(1));
+    let first = task.len().saturating_sub(TASK_ROWS);
+    let mut task: Vec<Vec<Span>> = task
+        .into_iter()
+        .skip(first)
+        .map(|row| vec![Span::raw(row)])
+        .collect();
+    if let Some(last) = task.last_mut() {
+        last.push(Span::raw(cursor(Field::Task)));
+    }
+
+    // Scrolled sideways just far enough to show the chosen agent.
+    let chips: Vec<String> = app.profiles.iter().map(|p| format!(" {p} ")).collect();
+    let chosen = form.profile.min(chips.len().saturating_sub(1));
+    let mut start = 0;
+    while start < chosen
+        && chips[start..=chosen]
+            .iter()
+            .map(|c| self::width(c))
+            .sum::<usize>()
+            > room
+    {
+        start += 1;
+    }
+    let agents: Vec<Span> = chips
+        .into_iter()
         .enumerate()
-        .map(|(i, name)| {
-            ListItem::new(Line::from(vec![
-                Span::raw(format!(" {} ", i + 1)).fg(muted),
-                Span::raw(name.clone()),
-            ]))
+        .skip(start)
+        .map(|(i, chip)| {
+            if i == chosen {
+                Span::styled(chip, menu_highlight(&theme))
+            } else {
+                Span::raw(chip)
+            }
         })
-        .collect()
+        .collect();
+
+    let fit = |s: &str| truncate_start(s, room.saturating_sub(1));
+    let name = match &form.name {
+        Some(name) if !name.trim().is_empty() => {
+            vec![Span::raw(fit(name)), Span::raw(cursor(Field::Name))]
+        }
+        _ => match suggest_name(&form.task) {
+            // Typing adds to the suggestion, but replaces the profile name.
+            Some(name) if form.name.is_none() => vec![
+                Span::styled(fit(&name), muted),
+                Span::raw(cursor(Field::Name)),
+            ],
+            suggested => {
+                let fallback = suggested
+                    .or_else(|| app.profiles.get(form.profile).cloned())
+                    .unwrap_or_default();
+                vec![
+                    Span::raw(cursor(Field::Name)),
+                    Span::styled(fit(&fallback), muted),
+                ]
+            }
+        },
+    };
+
+    let worktree = if form.worktree { "[x] on" } else { "[ ] off" };
+
+    let mut fields = [
+        (Field::Task, "task", task),
+        (Field::Agent, "agent", vec![agents]),
+        (Field::Name, "name", vec![name]),
+        (Field::Worktree, "worktree", vec![vec![Span::raw(worktree)]]),
+    ]
+    .to_vec();
+    let rows = |fields: &[(Field, &str, Vec<Vec<Span>>)]| {
+        fields.iter().map(|(_, _, rows)| rows.len()).sum::<usize>()
+    };
+    let spaced = rows(&fields) + fields.len() - 1 <= height;
+    for field in [Field::Worktree, Field::Name, Field::Agent, Field::Task] {
+        if rows(&fields) > height && !focused(field) {
+            fields.retain(|(f, _, _)| *f != field);
+        }
+    }
+
+    let mut lines = Vec::new();
+    for (field, label, rows) in fields {
+        if spaced && !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        let style = if focused(field) {
+            Style::default().fg(theme.accent).bold()
+        } else {
+            Style::default()
+        };
+        for (i, row) in rows.into_iter().enumerate() {
+            let label = if i == 0 { label } else { "" };
+            let mut spans = vec![Span::styled(format!("{label:<SPAWN_LABEL$}"), style)];
+            spans.extend(row);
+            lines.push(Line::from(spans));
+        }
+    }
+    // Only a focused task can still be too tall: its end stays.
+    lines.split_off(lines.len().saturating_sub(height))
 }
 
-fn draw_spawn_menu(f: &mut Frame, app: &App, selected: usize, worktree: bool) {
-    let height = u16::try_from(app.profiles.len())
+fn draw_spawn_dialog(f: &mut Frame, app: &App, form: &SpawnForm) {
+    let mut screen = f.area();
+    screen.height = screen.height.saturating_sub(1);
+    let columns = 64.min(screen.width);
+    let title = match form.split {
+        None => " new agent ",
+        Some((_, Dir::Right)) => " new agent · split right ",
+        Some((_, Dir::Down)) => " new agent · split down ",
+    };
+    let block = overlay_block(&app.theme())
+        .title(title)
+        .padding(Padding::horizontal(1));
+    let width = block.inner(Rect::new(0, 0, columns, 3)).width;
+    let lines = spawn_form_lines(
+        app,
+        form,
+        width.into(),
+        screen.height.saturating_sub(2).into(),
+    );
+    let height = u16::try_from(lines.len())
         .unwrap_or(u16::MAX)
-        .saturating_add(2);
-    let width = 32;
-    let screen = f.area();
+        .saturating_add(2)
+        .min(screen.height);
     let area = Rect::new(
-        screen.x + screen.width.saturating_sub(width) / 2,
-        screen.y + screen.height.saturating_sub(height) / 2,
-        width,
+        screen.x + (screen.width - columns) / 2,
+        screen.y + (screen.height - height) / 2,
+        columns,
         height,
-    )
-    .intersection(screen);
-
-    let list = List::new(spawn_items(app))
-        .block(
-            overlay_block(&app.theme())
-                .title(" start an agent ")
-                .title_bottom(format!(
-                    " [w] worktree: {} ",
-                    if worktree { "on" } else { "off" }
-                )),
-        )
-        .highlight_style(menu_highlight(&app.theme()));
-    let mut state = ListState::default().with_selected(Some(selected));
+    );
+    let inner = block.inner(area);
     f.render_widget(Clear, area);
-    f.render_stateful_widget(list, area, &mut state);
+    f.render_widget(block, area);
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_split_menu(f: &mut Frame, app: &App, dir: Dir, selected: usize, worktree: bool) {
+fn draw_split_menu(f: &mut Frame, app: &App, dir: Dir, selected: usize) {
     let choices = app.split_choices();
     let height = u16::try_from(choices.len())
         .unwrap_or(u16::MAX)
@@ -2297,14 +2405,7 @@ fn draw_split_menu(f: &mut Frame, app: &App, dir: Dir, selected: usize, worktree
         Dir::Down => " split down ",
     };
     let list = List::new(items)
-        .block(
-            overlay_block(&app.theme())
-                .title(title)
-                .title_bottom(format!(
-                    " [w] worktree: {} ",
-                    if worktree { "on" } else { "off" }
-                )),
-        )
+        .block(overlay_block(&app.theme()).title(title))
         .highlight_style(menu_highlight(&app.theme()));
     let mut state = ListState::default().with_selected(Some(selected));
     f.render_widget(Clear, area);
@@ -2846,10 +2947,8 @@ mod tests {
     fn welcome_app() -> App {
         let mut app = many(0);
         app.profiles = vec!["claude".into(), "codex".into(), "shell".into()];
-        app.mode = Mode::Spawn {
-            selected: 0,
-            worktree: false,
-        };
+        app.mode = Mode::Spawn;
+        app.spawn = Some(SpawnForm::new(0, false, None));
         app
     }
 
@@ -2872,21 +2971,22 @@ mod tests {
             LOGO[2],
             TAGLINE,
             "start an agent",
-            "1 claude",
-            "3 shell",
-            "worktree: off",
-            "esc close",
+            "task      ▏",
+            " claude  codex  shell ",
+            "worktree  [ ] off",
+            "esc cancel",
         ] {
             assert!(text.contains(part), "missing {part} in\n{text}");
         }
         assert!(!text.contains('╭'), "no popup:\n{text}");
-        press(&mut app, KeyCode::Char('w'));
-        assert!(screen(&app, 80, 24).contains("worktree: on"));
+        press(&mut app, KeyCode::BackTab);
+        press(&mut app, KeyCode::Char(' '));
+        assert!(screen(&app, 80, 24).contains("[x] on"));
         press(&mut app, KeyCode::Esc);
         let text = screen(&app, 80, 24);
         assert!(text.contains("press enter to start an agent"));
         assert!(text.contains("c new agent"));
-        assert!(!text.contains("1 claude"));
+        assert!(!text.contains("worktree"));
         app.profiles.clear();
         assert!(screen(&app, 80, 24).contains("no agent profiles"));
     }
@@ -2895,13 +2995,13 @@ mod tests {
     fn welcome_drops_the_logo_when_short() {
         let app = welcome_app();
         // One status row, so `main` is one shorter than the screen.
-        let text = screen(&app, 80, 10);
+        let text = screen(&app, 80, 14);
         assert!(!text.contains(LOGO[2]), "{text}");
         assert!(text.contains(TAGLINE));
-        assert!(text.contains("3 shell") && text.contains("esc close"));
-        let text = screen(&app, 80, 8);
+        assert!(text.contains("task") && text.contains("worktree"));
+        let text = screen(&app, 80, 10);
         assert!(!text.contains(TAGLINE), "{text}");
-        assert!(text.contains("3 shell") && text.contains("esc close"));
+        assert!(text.contains("start an agent") && text.contains("worktree"));
     }
 
     #[test]
@@ -2912,10 +3012,12 @@ mod tests {
                 screen(&app, w, h);
             }
         }
-        // The selected agent stays in view.
-        press(&mut app, KeyCode::Down);
-        press(&mut app, KeyCode::Down);
-        assert!(screen(&app, 30, 3).contains("3 shell"));
+        // The focused field stays in view.
+        assert!(screen(&app, 40, 2).contains("task      ▏"));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
+        assert!(screen(&app, 40, 2).contains(" shell "));
     }
 
     #[test]
@@ -2944,6 +3046,62 @@ mod tests {
         second.name = "shell".into();
         app.on_server(ServerMsg::PaneAdded(second));
         app
+    }
+
+    #[test]
+    fn draws_the_spawn_dialog() {
+        let mut app = two_agent_app();
+        app.profiles = vec!["claude".into(), "codex".into()];
+        command(&mut app, 'c');
+        let text = screen(&app, 100, 24);
+        for part in [
+            " new agent ",
+            "task      ▏",
+            " claude  codex ",
+            "name      claude",
+            "[ ] off",
+            "^N start another",
+        ] {
+            assert!(text.contains(part), "missing {part} in\n{text}");
+        }
+
+        app.on_paste("fix the login bug\nand add a test".into());
+        let text = screen(&app, 100, 24);
+        assert!(text.contains("and add a test▏"), "{text}");
+        assert!(text.contains("name      fix-login-bug-add"), "{text}");
+
+        // Only the last rows of a long task show.
+        app.on_paste("\n3\n4\n5\n6\n7\nlast".into());
+        let text = screen(&app, 100, 24);
+        assert!(!text.contains("fix the login"), "{text}");
+        assert!(text.contains("last▏") && text.contains("[ ] off"), "{text}");
+
+        // Short: the focused field stays, the others go.
+        let text = screen(&app, 100, 6);
+        assert!(text.contains("last▏"), "{text}");
+        assert!(!text.contains("worktree"), "{text}");
+        press(&mut app, KeyCode::BackTab);
+        let text = screen(&app, 100, 4);
+        assert!(text.contains("worktree  [ ] off"), "{text}");
+        for width in [1, 8, 12, 30] {
+            for height in 1..12 {
+                screen(&app, width, height);
+            }
+        }
+
+        // The chosen agent is scrolled into view.
+        app.profiles = (0..12).map(|i| format!("agent-{i}")).collect();
+        app.spawn.as_mut().unwrap().profile = 11;
+        assert!(screen(&app, 100, 24).contains("agent-11"));
+    }
+
+    #[test]
+    fn draws_the_spawn_dialog_for_a_split() {
+        let mut app = two_agent_app();
+        app.open_split_pick(Dir::Down);
+        press(&mut app, KeyCode::Char('2'));
+        let text = screen(&app, 100, 24);
+        assert!(text.contains("new agent · split down"), "{text}");
     }
 
     #[test]
