@@ -141,6 +141,33 @@ octo writes the text to the clipboard with OSC 52, which also works over SSH, an
 nothing arrives over SSH or inside tmux, check that your terminal (or tmux's
 `set-clipboard`) allows OSC 52.
 
+## Reviewing changes
+
+On a pane with a worktree, prefix `v` shows what the agent changed, new files
+included. You can comment on lines and send every comment to the agent as one prompt.
+
+| Key                                  | Action                                          |
+|--------------------------------------|-------------------------------------------------|
+| `j`/`k`, arrows, PgUp/PgDn, `g`/`G`  | move the line cursor                            |
+| `]` / `[`                            | next / previous file                            |
+| `Space`                              | start or drop a range, within one hunk          |
+| `c`                                  | comment, or edit the comment ending on the line |
+| `x`                                  | delete that comment                             |
+| `s`                                  | send the comments                               |
+| `R`                                  | refresh the diff                                |
+| `m`                                  | merge                                           |
+| `Esc` / `q`                          | drop the range or close / close                 |
+
+A commented line has a `●` in the left column. Comments are kept when you close the
+diff, until you send them, close the pane or detach. After a refresh they follow their
+code; one whose code is gone is marked outdated and still sent.
+
+octo pastes the review and then presses Enter. It refuses while the agent is showing a
+permission prompt or has exited, or if the program doesn't accept pasted text. In a
+shell it only pastes, and you press Enter. Anything already typed in the agent's input
+box is sent with the review. Agents without hooks don't report permission prompts, so
+check the screen before sending to one.
+
 ## Scripting
 
 Scripts can drive panes and block until an agent finishes:

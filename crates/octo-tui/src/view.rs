@@ -14,6 +14,7 @@ use crate::age::age_label;
 use crate::app::{
     App, DiffView, MENU, MenuFor, Mode, NavRow, Pending, PromptFor, SidebarOrder, SplitChoice,
 };
+use crate::review::{Comment, RowKind};
 use crate::split::{Dir, Divider, MIN_TILE};
 use crate::theme::Theme;
 use crate::widget::TermView;
@@ -911,7 +912,8 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
     }
 
     if focused && let Some(diff) = &app.diff {
-        draw_diff(f, diff, theme, term);
+        let drafts = app.drafts.get(&diff.pane).map_or(&[][..], Vec::as_slice);
+        draw_diff(f, diff, drafts, theme, term);
         return;
     }
 
@@ -932,7 +934,8 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
     }
 }
 
-fn draw_diff(f: &mut Frame, diff: &DiffView, theme: &Theme, area: Rect) {
+/// The patch behind a one-column gutter that marks commented lines.
+fn draw_diff(f: &mut Frame, diff: &DiffView, drafts: &[Comment], theme: &Theme, area: Rect) {
     let base = Style::default().fg(theme.text).bg(theme.base);
     if diff.lines.is_empty() {
         f.render_widget(
@@ -944,25 +947,51 @@ fn draw_diff(f: &mut Frame, diff: &DiffView, theme: &Theme, area: Rect) {
     let lines: Vec<Line> = diff
         .lines
         .iter()
+        .enumerate()
         .skip(diff.offset)
         .take(usize::from(area.height))
-        .map(|line| {
-            let style = match line.as_bytes().first() {
-                Some(b'+') => Style::default().fg(theme.ok),
-                Some(b'-') => Style::default().fg(theme.error),
-                _ if line.starts_with("@@") => Style::default().fg(theme.accent),
+        .map(|(at, line)| {
+            // By kind, so that the `---` and `+++` headers aren't colored.
+            let style = match diff.parsed.rows.get(at).map(|r| r.kind) {
+                Some(RowKind::Added) => Style::default().fg(theme.ok),
+                Some(RowKind::Removed) => Style::default().fg(theme.error),
+                Some(RowKind::Hunk) => Style::default().fg(theme.accent),
                 _ => Style::default(),
             };
-            // File contents may hold tabs or escapes; never send them raw.
-            let text: String = line
-                .replace('\t', "    ")
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect();
-            Line::styled(text, style)
+            let mut marks = drafts
+                .iter()
+                .filter(|c| (c.rows.0..=c.rows.1).contains(&at))
+                .peekable();
+            let gutter = if marks.peek().is_none() {
+                Span::raw(" ")
+            } else if marks.any(|c| c.outdated) {
+                Span::styled("●", Style::default().fg(theme.warn))
+            } else {
+                Span::styled("●", Style::default().fg(theme.accent))
+            };
+            Line::from(vec![gutter, Span::styled(printable(line), style)])
         })
         .collect();
+    let shown = lines.len();
     f.render_widget(Paragraph::new(lines).style(base), area);
+
+    // The cursor, or the whole range, across the full width.
+    let (first, last) = diff.selected_rows();
+    for (y, at) in (area.y..).zip(diff.offset..diff.offset + shown) {
+        if (first..=last).contains(&at) {
+            let row = Rect::new(area.x, y, area.width, 1);
+            f.buffer_mut()
+                .set_style(row, Style::default().bg(theme.selection));
+        }
+    }
+}
+
+/// File contents may hold tabs or escapes; never send them raw.
+fn printable(s: &str) -> String {
+    s.replace('\t', "    ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
 }
 
 /// What the confirm dialog says about a pending action.
@@ -1048,6 +1077,14 @@ fn confirm_text(app: &App, pending: Pending) -> ConfirmText {
             theme.error,
         ),
     };
+    // Both close the agent, and its drafts go with it.
+    if let Pending::Merge(pane) | Pending::Discard(pane) = pending {
+        match app.drafts.get(&pane).map_or(0, Vec::len) {
+            0 => {}
+            1 => lines.push("1 unsent comment will be lost".to_owned()),
+            n => lines.push(format!("{n} unsent comments will be lost")),
+        }
+    }
     if info.is_some_and(|i| i.state == AgentState::Working) {
         lines.insert(0, "The agent is working.".to_owned());
     }
@@ -1161,30 +1198,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 Span::raw(" exit"),
             ]
         }
-        Mode::Diff => {
-            let truncated = app.diff.as_ref().is_some_and(|d| d.truncated);
-            vec![
-                Span::styled(
-                    if truncated {
-                        " DIFF (truncated) "
-                    } else {
-                        " DIFF "
-                    },
-                    badge(theme.warn),
-                ),
-                Span::raw(" "),
-                key("↑↓"),
-                Span::raw(" "),
-                key("PgUp/PgDn"),
-                Span::raw(" "),
-                key("g/G"),
-                Span::raw("  "),
-                key("m"),
-                Span::raw(" merge  "),
-                key("q"),
-                Span::raw(" exit"),
-            ]
-        }
+        Mode::Diff => diff_status(app, area.width),
         Mode::Confirm(pending) => {
             let mut spans = vec![Span::raw(" ")];
             spans.extend(confirm_keys(app, confirm_text(app, pending).verb));
@@ -1203,17 +1217,19 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             key("esc"),
             Span::raw(" cancel"),
         ],
-        Mode::Prompt(what) => vec![Span::styled(
-            format!(
-                " {}: {}▏",
-                match what {
-                    PromptFor::Rename(_) => "rename workspace",
-                    PromptFor::RenamePane(_) => "rename agent",
-                },
-                app.input
-            ),
-            badge(theme.accent),
-        )],
+        Mode::Prompt(what) => {
+            let label = match what {
+                PromptFor::Rename(_) => "rename workspace",
+                PromptFor::RenamePane(_) => "rename agent",
+                PromptFor::Comment => "comment",
+            };
+            // The end of a long input is where the typing happens.
+            let room = usize::from(area.width).saturating_sub(width(label) + 4);
+            vec![Span::styled(
+                format!(" {label}: {}▏", truncate_start(&app.input, room)),
+                badge(theme.accent),
+            )]
+        }
         Mode::ThemePick { .. } => vec![
             Span::raw(" "),
             key("↑/↓"),
@@ -1247,6 +1263,76 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             .style(Style::default().fg(theme.text).bg(theme.status_bg)),
         area,
     );
+}
+
+/// The status line of the diff view: the comment under the cursor, or else
+/// the keys.
+fn diff_status(app: &App, columns: u16) -> Vec<Span<'static>> {
+    let theme = app.theme();
+    let diff = app.diff.as_ref();
+    let drafts = diff
+        .and_then(|d| app.drafts.get(&d.pane))
+        .map_or(&[][..], Vec::as_slice);
+    let mut badge = " DIFF".to_owned();
+    if diff.is_some_and(|d| d.truncated) {
+        badge.push_str(" (truncated)");
+    }
+    match drafts.len() {
+        0 => {}
+        1 => badge.push_str(" · 1 comment"),
+        n => badge.push_str(&format!(" · {n} comments")),
+    }
+    badge.push(' ');
+    let mut spans = vec![
+        Span::styled(
+            badge,
+            Style::default().bg(theme.warn).fg(theme.on_accent).bold(),
+        ),
+        Span::raw(" "),
+    ];
+
+    // The one that `c` would edit comes before others that cover the row.
+    let under = diff.and_then(|d| {
+        let at = d.cursor;
+        let covers = |c: &&Comment| (c.rows.0..=c.rows.1).contains(&at);
+        let ending = drafts.iter().rfind(|c| c.rows.1 == at);
+        ending.or_else(|| drafts.iter().rfind(covers))
+    });
+    if let Some(comment) = under {
+        // Room is left for what follows on the line.
+        let waiting = match app.waiting_count() {
+            0 => 0,
+            n => width(&format!("   {n} waiting ")),
+        };
+        let flash = app.flash().map_or(0, |m| width(m) + 2);
+        let used: usize = spans.iter().map(Span::width).sum();
+        let room = usize::from(columns).saturating_sub(used + waiting + flash);
+        let outdated = if comment.outdated { "(outdated) " } else { "" };
+        let text = format!("{outdated}{}", printable(&comment.text));
+        spans.push(Span::raw(truncate(&text, room)));
+        return spans;
+    }
+
+    let key = |k: &'static str| Span::styled(k, Style::default().fg(theme.accent).bold());
+    spans.extend([
+        key("↑↓"),
+        Span::raw(" "),
+        key("PgUp/PgDn"),
+        Span::raw(" "),
+        key("g/G"),
+        Span::raw("  "),
+        key("c"),
+        Span::raw(" comment  "),
+        key("s"),
+        Span::raw(" send  "),
+        key("R"),
+        Span::raw(" refresh  "),
+        key("m"),
+        Span::raw(" merge  "),
+        key("q"),
+        Span::raw(" exit"),
+    ]);
+    spans
 }
 
 /// A titled column of the prefix menu: each command's key and what it does.
@@ -2186,6 +2272,92 @@ mod tests {
     }
 
     #[test]
+    fn draws_cursor_range_gutter_and_comments() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        command(&mut app, 'v');
+        app.on_server(ServerMsg::Diff {
+            pane: PaneId(1),
+            text: "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1,2 @@\n-old\n+new\n+more\n".into(),
+            truncated: false,
+        });
+        let buffer = |app: &App| {
+            let mut term = Terminal::new(TestBackend::new(110, 12)).unwrap();
+            term.draw(|f| draw(f, app)).unwrap();
+            term
+        };
+        let find = |term: &Terminal<TestBackend>, what: &str| {
+            (0..12u16)
+                .find_map(|y| {
+                    let row = row_text(term, y);
+                    row.find(what).map(|i| (row[..i].chars().count() as u16, y))
+                })
+                .unwrap_or_else(|| panic!("no {what}"))
+        };
+        let theme = app.theme();
+
+        let term = buffer(&app);
+        for part in ["c comment", "s send", "R refresh"] {
+            find(&term, part);
+        }
+        let cell =
+            |term: &Terminal<TestBackend>, at: (u16, u16)| term.backend().buffer()[at].clone();
+        let header = find(&term, "--- a/a");
+        assert_eq!(cell(&term, header).fg, theme.text);
+        assert_eq!(cell(&term, find(&term, "+++ b/a")).fg, theme.text);
+        assert_eq!(cell(&term, find(&term, "-old")).fg, theme.error);
+        assert_eq!(cell(&term, find(&term, "+new")).fg, theme.ok);
+        let first = find(&term, "diff --git");
+        assert_eq!(cell(&term, first).bg, theme.selection);
+        assert_ne!(cell(&term, header).bg, theme.selection);
+
+        // A comment on the two added lines.
+        for code in [KeyCode::Char('G'), KeyCode::Char('k'), KeyCode::Char(' ')] {
+            press(&mut app, code);
+        }
+        press(&mut app, KeyCode::Char('j'));
+        let term = buffer(&app);
+        for added in ["+new", "+more"] {
+            assert_eq!(cell(&term, find(&term, added)).bg, theme.selection);
+        }
+        for c in "cwhy".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        let term = buffer(&app);
+        for added in ["+new", "+more"] {
+            let (x, y) = find(&term, added);
+            let gutter = cell(&term, (x - 1, y));
+            assert_eq!((gutter.symbol(), gutter.fg), ("●", theme.accent));
+        }
+        let status = row_text(&term, 11);
+        assert!(status.contains("DIFF · 1 comment  why"), "{status}");
+        assert!(!status.contains("refresh"), "{status}");
+
+        // Once the code is gone the comment sits on the file, as outdated.
+        app.on_server(ServerMsg::Diff {
+            pane: PaneId(1),
+            text: "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+other\n".into(),
+            truncated: false,
+        });
+        press(&mut app, KeyCode::Char('g'));
+        let term = buffer(&app);
+        let (x, y) = find(&term, "diff --git");
+        assert_eq!(cell(&term, (x - 1, y)).fg, theme.warn);
+        assert!(row_text(&term, 11).contains("(outdated) why"));
+    }
+
+    #[test]
+    fn draws_the_end_of_a_long_prompt() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.mode = Mode::Prompt(PromptFor::Comment);
+        app.input = format!("start {} end", "x".repeat(100));
+        let text = screen(&app, 40, 10);
+        let status = text.lines().last().unwrap();
+        assert!(status.contains("comment: …"), "{status}");
+        assert!(status.contains("x end▏"), "{status}");
+    }
+
+    #[test]
     fn confirm_asks_before_merging_or_discarding() {
         let mut app = worktree_app(AgentState::Idle, 1);
         command(&mut app, 'm');
@@ -2212,6 +2384,35 @@ mod tests {
             "y discard",
         ] {
             assert!(text.contains(part), "missing {part} in\n{text}");
+        }
+    }
+
+    #[test]
+    fn confirm_warns_about_unsent_comments() {
+        for (key, count, warning) in [
+            ('m', 1, "1 unsent comment will be lost"),
+            ('X', 2, "2 unsent comments will be lost"),
+        ] {
+            let mut app = worktree_app(AgentState::Working, 1);
+            command(&mut app, 'v');
+            app.on_server(ServerMsg::Diff {
+                pane: PaneId(1),
+                text: "diff --git a/a b/a\n@@ -0,0 +1 @@\n+one\n".into(),
+                truncated: false,
+            });
+            for _ in 0..count {
+                // A range always adds a comment instead of editing one.
+                for c in " cx".chars() {
+                    press(&mut app, KeyCode::Char(c));
+                }
+                press(&mut app, KeyCode::Enter);
+            }
+            press(&mut app, KeyCode::Char('q'));
+            command(&mut app, key);
+            let text = screen(&app, 80, 24);
+            for part in [warning, "The agent is working.", "esc cancel"] {
+                assert!(text.contains(part), "missing {part} in\n{text}");
+            }
         }
     }
 

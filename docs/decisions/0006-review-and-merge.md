@@ -3,6 +3,8 @@
 Status: Accepted
 Date: 2026-12-11
 Amends: [ADR 0005](0005-worktree-per-agent.md)
+Amended by: [ADR 0024](0024-review-comments.md) (untracked files appear in the diff
+with their contents; comments on it)
 
 ## Context
 

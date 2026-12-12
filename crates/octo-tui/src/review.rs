@@ -1,0 +1,570 @@
+//! What the diff view knows about a patch: which file and line each row is.
+
+/// What a row of the patch is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowKind {
+    /// A file header, or anything else that isn't part of a hunk.
+    Meta,
+    Hunk,
+    Context,
+    Added,
+    Removed,
+}
+
+impl RowKind {
+    fn is_code(self) -> bool {
+        matches!(self, RowKind::Context | RowKind::Added | RowKind::Removed)
+    }
+}
+
+/// One line of the patch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Row {
+    /// Index into [`Parsed::files`].
+    pub file: Option<usize>,
+    /// Line number before the change.
+    pub old: Option<u32>,
+    /// Line number after the change.
+    pub new: Option<u32>,
+    pub kind: RowKind,
+}
+
+/// One file of the patch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffFile {
+    pub path: String,
+    /// The row of its `diff --git` line.
+    pub first_row: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Parsed {
+    pub files: Vec<DiffFile>,
+    /// One per line of the patch.
+    pub rows: Vec<Row>,
+}
+
+/// The hunk being read: the next line numbers and the lines still to come.
+#[derive(Default)]
+struct Hunk {
+    old: u32,
+    new: u32,
+    old_left: u32,
+    new_left: u32,
+}
+
+impl Hunk {
+    /// Reads `@@ -a,b +c,d @@`; a count that is left out is 1.
+    fn parse(header: &str) -> Option<Hunk> {
+        fn range(s: &str) -> Option<(u32, u32)> {
+            match s.split_once(',') {
+                Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+                None => Some((s.parse().ok()?, 1)),
+            }
+        }
+        let (old, rest) = header.strip_prefix("@@ -")?.split_once(" +")?;
+        let (new, _) = rest.split_once(" @@")?;
+        let (old, old_left) = range(old)?;
+        let (new, new_left) = range(new)?;
+        Some(Hunk {
+            old,
+            new,
+            old_left,
+            new_left,
+        })
+    }
+
+    /// The row of `line`, or `None` if the hunk is over.
+    fn take(&mut self, line: &str, file: Option<usize>) -> Option<Row> {
+        if line.starts_with('\\') {
+            return Some(Row {
+                file,
+                old: None,
+                new: None,
+                kind: RowKind::Meta,
+            });
+        }
+        if self.old_left == 0 && self.new_left == 0 {
+            return None;
+        }
+        // `diff.suppressBlankEmpty` leaves blank context lines empty.
+        let kind = match line.bytes().next() {
+            Some(b' ') | None => RowKind::Context,
+            Some(b'+') => RowKind::Added,
+            Some(b'-') => RowKind::Removed,
+            Some(_) => return None,
+        };
+        let mut row = Row {
+            file,
+            old: None,
+            new: None,
+            kind,
+        };
+        if kind != RowKind::Added {
+            row.old = Some(self.old);
+            self.old = self.old.saturating_add(1);
+            self.old_left = self.old_left.saturating_sub(1);
+        }
+        if kind != RowKind::Removed {
+            row.new = Some(self.new);
+            self.new = self.new.saturating_add(1);
+            self.new_left = self.new_left.saturating_sub(1);
+        }
+        Some(row)
+    }
+}
+
+/// Drops the quotes and escapes git puts around unusual names.
+fn unquote(name: &str) -> String {
+    let Some(inner) = name.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return name.to_owned();
+    };
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next().map(|c| match c {
+                't' => '\t',
+                'n' => '\n',
+                c => c,
+            })),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The new path in what follows `diff --git `.
+fn header_path(names: &str) -> String {
+    // Unchanged names come twice, which settles names with ` b/` in them.
+    let half = names.len() / 2;
+    if let (Some(a), Some(b)) = (names.get(..half), names.get(half + 1..))
+        && let (Some(a), Some(b)) = (a.strip_prefix("a/"), b.strip_prefix("b/"))
+        && a == b
+    {
+        return b.to_owned();
+    }
+    let new = match names.rfind(" \"b/") {
+        Some(at) => unquote(&names[at + 1..]),
+        None => match names.rfind(" b/") {
+            Some(at) => names[at + 1..].to_owned(),
+            None => unquote(names),
+        },
+    };
+    new.strip_prefix("b/").map(str::to_owned).unwrap_or(new)
+}
+
+/// The path of a `---` or `+++` line, `None` for `/dev/null`.
+fn marker_path(name: &str, prefix: &str) -> Option<String> {
+    // Git ends a name with spaces in it with a tab.
+    let name = unquote(name.strip_suffix('\t').unwrap_or(name));
+    name.strip_prefix(prefix).map(str::to_owned)
+}
+
+/// Finds the files and line numbers of a patch. Input that is cut short or
+/// isn't a patch gives [`RowKind::Meta`] rows.
+pub fn parse(lines: &[String]) -> Parsed {
+    let mut parsed = Parsed::default();
+    let mut file = None;
+    let mut hunk = Hunk::default();
+    for (at, line) in lines.iter().enumerate() {
+        if let Some(row) = hunk.take(line, file) {
+            parsed.rows.push(row);
+            continue;
+        }
+        hunk = Hunk::default();
+        let mut kind = RowKind::Meta;
+        if let Some(names) = line.strip_prefix("diff --git ") {
+            file = Some(parsed.files.len());
+            parsed.files.push(DiffFile {
+                path: header_path(names),
+                first_row: at,
+            });
+        } else if line.starts_with("untracked: ") {
+            file = None;
+        } else if let Some(next) = Hunk::parse(line) {
+            hunk = next;
+            kind = RowKind::Hunk;
+        } else if let Some(current) = file.and_then(|i: usize| parsed.files.get_mut(i)) {
+            // A deleted file only has its old path.
+            let path = match (line.strip_prefix("--- "), line.strip_prefix("+++ ")) {
+                (Some(old), _) => marker_path(old, "a/"),
+                (_, Some(new)) => marker_path(new, "b/"),
+                _ => None,
+            };
+            if let Some(path) = path {
+                current.path = path;
+            }
+        }
+        parsed.rows.push(Row {
+            file,
+            old: None,
+            new: None,
+            kind,
+        });
+    }
+    parsed
+}
+
+/// The most lines of code quoted for one comment.
+const QUOTE_LINES: usize = 20;
+
+/// The lines a comment is about, first and last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineRef {
+    /// Numbers after the change.
+    New(u32, u32),
+    /// Numbers before the change, when every line was removed.
+    Old(u32, u32),
+}
+
+impl LineRef {
+    fn of(rows: &[Row]) -> Option<LineRef> {
+        let code = || rows.iter().filter(|r| r.kind.is_code());
+        let mut new = code().filter_map(|r| r.new);
+        if let Some(first) = new.next() {
+            return Some(LineRef::New(first, new.next_back().unwrap_or(first)));
+        }
+        let mut old = code().filter_map(|r| r.old);
+        let first = old.next()?;
+        Some(LineRef::Old(first, old.next_back().unwrap_or(first)))
+    }
+
+    fn start(self) -> u32 {
+        match self {
+            LineRef::New(start, _) | LineRef::Old(start, _) => start,
+        }
+    }
+}
+
+/// A remark on some lines of a diff, not yet sent to the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comment {
+    pub path: String,
+    /// `None` for a comment on the whole file.
+    pub lines: Option<LineRef>,
+    /// The rows of the patch it was made on, to find them again.
+    pub quote: Vec<String>,
+    pub text: String,
+    /// First and last row in the current patch.
+    pub rows: (usize, usize),
+    /// The quoted code is no longer in the patch.
+    pub outdated: bool,
+}
+
+/// A comment on `rows` of the patch. `None` if they aren't part of a file.
+pub fn comment(
+    parsed: &Parsed,
+    lines: &[String],
+    rows: (usize, usize),
+    text: String,
+) -> Option<Comment> {
+    let (mut first, mut last) = (rows.0.min(rows.1), rows.0.max(rows.1));
+    let file = parsed.rows.get(first)?.file?;
+    let path = parsed.files.get(file)?.path.clone();
+    // Headers around the code are left out of the quote.
+    let is_code = |i: usize| {
+        parsed
+            .rows
+            .get(i)
+            .is_some_and(|r| r.kind.is_code() && r.file == Some(file))
+    };
+    let code = (first..=last).find(|&i| is_code(i));
+    let line_ref = if let Some(start) = code {
+        first = start;
+        last = (start..=last).rfind(|&i| is_code(i)).unwrap_or(start);
+        LineRef::of(parsed.rows.get(first..=last)?)
+    } else {
+        None
+    };
+    Some(Comment {
+        path,
+        lines: line_ref,
+        quote: lines.get(first..=last)?.to_vec(),
+        text,
+        rows: (first, last),
+        outdated: false,
+    })
+}
+
+/// Moves comments to where their code is in a new patch.
+pub fn reanchor(comments: &mut [Comment], parsed: &Parsed, lines: &[String]) {
+    for c in comments {
+        let file = parsed.files.iter().position(|f| f.path == c.path);
+        let len = c.quote.len();
+        let found = file.filter(|_| len > 0).and_then(|file| {
+            let fits = |at: &usize| {
+                let end = at + len;
+                lines.get(*at..end) == Some(c.quote.as_slice())
+                    && parsed.rows.get(*at..end).is_some_and(|rows| {
+                        rows.iter().all(|r| r.file == Some(file))
+                            && (c.lines.is_none() || rows.first().is_some_and(|r| r.kind.is_code()))
+                    })
+            };
+            let distance = |&at: &usize| {
+                let now = parsed.rows.get(at..at + len).and_then(LineRef::of);
+                match (c.lines, now) {
+                    (Some(old), Some(new)) => old.start().abs_diff(new.start()),
+                    _ => 0,
+                }
+            };
+            (0..lines.len()).filter(fits).min_by_key(distance)
+        });
+        if let Some(at) = found {
+            c.rows = (at, at + len - 1);
+            if c.lines.is_some() {
+                c.lines = parsed.rows.get(at..at + len).and_then(LineRef::of);
+            }
+            c.outdated = false;
+        } else {
+            let at = file
+                .and_then(|i| parsed.files.get(i))
+                .map_or(0, |f| f.first_row);
+            c.rows = (at, at);
+            // A comment on the whole file only needs the file.
+            c.outdated = file.is_none() || c.lines.is_some();
+        }
+    }
+}
+
+/// The review as one message for the agent, in diff order. Control characters
+/// are dropped, so quoted code can't act on the terminal.
+pub fn format_prompt(comments: &[Comment]) -> String {
+    let mut ordered: Vec<&Comment> = comments.iter().collect();
+    ordered.sort_by_key(|c| c.rows);
+    let mut out = String::from("Review comments on your changes:\n");
+    for c in ordered {
+        out.push('\n');
+        out.push_str(&c.path);
+        let (range, removed) = match c.lines {
+            Some(LineRef::New(a, b)) => (Some((a, b)), false),
+            Some(LineRef::Old(a, b)) => (Some((a, b)), true),
+            None => (None, false),
+        };
+        match range {
+            Some((a, b)) if a == b => out.push_str(&format!(":{a}")),
+            Some((a, b)) => out.push_str(&format!(":{a}-{b}")),
+            None => {}
+        }
+        if removed {
+            out.push_str(" (removed lines)");
+        }
+        if c.outdated {
+            out.push_str(" (outdated)");
+        }
+        out.push('\n');
+        if c.lines.is_some() {
+            for line in c.quote.iter().take(QUOTE_LINES) {
+                out.push_str("> ");
+                out.push_str(line);
+                out.push('\n');
+            }
+            if c.quote.len() > QUOTE_LINES {
+                out.push_str("> …\n");
+            }
+        }
+        out.push_str(&c.text);
+        out.push('\n');
+    }
+    out.pop();
+    out.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(str::to_owned).collect()
+    }
+
+    const PATCH: &str = "\
+diff --git a/src/a.rs b/src/a.rs
+index 1..2 100644
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,3 +1,3 @@ fn main() {
+ one
+--- x
++++ y
+
+\\ No newline at end of file
+diff --git a/my file b/my file
+--- a/my file\t
++++ /dev/null
+@@ -1 +0,0 @@
+-gone
+diff --git a/bin b/bin
+Binary files a/bin and b/bin differ
+diff --git a/old b/x b/new b/x
+rename from old b/x
+rename to new b/x
+untracked: other";
+
+    fn row(file: Option<usize>, old: Option<u32>, new: Option<u32>, kind: RowKind) -> Row {
+        Row {
+            file,
+            old,
+            new,
+            kind,
+        }
+    }
+
+    #[test]
+    fn review_parses_files_and_line_numbers() {
+        use RowKind::{Added, Context, Meta, Removed};
+        let lines = lines(PATCH);
+        let parsed = parse(&lines);
+
+        assert_eq!(parsed.rows.len(), lines.len());
+        let paths: Vec<&str> = parsed.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["src/a.rs", "my file", "bin", "x"]);
+        assert_eq!(parsed.files[1].first_row, 10);
+        assert_eq!(
+            parsed.rows[5..10],
+            [
+                row(Some(0), Some(1), Some(1), Context),
+                row(Some(0), Some(2), None, Removed),
+                row(Some(0), None, Some(2), Added),
+                row(Some(0), Some(3), Some(3), Context),
+                row(Some(0), None, None, Meta),
+            ]
+        );
+        assert_eq!(parsed.rows[14], row(Some(1), Some(1), None, Removed));
+        assert_eq!(parsed.rows.last(), Some(&row(None, None, None, Meta)));
+    }
+
+    #[test]
+    fn review_header_path_handles_odd_names() {
+        assert_eq!(header_path("a/x b/y b/x b/y"), "x b/y");
+        assert_eq!(header_path("a/old b/new"), "new");
+        assert_eq!(header_path(r#""a/q\"x" "b/q\"x""#), r#"q"x"#);
+        assert_eq!(header_path("é"), "é");
+        assert_eq!(header_path(""), "");
+    }
+
+    #[test]
+    fn review_parse_survives_cut_and_odd_input() {
+        for end in 0..PATCH.len() {
+            let Some(cut) = PATCH.get(..end) else {
+                continue;
+            };
+            let lines = lines(cut);
+            assert_eq!(parse(&lines).rows.len(), lines.len());
+        }
+        let odd = lines(
+            "@@ -4294967295,9 +4294967295,9 @@\n x\n x\nnot a hunk line\n@@ nonsense\n\
+             --- a/x\ndiff --git \ndiff --git é",
+        );
+        assert_eq!(parse(&odd).rows.len(), odd.len());
+    }
+
+    const BEFORE: &str = "\
+diff --git a/a b/a
+--- a/a
++++ b/a
+@@ -1,2 +1,3 @@
+ one
++two
+ three
+@@ -10,2 +11,1 @@
+-ten
+ eleven";
+
+    fn made(text: &str, rows: (usize, usize)) -> Option<Comment> {
+        let lines = lines(text);
+        comment(&parse(&lines), &lines, rows, "fix".into())
+    }
+
+    #[test]
+    fn review_comment_takes_the_lines_it_covers() {
+        let added = made(BEFORE, (4, 5)).unwrap();
+        assert_eq!(added.path, "a");
+        assert_eq!(added.lines, Some(LineRef::New(1, 2)));
+        assert_eq!(added.quote, [" one", "+two"]);
+
+        let removed = made(BEFORE, (8, 8)).unwrap();
+        assert_eq!(removed.lines, Some(LineRef::Old(10, 10)));
+
+        let file = made(BEFORE, (0, 0)).unwrap();
+        assert_eq!(file.lines, None);
+        // A range from a hunk header starts at the code.
+        assert_eq!(made(BEFORE, (3, 4)).unwrap().rows, (4, 4));
+
+        assert_eq!(made("untracked: x", (0, 0)), None);
+        assert_eq!(made(BEFORE, (99, 99)), None);
+    }
+
+    #[test]
+    fn review_comment_follows_its_code() {
+        let mut comments = [made(BEFORE, (5, 5)).unwrap(), made(BEFORE, (7, 7)).unwrap()];
+        let after = lines(
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,2 +1,4 @@\n one\n+zero\n+two\n three",
+        );
+        reanchor(&mut comments, &parse(&after), &after);
+        assert_eq!(comments[0].rows, (6, 6));
+        assert_eq!(comments[0].lines, Some(LineRef::New(3, 3)));
+        assert!(!comments[0].outdated);
+        // The hunk header is gone, but the file is still there.
+        assert_eq!(comments[1].rows, (0, 0));
+        assert!(!comments[1].outdated);
+
+        let gone = lines("diff --git a/b b/b\ndiff --git a/a b/a");
+        reanchor(&mut comments, &parse(&gone), &gone);
+        assert_eq!(comments[0].rows, (1, 1));
+        assert!(comments[0].outdated);
+        reanchor(&mut comments, &Parsed::default(), &[]);
+        assert_eq!(comments[1].rows, (0, 0));
+        assert!(comments[1].outdated);
+
+        let back = lines(BEFORE);
+        reanchor(&mut comments, &parse(&back), &back);
+        assert_eq!(comments[0].rows, (5, 5));
+        assert!(!comments[0].outdated);
+    }
+
+    #[test]
+    fn review_comment_picks_the_nearest_match() {
+        let two = "diff --git a/a b/a\n@@ -1 +1,2 @@\n a\n+x\n@@ -20 +21,2 @@\n a\n+x";
+        let mut comments = [made(two, (6, 6)).unwrap()];
+        let lines = lines(two);
+        reanchor(&mut comments, &parse(&lines), &lines);
+        assert_eq!(comments[0].rows, (6, 6));
+    }
+
+    #[test]
+    fn review_prompt_lists_comments_in_diff_order() {
+        let mut removed = made(BEFORE, (8, 8)).unwrap();
+        removed.outdated = true;
+        let mut file = made(BEFORE, (0, 0)).unwrap();
+        file.text = "split\x1b[201~\r\nthis".into();
+        let prompt = format_prompt(&[removed, made(BEFORE, (4, 5)).unwrap(), file]);
+        assert_eq!(
+            prompt,
+            "Review comments on your changes:\n\
+             \n\
+             a\n\
+             split[201~\n\
+             this\n\
+             \n\
+             a:1-2\n\
+             >  one\n\
+             > +two\n\
+             fix\n\
+             \n\
+             a:10 (removed lines) (outdated)\n\
+             > -ten\n\
+             fix"
+        );
+    }
+
+    #[test]
+    fn review_prompt_caps_the_quote() {
+        let mut long = made(BEFORE, (5, 5)).unwrap();
+        long.quote = vec!["+x".into(); 25];
+        let prompt = format_prompt(&[long]);
+        assert_eq!(prompt.matches("> +x").count(), QUOTE_LINES);
+        assert!(prompt.ends_with("> …\nfix"));
+    }
+}

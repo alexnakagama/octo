@@ -1,6 +1,8 @@
+Status: done 2026-12-12
+
 # Review comments in the diff view
 **Goal:** Comment on lines of an agent's diff (prefix `v`) and send every comment to that agent as one prompt, without leaving octo.
-**ADR:** to be written as `docs/decisions/0024-review-comments.md`; amends [ADR 0006](../../decisions/0006-review-and-merge.md)
+**ADR:** `docs/decisions/0024-review-comments.md`; amends [ADR 0006](../../decisions/0006-review-and-merge.md)
 ## Decisions
 - Comments live in the client; the review goes out as ordinary `Input`. No protocol change, no `PROTOCOL_VERSION` bump.
 - New files show their contents: the daemon copies the worktree's index to a temp dir, runs `git add -N` on the untracked files there (`GIT_INDEX_FILE`), and diffs with it. The real index and object store stay untouched (checked with git 2.56). Rejected: `git diff --no-index`, one process per file.

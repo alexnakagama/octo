@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use octo_protocol::DiffStat;
+use tempfile::TempDir;
 
 use crate::manifest::SavedWorktree;
 
@@ -210,24 +211,30 @@ pub(crate) fn diff_stat(wt: &Worktree) -> Result<DiffStat, WorktreeError> {
     Ok(stat)
 }
 
-/// The patch against `base`, followed by the names of untracked files, cut to
-/// at most `max` bytes. The flag says whether anything was cut.
+/// The patch against `base`, untracked files included, cut to at most `max`
+/// bytes. The flag says whether anything was cut. If the untracked files can't
+/// be added to the patch, their names follow it instead.
 pub(crate) fn diff(wt: &Worktree, max: usize) -> Result<(String, bool), WorktreeError> {
-    let mut text = git(
-        &wt.path,
-        [
-            "--no-optional-locks",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            &wt.base,
-            "--",
-        ],
-    )?;
-    if !text.is_empty() {
-        text.push('\n');
+    let (index, unlisted) = match index_with_untracked(wt) {
+        Ok(index) => (index, String::new()),
+        Err(e) => {
+            tracing::warn!(path = %wt.path.display(), "listing untracked files by name: {e}");
+            (None, untracked(wt)?)
+        }
+    };
+    // The user's config must not change the prefixes or quote the paths.
+    let mut command = git_command(&wt.path);
+    command
+        .args(["-c", "core.quotePath=false"])
+        .args(["-c", "core.bigFileThreshold=4m"])
+        .args(["--no-optional-locks", "diff", "--no-color", "--no-ext-diff"])
+        .args(["--src-prefix=a/", "--dst-prefix=b/", &wt.base, "--"]);
+    if let Some(dir) = &index {
+        command.env("GIT_INDEX_FILE", dir.path().join("index"));
     }
-    for path in untracked(wt)?.lines() {
+    // Not trimmed: trailing blanks are part of the patch.
+    let mut text = String::from_utf8_lossy(&output(command, &[])?).into_owned();
+    for path in unlisted.lines() {
         text.push_str("untracked: ");
         text.push_str(path);
         text.push('\n');
@@ -246,6 +253,38 @@ pub(crate) fn diff(wt: &Worktree, max: usize) -> Result<(String, bool), Worktree
 /// Untracked, non-ignored files, one per line.
 fn untracked(wt: &Worktree) -> Result<String, WorktreeError> {
     git(&wt.path, ["ls-files", "--others", "--exclude-standard"])
+}
+
+/// A temporary directory with a copy of the worktree's index, named `index`,
+/// in which the untracked files are marked as intended to be added, so that
+/// `git diff` shows their contents. The real index isn't touched. `None` if
+/// there are no untracked files.
+fn index_with_untracked(wt: &Worktree) -> Result<Option<TempDir>, WorktreeError> {
+    let mut list = git_command(&wt.path);
+    list.args(["ls-files", "-z", "--others", "--exclude-standard"]);
+    let names = output(list, &[])?;
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let original = wt
+        .path
+        .join(git(&wt.path, ["rev-parse", "--git-path", "index"])?);
+    let dir = tempfile::tempdir()?;
+    let copy = dir.path().join("index");
+    // The copy keeps the original's time: git trusts a file's cached state only
+    // if it is older than the index.
+    let modified = std::fs::metadata(&original)?.modified()?;
+    std::fs::copy(&original, &copy)?;
+    std::fs::File::options()
+        .write(true)
+        .open(&copy)?
+        .set_modified(modified)?;
+    let mut add = git_command(&wt.path);
+    add.args(["--literal-pathspecs", "add", "-N"])
+        .args(["--pathspec-from-file=-", "--pathspec-file-nul"])
+        .env("GIT_INDEX_FILE", &copy);
+    output(add, &names)?;
+    Ok(Some(dir))
 }
 
 /// What [`cleanup`] did with a worktree.
@@ -397,14 +436,37 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()?;
+    let mut command = git_command(dir);
+    command.args(args);
+    let stdout = output(command, &[])?;
+    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+fn git_command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(dir);
+    command
+}
+
+/// Runs a git command, feeding it `input`, and returns its stdout.
+fn output(mut command: Command, input: &[u8]) -> Result<Vec<u8>, WorktreeError> {
+    let stdin = if input.is_empty() {
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    };
+    let mut child = command
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Git reads all of its input before it says much, so this can't deadlock.
+    // A failed write means git gave up, and its own error says why.
+    let written = child.stdin.take().map(|mut pipe| pipe.write_all(input));
+    let output = child.wait_with_output()?;
     if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        written.transpose()?;
+        Ok(output.stdout)
     } else {
         // Some failures, merge conflicts among them, are reported on stdout.
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -486,8 +548,6 @@ fn exclude_octo_dir(repo: &Path) -> Result<(), WorktreeError> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use tempfile::TempDir;
-
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -581,14 +641,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn diff_shows_the_patch_and_untracked_names_and_can_be_cut() -> TestResult {
+    fn diff_shows_untracked_contents_and_can_be_cut() -> TestResult {
         let dir = repo()?;
         let wt = changed_worktree(dir.path())?;
 
         let (text, truncated) = diff(&wt, 1 << 20)?;
         assert!(!truncated);
         assert!(text.contains("+three"));
-        assert!(text.ends_with("untracked: new.txt\n"));
+        assert!(text.contains("+++ b/new.txt\n@@ -0,0 +1 @@\n+hello\n"));
+        assert!(!text.contains("untracked: "));
 
         std::fs::write(wt.path.join("a.txt"), "é".repeat(100))?;
         let full = diff(&wt, 1 << 20)?.0;
@@ -596,6 +657,36 @@ pub(crate) mod tests {
         let (cut, truncated) = diff(&wt, inside_a_char)?;
         assert!(truncated);
         assert_eq!(cut, full[..inside_a_char - 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn diff_shows_odd_names_as_they_are_whatever_the_config_says() -> TestResult {
+        let dir = repo()?;
+        run(dir.path(), &["config", "diff.noprefix", "true"])?;
+        let wt = create(dir.path(), "claude")?;
+        std::fs::write(wt.path.join("año nuevo *.txt"), "hola\n")?;
+
+        let (text, _) = diff(&wt, 1 << 20)?;
+
+        assert!(
+            text.starts_with("diff --git a/año nuevo *.txt b/año nuevo *.txt\n"),
+            "{text}"
+        );
+        assert!(text.contains("\n+hola\n"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn diff_leaves_the_index_alone() -> TestResult {
+        let dir = repo()?;
+        let wt = changed_worktree(dir.path())?;
+        let before = run(&wt.path, &["status", "--short"])?;
+
+        diff(&wt, 1 << 20)?;
+
+        assert_eq!(run(&wt.path, &["status", "--short"])?, before);
+        assert!(before.contains("?? new.txt"));
         Ok(())
     }
 

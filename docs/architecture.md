@@ -18,7 +18,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0018](decisions/0018-manual-splits.md) (manual splits),
 [0019](decisions/0019-themes.md) (themes),
 [0020](decisions/0020-theme-picker.md) (theme picker),
-[0023](decisions/0023-welcome-and-dialogs.md) (welcome screen and dialogs).
+[0023](decisions/0023-welcome-and-dialogs.md) (welcome screen and dialogs),
+[0024](decisions/0024-review-comments.md) (review comments).
 
 ## Processes
 
@@ -119,7 +120,9 @@ time on shutdown, before closing the panes
 **Worktree review.** Every 2 s the daemon measures each worktree's changes and sends
 `PaneUpdated` if they differ. The client asks for a full diff with `Diff`; `Merge`
 and `Discard` answer with a `Notice` or an `Error`
-([ADR 0006](decisions/0006-review-and-merge.md)).
+([ADR 0006](decisions/0006-review-and-merge.md)). Comments on the diff stay in the
+client, which sends them to the agent as ordinary `Input`
+([ADR 0024](decisions/0024-review-comments.md)).
 
 **Scripting.** `octo wait` sends `Wait` on a Control connection. The server subscribes
 to engine events before reading the pane's state, then answers `Waited` when the
@@ -156,4 +159,6 @@ running until the state matches or the pane goes away
 - Diff, merge and discard run git synchronously, stalling the client that asked.
 - Merging is squash-only, into the branch the worktree started from. Conflicts have to
   be resolved with git by hand ([ADR 0006](decisions/0006-review-and-merge.md)).
-- The diff view is a snapshot; reopen it to see newer changes.
+- The diff view is a snapshot; `R` fetches it again.
+- Unsent review comments are lost on detach
+  ([ADR 0024](decisions/0024-review-comments.md)).

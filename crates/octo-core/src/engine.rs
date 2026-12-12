@@ -1513,7 +1513,7 @@ mod tests {
         assert_eq!(engine.panes().len(), 1);
 
         std::fs::write(path.join("new.txt"), "work")?;
-        assert!(engine.diff(id)?.0.contains("untracked: new.txt"));
+        assert!(engine.diff(id)?.0.contains("+++ b/new.txt"));
         let notice = engine.merge(id)?;
 
         assert!(notice.starts_with("merged octo/test into "), "{notice}");

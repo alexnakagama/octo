@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use octo_client::Welcome;
 use octo_protocol::{
-    AgentState, ClientMsg, PaneId, PaneInfo, PaneSize, ServerMsg, Size, SpawnRequest, WorkspaceId,
-    WorkspaceInfo,
+    ActivityKind, AgentState, ClientMsg, PaneId, PaneInfo, PaneSize, ServerMsg, Size, SpawnRequest,
+    WorkspaceId, WorkspaceInfo,
 };
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -16,6 +16,7 @@ use ratatui::layout::Rect;
 
 use crate::keys;
 use crate::mirror::PaneMirror;
+use crate::review::{self, Comment, Parsed, RowKind};
 use crate::select::Selection;
 use crate::split::{Dir, Side, Splits};
 use crate::theme::Theme;
@@ -23,6 +24,11 @@ use crate::view::Target;
 
 /// How long transient status messages stay visible.
 const FLASH_FOR: Duration = Duration::from_secs(4);
+/// How long after a pasted review its Enter goes, so the program doesn't take
+/// it as part of the paste.
+const ENTER_DELAY: Duration = Duration::from_millis(100);
+/// Programs that run what is pasted into them, so a review gets no Enter.
+const SHELLS: [&str; 5] = ["sh", "bash", "zsh", "fish", "dash"];
 /// Minimum gap between notifications for one pane; state heuristics can flap.
 const NOTIFY_COOLDOWN: Duration = Duration::from_secs(10);
 /// Percent a split grows or shrinks per Shift+arrow.
@@ -200,6 +206,8 @@ pub enum PromptFor {
     Rename(WorkspaceId),
     /// The new name of an agent pane.
     RenamePane(PaneId),
+    /// A comment on the selected rows of [`App::diff`].
+    Comment,
 }
 
 /// An action awaiting confirmation.
@@ -222,6 +230,28 @@ impl Pending {
     }
 }
 
+/// Why a review can't be typed into this pane now.
+fn refuses_review(info: &PaneInfo) -> Option<&'static str> {
+    if info.state.is_exited() {
+        return Some("the agent has exited");
+    }
+    // Enter would answer the prompt, possibly approving it.
+    let asking = info.state.needs_attention()
+        && info
+            .activity
+            .as_ref()
+            .is_some_and(|a| a.kind == ActivityKind::Permission);
+    asking.then_some("the agent is asking for permission")
+}
+
+/// Where closing a prompt goes: a comment returns to the diff it is on.
+fn prompt_closed(what: PromptFor) -> Mode {
+    match what {
+        PromptFor::Comment => Mode::Diff,
+        PromptFor::Rename(_) | PromptFor::RenamePane(_) => Mode::Normal,
+    }
+}
+
 /// The changes in a pane's worktree, as last fetched from the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffView {
@@ -231,6 +261,85 @@ pub struct DiffView {
     pub offset: usize,
     /// The server cut the diff short.
     pub truncated: bool,
+    /// The files and line numbers found in `lines`.
+    pub parsed: Parsed,
+    /// The row that keys act on.
+    pub cursor: usize,
+    /// Where a range of rows was started.
+    pub anchor: Option<usize>,
+}
+
+impl DiffView {
+    fn new(pane: PaneId, lines: Vec<String>, truncated: bool) -> DiffView {
+        DiffView {
+            pane,
+            parsed: review::parse(&lines),
+            lines,
+            offset: 0,
+            truncated,
+            cursor: 0,
+            anchor: None,
+        }
+    }
+
+    /// First and last row the range can reach: the hunk, or the file header,
+    /// it was started in. Without a range, every row.
+    fn bounds(&self) -> (usize, usize) {
+        let end = self.lines.len().saturating_sub(1);
+        let Some(anchor) = self.anchor else {
+            return (0, end);
+        };
+        let starts = |&i: &usize| {
+            self.parsed.rows.get(i).is_some_and(|r| {
+                r.kind == RowKind::Hunk
+                    || r.file
+                        .and_then(|f| self.parsed.files.get(f))
+                        .is_some_and(|f| f.first_row == i)
+            })
+        };
+        let first = (0..=anchor).rev().find(starts).unwrap_or(0);
+        let last = (anchor + 1..=end).find(starts).map_or(end, |i| i - 1);
+        (first, last)
+    }
+
+    /// First and last row a comment made now would cover.
+    pub fn selected_rows(&self) -> (usize, usize) {
+        let (first, last) = self.bounds();
+        let cursor = self.cursor.clamp(first, last.max(first));
+        let anchor = self.anchor.unwrap_or(cursor);
+        (anchor.min(cursor), anchor.max(cursor))
+    }
+
+    /// Puts the cursor on `row`, scrolling no more than needed to show it in
+    /// `page` rows.
+    fn move_to(&mut self, row: usize, page: usize) {
+        let (first, last) = self.bounds();
+        self.cursor = row.clamp(first, last.max(first));
+        self.offset = self
+            .offset
+            .max((self.cursor + 1).saturating_sub(page))
+            .min(self.cursor)
+            .min(self.lines.len().saturating_sub(page));
+    }
+
+    /// Scrolls to `offset`, taking the cursor along if it would be left out.
+    fn scroll_to(&mut self, offset: usize, page: usize) {
+        self.offset = offset.min(self.lines.len().saturating_sub(page));
+        self.cursor = self
+            .cursor
+            .clamp(self.offset, self.offset + page - 1)
+            .min(self.lines.len().saturating_sub(1));
+    }
+
+    /// The first row of the next file, or of the previous one.
+    fn file_row(&self, next: bool) -> Option<usize> {
+        let mut rows = self.parsed.files.iter().map(|f| f.first_row);
+        if next {
+            rows.find(|&row| row > self.cursor)
+        } else {
+            rows.rfind(|&row| row < self.cursor)
+        }
+    }
 }
 
 /// How the sidebar (and `n`/`p`) order the panes of a workspace.
@@ -277,6 +386,10 @@ pub struct App {
     awaiting_workspace: bool,
     /// Set while [`Mode::Diff`] is open, or a merge is confirmed from it.
     pub diff: Option<DiffView>,
+    /// Review comments not sent yet, kept until the pane goes.
+    pub drafts: HashMap<PaneId, Vec<Comment>>,
+    /// The pane a review was pasted into, and when; its Enter is still to go.
+    pending_enter: Option<(PaneId, Instant)>,
     pub profiles: Vec<String>,
     pub prefix: Prefix,
     pub show_sidebar: bool,
@@ -346,6 +459,8 @@ impl App {
             views: HashMap::new(),
             mode,
             diff: None,
+            drafts: HashMap::new(),
+            pending_enter: None,
             profiles: welcome.profiles,
             prefix,
             show_sidebar: true,
@@ -576,6 +691,69 @@ impl App {
         {
             self.flash = None;
         }
+        self.submit_review();
+    }
+
+    /// Sends the Enter a pasted review is waiting for, once it is due.
+    fn submit_review(&mut self) {
+        let Some((pane, _)) = self
+            .pending_enter
+            .filter(|(_, at)| at.elapsed() >= ENTER_DELAY)
+        else {
+            return;
+        };
+        self.pending_enter = None;
+        let refusal = match self.panes.iter().find(|p| p.info.id == pane) {
+            Some(entry) => refuses_review(&entry.info),
+            None => Some("the pane is gone"),
+        };
+        match refusal {
+            Some(why) => self.set_flash(format!("review not submitted: {why}")),
+            None => self.queued.push(Action::Send(ClientMsg::Input {
+                pane,
+                data: b"\r".to_vec(),
+            })),
+        }
+    }
+
+    /// Pastes the diff's comments into its agent and leaves the review. A
+    /// refusal keeps both.
+    fn send_review(&mut self) -> Vec<Action> {
+        let Some(pane) = self.diff.as_ref().map(|d| d.pane) else {
+            return Vec::new();
+        };
+        let Some(entry) = self.panes.iter().find(|p| p.info.id == pane) else {
+            return Vec::new();
+        };
+        let drafts = self.drafts.get(&pane).filter(|d| !d.is_empty());
+        let Some(drafts) = drafts else {
+            self.set_flash("no comments to send");
+            return Vec::new();
+        };
+        if let Some(why) = refuses_review(&entry.info) {
+            self.set_flash(format!("can't send: {why}"));
+            return Vec::new();
+        }
+        // Without it, every line of the review would be submitted on its own.
+        if !entry.mirror.screen().bracketed_paste() {
+            self.set_flash("can't send: the program doesn't accept pasted text");
+            return Vec::new();
+        }
+        let data = format!("\x1b[200~{}\x1b[201~", review::format_prompt(drafts)).into_bytes();
+        let shell = entry
+            .info
+            .command
+            .first()
+            .and_then(|c| c.rsplit('/').next())
+            .is_some_and(|name| SHELLS.contains(&name));
+        if shell {
+            self.set_flash("review pasted, press Enter to send");
+        } else {
+            self.pending_enter = Some((pane, Instant::now()));
+        }
+        self.drafts.remove(&pane);
+        self.leave_review();
+        vec![Action::Send(ClientMsg::Input { pane, data })]
     }
 
     /// Records the sizes wanted for new panes (`default`) and for the visible
@@ -781,17 +959,29 @@ impl App {
         }
     }
 
-    /// Shows a diff we asked for, unless the user has since moved on.
+    /// Shows a diff we asked for, unless the user has since moved on. A newer
+    /// diff of the one on screen keeps the cursor where it was.
     fn open_diff(&mut self, pane: PaneId, text: &str, truncated: bool) {
-        if self.mode != Mode::Normal || self.focused != Some(pane) {
+        let shown = self.diff.as_ref().filter(|d| d.pane == pane);
+        let wanted = match self.mode {
+            Mode::Normal => true,
+            Mode::Diff => shown.is_some(),
+            _ => false,
+        };
+        if !wanted || self.focused != Some(pane) {
             return;
         }
-        self.diff = Some(DiffView {
-            pane,
-            lines: text.lines().map(str::to_owned).collect(),
-            offset: 0,
-            truncated,
-        });
+        let at = shown.map(|d| (d.cursor, d.offset));
+        let lines = text.lines().map(str::to_owned).collect();
+        let mut diff = DiffView::new(pane, lines, truncated);
+        if let Some((cursor, offset)) = at {
+            diff.offset = offset;
+            diff.move_to(cursor, usize::from(self.focused_size().rows.max(1)));
+        }
+        if let Some(drafts) = self.drafts.get_mut(&pane) {
+            review::reanchor(drafts, &diff.parsed, &diff.lines);
+        }
+        self.diff = Some(diff);
         self.mode = Mode::Diff;
     }
 
@@ -806,7 +996,7 @@ impl App {
     /// The pane the diff view or the confirmation prompt is about.
     fn reviewed_pane(&self) -> Option<PaneId> {
         match self.mode {
-            Mode::Diff => self.diff.as_ref().map(|d| d.pane),
+            Mode::Diff | Mode::Prompt(PromptFor::Comment) => self.diff.as_ref().map(|d| d.pane),
             Mode::Confirm(pending) => pending.pane(),
             _ => None,
         }
@@ -867,6 +1057,7 @@ impl App {
             };
         }
         self.notified.remove(&id);
+        self.drafts.remove(&id);
         self.sent_sizes.remove(&id);
         self.prune_views(id);
         if self.splits.as_ref().is_some_and(|t| t.contains(id))
@@ -1141,6 +1332,12 @@ impl App {
 
     pub fn on_paste(&mut self, text: String) -> Vec<Action> {
         self.selection = None;
+        if let Mode::Prompt(_) = self.mode {
+            // The box is one line, and pasting must not submit it.
+            let text = text.replace("\r\n", "\n").replace(['\r', '\n'], " ");
+            self.input.extend(text.chars().filter(|c| !c.is_control()));
+            return Vec::new();
+        }
         if self.mode != Mode::Normal {
             return Vec::new();
         }
@@ -1268,9 +1465,9 @@ impl App {
     /// Edits [`App::input`]; Enter applies it, Esc drops it.
     fn on_key_prompt(&mut self, key: KeyEvent, what: PromptFor) -> Vec<Action> {
         match key.code {
-            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Esc => self.mode = prompt_closed(what),
             KeyCode::Enter => {
-                self.mode = Mode::Normal;
+                self.mode = prompt_closed(what);
                 let text = std::mem::take(&mut self.input);
                 let text = text.trim();
                 match what {
@@ -1294,6 +1491,7 @@ impl App {
                         }
                     }
                     PromptFor::Rename(_) => {}
+                    PromptFor::Comment => self.save_comment(text),
                 }
             }
             KeyCode::Backspace => {
@@ -1309,6 +1507,78 @@ impl App {
             _ => {}
         }
         Vec::new()
+    }
+
+    /// The comment `c` edits and `x` deletes: the last one ending on the
+    /// cursor's row. An outdated one can only be deleted.
+    fn comment_at_cursor(&self, outdated_too: bool) -> Option<usize> {
+        let diff = self.diff.as_ref()?;
+        self.drafts
+            .get(&diff.pane)?
+            .iter()
+            .rposition(|c| c.rows.1 == diff.cursor && (outdated_too || !c.outdated))
+    }
+
+    /// The comment a new text would replace; a range always adds one.
+    fn edited_comment(&self) -> Option<usize> {
+        self.diff.as_ref().filter(|d| d.anchor.is_none())?;
+        self.comment_at_cursor(false)
+    }
+
+    /// Whether the cursor's row belongs to a file; says so otherwise.
+    fn cursor_in_file(&mut self) -> bool {
+        let in_file = self
+            .diff
+            .as_ref()
+            .and_then(|d| d.parsed.rows.get(d.cursor))
+            .is_some_and(|r| r.file.is_some());
+        if !in_file {
+            self.set_flash("there is no file here to comment on");
+        }
+        in_file
+    }
+
+    fn prompt_comment(&mut self) {
+        let text = self.edited_comment().and_then(|i| {
+            let pane = self.diff.as_ref()?.pane;
+            Some(self.drafts.get(&pane)?.get(i)?.text.clone())
+        });
+        if text.is_none() && !self.cursor_in_file() {
+            return;
+        }
+        self.input = text.unwrap_or_default();
+        self.mode = Mode::Prompt(PromptFor::Comment);
+    }
+
+    fn save_comment(&mut self, text: &str) {
+        let edited = self.edited_comment();
+        let Some(diff) = self.diff.as_mut() else {
+            return;
+        };
+        let rows = diff.selected_rows();
+        diff.anchor = None;
+        if text.is_empty() {
+            return;
+        }
+        let drafts = self.drafts.entry(diff.pane).or_default();
+        if let Some(old) = edited.and_then(|i| drafts.get_mut(i)) {
+            old.text = text.to_owned();
+        } else if let Some(new) = review::comment(&diff.parsed, &diff.lines, rows, text.to_owned())
+        {
+            drafts.push(new);
+        }
+    }
+
+    fn delete_comment(&mut self) {
+        let Some(at) = self.comment_at_cursor(true) else {
+            self.cursor_in_file();
+            return;
+        };
+        if let Some(diff) = &self.diff
+            && let Some(drafts) = self.drafts.get_mut(&diff.pane)
+        {
+            drafts.remove(at);
+        }
     }
 
     /// Shows a workspace we just created and asks what to call it.
@@ -1569,14 +1839,13 @@ impl App {
             if dir != 0 {
                 let page = usize::from(self.focused_size().rows.max(1));
                 if let Some(diff) = self.diff.as_mut() {
-                    let last = diff.lines.len().saturating_sub(page);
                     let step = WHEEL_LINES.unsigned_abs();
-                    diff.offset = if dir > 0 {
+                    let offset = if dir > 0 {
                         diff.offset.saturating_sub(step)
                     } else {
                         diff.offset + step
-                    }
-                    .min(last);
+                    };
+                    diff.scroll_to(offset, page);
                 }
                 return Some(Vec::new());
             }
@@ -1693,26 +1962,55 @@ impl App {
     }
 
     fn on_key_diff(&mut self, key: KeyEvent) -> Vec<Action> {
+        match key.code {
+            KeyCode::Char('c') => {
+                self.prompt_comment();
+                return Vec::new();
+            }
+            KeyCode::Char('x') => {
+                self.delete_comment();
+                return Vec::new();
+            }
+            KeyCode::Char('s') => return self.send_review(),
+            KeyCode::Char('R') => {
+                return self
+                    .diff
+                    .iter()
+                    .map(|d| Action::Send(ClientMsg::Diff { pane: d.pane }))
+                    .collect();
+            }
+            _ => {}
+        }
         let page = self.focused_size().rows.max(1);
         let page = usize::from(page);
         let Some(diff) = self.diff.as_mut() else {
             self.leave_review();
             return Vec::new();
         };
-        let last = diff.lines.len().saturating_sub(page);
-        let offset = diff.offset;
-        diff.offset = match key.code {
-            KeyCode::Up | KeyCode::Char('k') => offset.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => offset + 1,
-            KeyCode::PageUp => offset.saturating_sub(page),
-            KeyCode::PageDown => offset + page,
-            KeyCode::Char('g') => 0,
-            KeyCode::Char('G') => last,
-            _ => offset,
+        let cursor = diff.cursor;
+        let row = match key.code {
+            KeyCode::Up | KeyCode::Char('k') => Some(cursor.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => Some(cursor + 1),
+            KeyCode::PageUp => Some(cursor.saturating_sub(page)),
+            KeyCode::PageDown => Some(cursor + page),
+            KeyCode::Char('g') => Some(0),
+            KeyCode::Char('G') => Some(diff.lines.len().saturating_sub(1)),
+            KeyCode::Char(']') => diff.file_row(true),
+            KeyCode::Char('[') => diff.file_row(false),
+            _ => None,
+        };
+        if let Some(row) = row {
+            diff.move_to(row, page);
         }
-        .min(last);
         match key.code {
+            KeyCode::Char(' ') => {
+                diff.anchor = match diff.anchor {
+                    Some(_) => None,
+                    None => Some(diff.cursor),
+                };
+            }
             KeyCode::Char('m') => self.mode = Mode::Confirm(Pending::Merge(diff.pane)),
+            KeyCode::Esc if diff.anchor.is_some() => diff.anchor = None,
             KeyCode::Esc | KeyCode::Char('q') => self.leave_review(),
             _ => {}
         }
@@ -3645,14 +3943,10 @@ mod tests {
         a.on_mouse(wheel(MouseEventKind::ScrollUp), None);
         assert_eq!(a.mode, Mode::Overview { selected: 0 });
         a.mode = Mode::Diff;
-        a.diff = Some(DiffView {
-            pane: PaneId(1),
-            lines: vec!["x".into(); 50],
-            offset: 0,
-            truncated: false,
-        });
+        a.diff = Some(DiffView::new(PaneId(1), vec!["x".into(); 50], false));
         a.on_mouse(wheel(MouseEventKind::ScrollDown), Some(Target::Diff));
-        assert_eq!(a.diff.as_ref().map(|d| d.offset), Some(3));
+        // The cursor is taken along when it would scroll out of view.
+        assert_eq!(a.diff.as_ref().map(|d| (d.cursor, d.offset)), Some((3, 3)));
         a.on_mouse(wheel(MouseEventKind::ScrollUp), Some(Target::Diff));
         assert_eq!(a.diff.as_ref().map(|d| d.offset), Some(0));
     }
@@ -3711,20 +4005,21 @@ mod tests {
     fn diff_view_scrolls_within_bounds_and_closes() {
         let mut a = reviewing();
         for (code, expected) in [
-            (KeyCode::Up, 0),
-            (KeyCode::Char('j'), 1),
-            (KeyCode::Down, 2),
-            (KeyCode::Char('k'), 1),
-            (KeyCode::PageDown, 4),
-            (KeyCode::PageUp, 1),
-            (KeyCode::Char('G'), 7),
-            (KeyCode::PageDown, 7),
-            (KeyCode::Char('g'), 0),
-            (KeyCode::Char('x'), 0),
+            (KeyCode::Up, (0, 0)),
+            (KeyCode::Char('j'), (1, 0)),
+            (KeyCode::Down, (2, 0)),
+            (KeyCode::Char('j'), (3, 1)),
+            (KeyCode::Char('k'), (2, 1)),
+            (KeyCode::PageDown, (5, 3)),
+            (KeyCode::PageUp, (2, 2)),
+            (KeyCode::Char('G'), (9, 7)),
+            (KeyCode::PageDown, (9, 7)),
+            (KeyCode::Char('g'), (0, 0)),
+            (KeyCode::Char('z'), (0, 0)),
         ] {
             assert!(a.on_key(press(code)).is_empty(), "{code:?}");
             assert_eq!(
-                a.diff.as_ref().map(|d| d.offset),
+                a.diff.as_ref().map(|d| (d.cursor, d.offset)),
                 Some(expected),
                 "{code:?}"
             );
@@ -3733,6 +4028,295 @@ mod tests {
         a.on_key(press(KeyCode::Char('q')));
         assert_eq!(a.mode, Mode::Normal);
         assert_eq!(a.diff, None);
+    }
+
+    const TWO_FILES: &str = "diff --git a/a b/a\n@@ -1 +1,2 @@\n one\n+two\n\
+                             @@ -9 +10 @@\n nine\ndiff --git a/b b/b\n@@ -1 +1 @@\n-x\n+y\n";
+
+    #[test]
+    fn diff_jumps_between_files_and_keeps_a_range_in_its_hunk() {
+        let mut a = with_worktree();
+        command(&mut a, 'v');
+        a.on_server(ServerMsg::Diff {
+            pane: PaneId(1),
+            text: TWO_FILES.into(),
+            truncated: false,
+        });
+        let cursor = |a: &App| a.diff.as_ref().map(|d| d.cursor);
+        let rows = |a: &App| a.diff.as_ref().map(DiffView::selected_rows);
+
+        for (c, row) in [(']', 6), (']', 6), ('j', 7), ('[', 6), ('[', 0)] {
+            a.on_key(press(KeyCode::Char(c)));
+            assert_eq!(cursor(&a), Some(row), "{c}");
+        }
+
+        for c in ['j', 'j', ' ', 'j', 'j', 'j'] {
+            a.on_key(press(KeyCode::Char(c)));
+        }
+        assert_eq!(rows(&a), Some((2, 3)));
+        a.on_key(press(KeyCode::Char('g')));
+        assert_eq!(rows(&a), Some((1, 2)));
+        // The wheel may move the cursor out of the hunk, but not the range.
+        a.on_mouse(wheel(MouseEventKind::ScrollDown), Some(Target::Diff));
+        assert_eq!(rows(&a), Some((2, 3)));
+
+        a.on_key(press(KeyCode::Esc));
+        assert_eq!(a.mode, Mode::Diff);
+        assert_eq!(a.diff.as_ref().and_then(|d| d.anchor), None);
+        a.on_key(press(KeyCode::Esc));
+        assert_eq!(a.mode, Mode::Normal);
+    }
+
+    fn type_text(a: &mut App, text: &str) {
+        for c in text.chars() {
+            a.on_key(press(KeyCode::Char(c)));
+        }
+    }
+
+    fn texts(a: &App) -> Vec<&str> {
+        a.drafts
+            .get(&PaneId(1))
+            .map(|d| d.iter().map(|c| c.text.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The diff of [`TWO_FILES`], with the cursor on its first added line.
+    fn commenting() -> App {
+        let mut a = with_worktree();
+        command(&mut a, 'v');
+        a.on_server(ServerMsg::Diff {
+            pane: PaneId(1),
+            text: TWO_FILES.into(),
+            truncated: false,
+        });
+        type_text(&mut a, "jjj");
+        a
+    }
+
+    #[test]
+    fn comment_is_added_edited_and_deleted() {
+        let mut a = commenting();
+        a.on_key(press(KeyCode::Char('c')));
+        assert_eq!(a.mode, Mode::Prompt(PromptFor::Comment));
+        type_text(&mut a, "why");
+        assert!(a.on_paste("\r\nnot\x1b\nso".into()).is_empty());
+        assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+        assert_eq!(a.mode, Mode::Diff);
+        assert_eq!(a.diff.as_ref().map(|d| d.cursor), Some(3));
+        assert_eq!(texts(&a), ["why not so"]);
+
+        a.on_key(press(KeyCode::Char('c')));
+        assert_eq!(a.input, "why not so");
+        type_text(&mut a, "?");
+        a.on_key(press(KeyCode::Enter));
+        assert_eq!(texts(&a), ["why not so?"]);
+
+        // A range ending on the same row adds a second one.
+        type_text(&mut a, "k jc");
+        assert_eq!(a.input, "");
+        type_text(&mut a, "both");
+        a.on_key(press(KeyCode::Enter));
+        assert_eq!(texts(&a), ["why not so?", "both"]);
+        assert_eq!(a.diff.as_ref().and_then(|d| d.anchor), None);
+
+        a.on_key(press(KeyCode::Char('x')));
+        assert_eq!(texts(&a), ["why not so?"]);
+
+        // Closing the diff keeps the drafts; the pane going drops them.
+        a.on_key(press(KeyCode::Char('q')));
+        assert_eq!(texts(&a), ["why not so?"]);
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
+        assert!(a.drafts.is_empty());
+    }
+
+    #[test]
+    fn comment_prompt_can_be_left_without_saving() {
+        let mut a = commenting();
+        for end in [KeyCode::Esc, KeyCode::Enter] {
+            a.on_key(press(KeyCode::Char('c')));
+            if end == KeyCode::Esc {
+                type_text(&mut a, "no");
+            }
+            a.on_key(press(end));
+            assert_eq!(a.mode, Mode::Diff);
+            assert!(texts(&a).is_empty());
+        }
+        a.on_key(press(KeyCode::Char('c')));
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.diff, None);
+    }
+
+    #[test]
+    fn comment_needs_a_file() {
+        let mut a = reviewing();
+        for c in ['c', 'x'] {
+            a.flash = None;
+            a.on_key(press(KeyCode::Char(c)));
+            assert_eq!(a.mode, Mode::Diff, "{c}");
+            assert_eq!(a.flash(), Some("there is no file here to comment on"));
+        }
+    }
+
+    fn diff_of(text: &str) -> ServerMsg {
+        ServerMsg::Diff {
+            pane: PaneId(1),
+            text: text.into(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn diff_refresh_keeps_the_cursor_and_moves_comments() {
+        let mut a = commenting();
+        a.on_key(press(KeyCode::Char('c')));
+        type_text(&mut a, "why");
+        a.on_key(press(KeyCode::Enter));
+        type_text(&mut a, " ");
+        assert_eq!(
+            a.on_key(press(KeyCode::Char('R'))),
+            vec![Action::Send(ClientMsg::Diff { pane: PaneId(1) })]
+        );
+
+        a.on_server(diff_of(
+            "diff --git a/a b/a\n@@ -1 +1,3 @@\n one\n+zero\n+two\n",
+        ));
+        let at = |a: &App| a.diff.as_ref().map(|d| (d.cursor, d.anchor));
+        assert_eq!(at(&a), Some((3, None)));
+        assert_eq!(a.drafts[&PaneId(1)][0].rows, (4, 4));
+
+        // The cursor stays inside a diff that got shorter.
+        a.on_server(diff_of("diff --git a/a b/a\n"));
+        assert_eq!(at(&a), Some((0, None)));
+        assert!(a.drafts[&PaneId(1)][0].outdated);
+
+        // A reply that comes while typing is dropped.
+        a.on_key(press(KeyCode::Char('c')));
+        a.on_server(diff_of(TWO_FILES));
+        assert_eq!(a.mode, Mode::Prompt(PromptFor::Comment));
+        assert_eq!(a.diff.as_ref().map(|d| d.lines.len()), Some(1));
+
+        // Reopening the diff finds the code again.
+        a.on_key(press(KeyCode::Esc));
+        a.on_key(press(KeyCode::Char('q')));
+        a.on_server(diff_of(TWO_FILES));
+        assert_eq!(a.drafts[&PaneId(1)][0].rows, (3, 3));
+        assert!(!a.drafts[&PaneId(1)][0].outdated);
+    }
+
+    /// [`commenting`] with one comment, on an agent that takes pasted text.
+    fn with_review(command: &str) -> App {
+        let mut a = commenting();
+        a.panes[0].info.command = vec![command.into()];
+        a.on_server(ServerMsg::Snapshot {
+            pane: PaneId(1),
+            seq: 0,
+            size: Size { rows: 3, cols: 40 },
+            data: b"\x1b[?2004h".to_vec(),
+        });
+        a.on_key(press(KeyCode::Char('c')));
+        type_text(&mut a, "why");
+        a.on_key(press(KeyCode::Enter));
+        a
+    }
+
+    fn pasted(actions: &[Action]) -> &str {
+        match actions {
+            [Action::Send(ClientMsg::Input { pane, data })] if *pane == PaneId(1) => {
+                std::str::from_utf8(data).unwrap()
+            }
+            other => panic!("not one input: {other:?}"),
+        }
+    }
+
+    fn enter() -> Action {
+        Action::Send(ClientMsg::Input {
+            pane: PaneId(1),
+            data: b"\r".to_vec(),
+        })
+    }
+
+    fn permission_prompt(a: &mut App) {
+        let mut info = a.panes[0].info.clone();
+        info.state = AgentState::Waiting;
+        info.activity = Some(octo_protocol::Activity {
+            kind: ActivityKind::Permission,
+            text: "run rm".into(),
+        });
+        a.on_server(ServerMsg::PaneUpdated(info));
+    }
+
+    #[test]
+    fn send_review_pastes_then_presses_enter() {
+        let mut a = with_review("/usr/bin/claude");
+        let actions = a.on_key(press(KeyCode::Char('s')));
+        assert_eq!(
+            pasted(&actions),
+            "\x1b[200~Review comments on your changes:\n\na:2\n> +two\nwhy\x1b[201~"
+        );
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.diff, None);
+        assert!(a.drafts.is_empty());
+
+        a.tick();
+        assert!(a.take_actions().is_empty());
+        std::thread::sleep(ENTER_DELAY);
+        a.tick();
+        assert_eq!(a.take_actions(), vec![enter()]);
+        a.tick();
+        assert!(a.take_actions().is_empty());
+    }
+
+    #[test]
+    fn send_review_holds_the_enter_back_from_a_prompt() {
+        let mut a = with_review("claude");
+        a.on_key(press(KeyCode::Char('s')));
+        permission_prompt(&mut a);
+        std::thread::sleep(ENTER_DELAY);
+        a.tick();
+        assert!(!a.take_actions().contains(&enter()));
+        assert_eq!(
+            a.flash(),
+            Some("review not submitted: the agent is asking for permission")
+        );
+    }
+
+    #[test]
+    fn send_review_to_a_shell_leaves_the_enter_to_the_user() {
+        let mut a = with_review("/bin/zsh");
+        assert_eq!(a.on_key(press(KeyCode::Char('s'))).len(), 1);
+        assert_eq!(a.flash(), Some("review pasted, press Enter to send"));
+        assert_eq!(a.pending_enter, None);
+    }
+
+    #[test]
+    fn send_review_refusals_keep_the_comments() {
+        let refused = |mut a: App, why: &str| {
+            let drafts = a.drafts.clone();
+            assert!(a.on_key(press(KeyCode::Char('s'))).is_empty(), "{why}");
+            assert_eq!(a.flash(), Some(why));
+            assert_eq!(a.mode, Mode::Diff, "{why}");
+            assert_eq!(a.drafts, drafts);
+        };
+
+        refused(commenting(), "no comments to send");
+
+        let mut exited = with_review("claude");
+        exited.panes[0].info.state = AgentState::Exited { code: Some(0) };
+        refused(exited, "can't send: the agent has exited");
+
+        let mut asking = with_review("claude");
+        permission_prompt(&mut asking);
+        refused(asking, "can't send: the agent is asking for permission");
+
+        let mut plain = with_review("claude");
+        plain.on_server(ServerMsg::Snapshot {
+            pane: PaneId(1),
+            seq: 0,
+            size: Size { rows: 3, cols: 40 },
+            data: Vec::new(),
+        });
+        refused(plain, "can't send: the program doesn't accept pasted text");
     }
 
     #[test]

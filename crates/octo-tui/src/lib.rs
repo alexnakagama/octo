@@ -7,6 +7,7 @@ mod clipboard;
 mod keys;
 mod mirror;
 mod notify;
+mod review;
 mod select;
 mod split;
 mod theme;
