@@ -39,6 +39,8 @@ const LOGO: [&str; 9] = [
 const TAGLINE: &str = "many arms, one terminal";
 /// The most columns a name or branch takes in the confirm dialog.
 const CONFIRM_WIDTH: usize = 48;
+/// The most conflicted files the confirm dialog names.
+const CONFIRM_FILES: usize = 3;
 
 pub struct Areas {
     /// The workspace bar, when there is more than one workspace.
@@ -662,6 +664,18 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
         .filter(|(a, r)| a.chars().count() + r.chars().count() <= pad)
         .unwrap_or_default();
     pad -= added.chars().count() + removed.chars().count();
+    // Where it stands against its base, if the stats leave room.
+    let (base, base_color) = match &p.info.base {
+        Some(b) if !b.conflicts.is_empty() => (" conflict".to_owned(), app.theme().error),
+        Some(b) if b.behind > 0 => (format!(" ↓{}", b.behind), muted),
+        _ => (String::new(), muted),
+    };
+    let base = if base.chars().count() <= pad {
+        base
+    } else {
+        String::new()
+    };
+    pad -= base.chars().count();
     // A full bar marks the focused agent; a thin one, agents that are on screen
     // in a split but not focused.
     let focused = app.focused() == Some(p.info.id);
@@ -679,6 +693,7 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
         Span::raw(format!("{n} ")).fg(muted),
         Span::styled(format!("{glyph} "), Style::default().fg(color)),
         Span::raw(name),
+        Span::raw(base).fg(base_color),
         Span::raw(added).fg(app.theme().ok),
         Span::raw(removed).fg(app.theme().error),
         Span::raw(" ".repeat(pad + 1)),
@@ -996,7 +1011,7 @@ fn printable(s: &str) -> String {
 
 /// What the confirm dialog says about a pending action.
 struct ConfirmText {
-    title: &'static str,
+    title: String,
     /// What it affects, then what happens.
     lines: Vec<String>,
     /// What `y` does.
@@ -1024,9 +1039,11 @@ fn confirm_text(app: &App, pending: Pending) -> ConfirmText {
         "{}{stats}",
         truncate_start(branch, CONFIRM_WIDTH.saturating_sub(width(&stats)))
     );
+    let base = info.and_then(|i| i.base.as_ref());
+    let base_name = base.map_or("base", |b| b.branch.as_str());
     let (title, mut lines, verb, color) = match pending {
         Pending::Merge(_) => (
-            "merge branch",
+            "merge branch".to_owned(),
             vec![
                 branch_line,
                 "Squash-merged into its base branch;".to_owned(),
@@ -1036,7 +1053,7 @@ fn confirm_text(app: &App, pending: Pending) -> ConfirmText {
             theme.accent,
         ),
         Pending::Discard(_) => (
-            "discard worktree",
+            "discard worktree".to_owned(),
             vec![
                 branch_line,
                 "Deletes the branch and any".to_owned(),
@@ -1045,8 +1062,37 @@ fn confirm_text(app: &App, pending: Pending) -> ConfirmText {
             "discard",
             theme.error,
         ),
+        Pending::Update(_) => (
+            format!("update from {}", truncate_start(base_name, CONFIRM_WIDTH)),
+            vec![
+                branch_line,
+                "Merging it would conflict;".to_owned(),
+                "resolve that in the worktree.".to_owned(),
+            ],
+            "update",
+            theme.accent,
+        ),
+        Pending::Resolve(_) => {
+            let files = base.map_or(&[][..], |b| &b.conflicts);
+            let mut lines = vec![branch_line];
+            lines.extend(
+                files
+                    .iter()
+                    .take(CONFIRM_FILES)
+                    .map(|f| truncate_start(f, CONFIRM_WIDTH)),
+            );
+            if files.len() > CONFIRM_FILES {
+                lines.push(format!("and {} more", files.len() - CONFIRM_FILES));
+            }
+            (
+                "send conflicts to agent".to_owned(),
+                lines,
+                "send",
+                theme.warn,
+            )
+        }
         Pending::ClosePane(_) => (
-            "close agent",
+            "close agent".to_owned(),
             vec![
                 truncate(&name, CONFIRM_WIDTH),
                 "The agent is stopped.".to_owned(),
@@ -1061,7 +1107,7 @@ fn confirm_text(app: &App, pending: Pending) -> ConfirmText {
                 .find(|w| w.id == id)
                 .map_or("this workspace", |w| w.name.as_str());
             (
-                "close workspace",
+                "close workspace".to_owned(),
                 vec![
                     truncate(name, CONFIRM_WIDTH),
                     "Its agents are killed.".to_owned(),
@@ -1071,7 +1117,7 @@ fn confirm_text(app: &App, pending: Pending) -> ConfirmText {
             )
         }
         Pending::Quit => (
-            "quit octo",
+            "quit octo".to_owned(),
             vec!["Every agent is stopped.".to_owned()],
             "quit",
             theme.error,
@@ -1121,6 +1167,7 @@ fn draw_confirm(f: &mut Frame, app: &App, pending: Pending) {
         .map(|l| width(l))
         .max()
         .unwrap_or(0)
+        .max(width(&text.title))
         .max(keys.width());
     // A border and a space on each side.
     let columns = rows(content).saturating_add(4).min(screen.width);
@@ -1353,7 +1400,15 @@ fn key_groups(review: bool) -> Vec<KeyGroup> {
         ],
     )];
     if review {
-        groups.push(("Review", &[("v", "diff"), ("m", "merge"), ("X", "discard")]));
+        groups.push((
+            "Review",
+            &[
+                ("v", "diff"),
+                ("m", "merge"),
+                ("u", "update"),
+                ("X", "discard"),
+            ],
+        ));
     }
     groups.extend::<[KeyGroup; 3]>([
         (
@@ -1841,6 +1896,7 @@ mod tests {
                     title: None,
                     branch: None,
                     changes: None,
+                    base: None,
                     restored: false,
                     state_since: 0,
                     activity: None,
@@ -1889,6 +1945,7 @@ mod tests {
                         insertions,
                         deletions: 3,
                     }),
+                    base: None,
                     restored: false,
                     state_since: 0,
                     activity: None,
@@ -2134,6 +2191,48 @@ mod tests {
         let huge = render(&worktree_app(AgentState::Waiting, 4_000_000_000));
         assert!(!huge.contains("+4000000000"));
         assert!(huge.contains("claude"));
+    }
+
+    fn base(behind: u32, conflicts: &[&str]) -> Option<octo_protocol::BaseStatus> {
+        Some(octo_protocol::BaseStatus {
+            branch: "main".into(),
+            behind,
+            conflicts: conflicts.iter().map(|f| (*f).to_owned()).collect(),
+        })
+    }
+
+    #[test]
+    fn sidebar_shows_how_the_base_stands() {
+        let mut app = worktree_app(AgentState::Idle, 12);
+        app.panes[0].info.base = base(0, &[]);
+        assert!(!render(&app).contains('↓'));
+        app.panes[0].info.base = base(2, &[]);
+        assert!(render(&app).contains("↓2 +12 −3"));
+        app.panes[0].info.base = base(2, &["a"]);
+        assert!(render(&app).contains("conflict +12 −3"));
+
+        // The stats win over the badge.
+        app.panes[0].info.name = "agent-name".into();
+        let text = render(&app);
+        assert!(!text.contains("conflict"), "{text}");
+        assert!(text.contains("+12 −3"), "{text}");
+    }
+
+    #[test]
+    fn confirm_names_the_base_and_the_first_conflicts() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.panes[0].info.base = base(1, &["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"]);
+        app.mode = Mode::Confirm(Pending::Update(PaneId(1)));
+        let text = screen(&app, 80, 24);
+        for part in ["update from main", "y update  esc cancel"] {
+            assert!(text.contains(part), "missing {part} in\n{text}");
+        }
+        app.mode = Mode::Confirm(Pending::Resolve(PaneId(1)));
+        let text = screen(&app, 80, 24);
+        for part in ["send conflicts to agent", "c.rs", "and 2 more", "y send"] {
+            assert!(text.contains(part), "missing {part} in\n{text}");
+        }
+        assert!(!text.contains("d.rs"), "{text}");
     }
 
     #[test]
@@ -2500,7 +2599,7 @@ mod tests {
         let mut app = worktree_app(AgentState::Idle, 1);
         app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
         let text = render(&app);
-        for hint in ["Review", "v diff", "m merge", "X discard"] {
+        for hint in ["Review", "v diff", "m merge", "u update", "X discard"] {
             assert!(text.contains(hint), "missing {hint}");
         }
     }
@@ -2682,6 +2781,7 @@ mod tests {
                 title: None,
                 branch: None,
                 changes: None,
+                base: None,
                 restored: false,
                 state_since: 0,
                 activity: None,

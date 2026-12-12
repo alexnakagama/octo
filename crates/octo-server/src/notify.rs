@@ -170,6 +170,7 @@ mod tests {
             title: None,
             branch: None,
             changes: None,
+            base: None,
             restored: false,
             state_since: 0,
             activity: None,

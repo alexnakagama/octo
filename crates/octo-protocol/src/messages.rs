@@ -117,6 +117,16 @@ pub struct DiffStat {
     pub deletions: u32,
 }
 
+/// Where a worktree stands against its base branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseStatus {
+    pub branch: String,
+    /// Commits of the base branch the worktree doesn't have.
+    pub behind: u32,
+    /// Files with unresolved conflicts.
+    pub conflicts: Vec<String>,
+}
+
 /// Identifies a workspace (a named group of panes) for the lifetime of a daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct WorkspaceId(pub u32);
@@ -160,6 +170,8 @@ pub struct PaneInfo {
     pub branch: Option<String>,
     /// What the worktree has changed, once the server has measured it.
     pub changes: Option<DiffStat>,
+    /// `None` until the server has measured it, or without a base branch.
+    pub base: Option<BaseStatus>,
     /// The pane was brought back from a previous daemon's saved state.
     pub restored: bool,
     /// When `state` last changed, in Unix epoch milliseconds (see [`now_ms`](crate::now_ms)).
@@ -273,6 +285,11 @@ pub enum ClientMsg {
     Merge {
         pane: PaneId,
     },
+    /// Merge the base branch into a pane's worktree. The reply is
+    /// [`ServerMsg::Notice`], or [`ServerMsg::UpdateConflict`].
+    Update {
+        pane: PaneId,
+    },
     /// Close the pane and delete its worktree and branch, with any changes.
     Discard {
         pane: PaneId,
@@ -361,6 +378,16 @@ pub enum ServerMsg {
     /// Success reply that carries something the user should be told.
     Notice {
         message: String,
+    },
+    /// Reply to [`ClientMsg::Update`]: the conflicts are left in the worktree.
+    UpdateConflict {
+        pane: PaneId,
+        files: Vec<String>,
+    },
+    /// Reply to [`ClientMsg::Merge`]: nothing was merged.
+    MergeConflict {
+        pane: PaneId,
+        files: Vec<String>,
     },
     /// Reply to [`ClientMsg::Diff`].
     Diff {

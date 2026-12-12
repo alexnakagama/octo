@@ -169,8 +169,19 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
                 },
             };
         }
-        ClientMsg::Merge { pane } => return notice(engine.merge(pane)),
+        ClientMsg::Merge { pane } => {
+            return match engine.merge(pane) {
+                Err(CoreError::Conflict { files }) => ServerMsg::MergeConflict { pane, files },
+                result => notice(result),
+            };
+        }
         ClientMsg::Discard { pane } => return notice(engine.discard(pane)),
+        ClientMsg::Update { pane } => {
+            return match engine.update(pane) {
+                Err(CoreError::Conflict { files }) => ServerMsg::UpdateConflict { pane, files },
+                result => notice(result),
+            };
+        }
         ClientMsg::CreateWorkspace { name, cwd } => {
             return ServerMsg::WorkspaceCreated {
                 workspace: engine.create_workspace(name, cwd),

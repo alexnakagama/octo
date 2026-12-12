@@ -403,6 +403,66 @@ async fn worktree_changes_are_reported_reviewed_and_merged() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn worktree_conflict_is_resolved_after_an_update() {
+    let (_dir, socket) = start_server().await;
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    git(repo.path(), &["config", "user.name", "octo"]);
+    git(repo.path(), &["config", "user.email", "octo@localhost"]);
+    git(repo.path(), &["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.path().join("a.txt"), "line\n").unwrap();
+    git(repo.path(), &["add", "a.txt"]);
+    git(repo.path(), &["commit", "-q", "-m", "init"]);
+
+    let mut ctl = control(&socket).await;
+    let spawn = ClientMsg::Spawn(SpawnRequest {
+        command: vec!["sh".into(), "-c".into(), "sleep 30".into()],
+        cwd: Some(repo.path().to_str().unwrap().to_owned()),
+        worktree: true,
+        ..SpawnRequest::profile("test")
+    });
+    let mut panes = Vec::new();
+    for edit in ["from a\n", "from b\n"] {
+        let ServerMsg::Spawned { pane } = ctl.request(&spawn).await.unwrap() else {
+            panic!("expected Spawned")
+        };
+        let ServerMsg::Panes(list) = ctl.request(&ClientMsg::ListPanes).await.unwrap() else {
+            panic!("expected Panes")
+        };
+        let info = list.into_iter().find(|p| p.id == pane).unwrap();
+        let path = PathBuf::from(info.cwd.unwrap());
+        std::fs::write(path.join("a.txt"), edit).unwrap();
+        panes.push((pane, path));
+    }
+    let (a, (b, path)) = (panes[0].0, panes.remove(1));
+    let files = vec!["a.txt".to_owned()];
+
+    let reply = ctl.request(&ClientMsg::Merge { pane: a }).await.unwrap();
+    assert!(matches!(reply, ServerMsg::Notice { .. }), "{reply:?}");
+    assert_eq!(
+        ctl.request(&ClientMsg::Merge { pane: b }).await.unwrap(),
+        ServerMsg::MergeConflict {
+            pane: b,
+            files: files.clone()
+        }
+    );
+    assert_eq!(
+        ctl.request(&ClientMsg::Update { pane: b }).await.unwrap(),
+        ServerMsg::UpdateConflict { pane: b, files }
+    );
+
+    std::fs::write(path.join("a.txt"), "from a\nfrom b\n").unwrap();
+    git(&path, &["add", "a.txt"]);
+    git(&path, &["commit", "-q", "--no-edit"]);
+    let reply = ctl.request(&ClientMsg::Merge { pane: b }).await.unwrap();
+    assert!(matches!(reply, ServerMsg::Notice { .. }), "{reply:?}");
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("a.txt")).unwrap(),
+        "from a\nfrom b\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rejects_protocol_mismatch_and_shuts_down() {
     let (_dir, socket) = start_server().await;
 

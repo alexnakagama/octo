@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use octo_client::Welcome;
 use octo_protocol::{
-    ActivityKind, AgentState, ClientMsg, PaneId, PaneInfo, PaneSize, ServerMsg, Size, SpawnRequest,
-    WorkspaceId, WorkspaceInfo,
+    ActivityKind, AgentState, BaseStatus, ClientMsg, PaneId, PaneInfo, PaneSize, ServerMsg, Size,
+    SpawnRequest, WorkspaceId, WorkspaceInfo,
 };
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -215,6 +215,10 @@ pub enum PromptFor {
 pub enum Pending {
     Merge(PaneId),
     Discard(PaneId),
+    /// Merge the base branch into the worktree, after a merge hit conflicts.
+    Update(PaneId),
+    /// Hand the worktree's conflicts to its agent.
+    Resolve(PaneId),
     ClosePane(PaneId),
     CloseWorkspace(WorkspaceId),
     /// Stop the daemon and every agent in it.
@@ -224,7 +228,11 @@ pub enum Pending {
 impl Pending {
     pub fn pane(self) -> Option<PaneId> {
         match self {
-            Pending::Merge(pane) | Pending::Discard(pane) | Pending::ClosePane(pane) => Some(pane),
+            Pending::Merge(pane)
+            | Pending::Discard(pane)
+            | Pending::Update(pane)
+            | Pending::Resolve(pane)
+            | Pending::ClosePane(pane) => Some(pane),
             Pending::CloseWorkspace(_) | Pending::Quit => None,
         }
     }
@@ -242,6 +250,13 @@ fn refuses_review(info: &PaneInfo) -> Option<&'static str> {
             .as_ref()
             .is_some_and(|a| a.kind == ActivityKind::Permission);
     asking.then_some("the agent is asking for permission")
+}
+
+fn is_shell(info: &PaneInfo) -> bool {
+    info.command
+        .first()
+        .and_then(|c| c.rsplit('/').next())
+        .is_some_and(|name| SHELLS.contains(&name))
 }
 
 /// Where closing a prompt goes: a comment returns to the diff it is on.
@@ -389,7 +404,7 @@ pub struct App {
     /// Review comments not sent yet, kept until the pane goes.
     pub drafts: HashMap<PaneId, Vec<Comment>>,
     /// The pane a review was pasted into, and when; its Enter is still to go.
-    pending_enter: Option<(PaneId, Instant)>,
+    pending_enter: Option<(PaneId, Instant, &'static str)>,
     pub profiles: Vec<String>,
     pub prefix: Prefix,
     pub show_sidebar: bool,
@@ -696,9 +711,9 @@ impl App {
 
     /// Sends the Enter a pasted review is waiting for, once it is due.
     fn submit_review(&mut self) {
-        let Some((pane, _)) = self
+        let Some((pane, _, what)) = self
             .pending_enter
-            .filter(|(_, at)| at.elapsed() >= ENTER_DELAY)
+            .filter(|(_, at, _)| at.elapsed() >= ENTER_DELAY)
         else {
             return;
         };
@@ -708,7 +723,7 @@ impl App {
             None => Some("the pane is gone"),
         };
         match refusal {
-            Some(why) => self.set_flash(format!("review not submitted: {why}")),
+            Some(why) => self.set_flash(format!("{what} not submitted: {why}")),
             None => self.queued.push(Action::Send(ClientMsg::Input {
                 pane,
                 data: b"\r".to_vec(),
@@ -722,38 +737,45 @@ impl App {
         let Some(pane) = self.diff.as_ref().map(|d| d.pane) else {
             return Vec::new();
         };
-        let Some(entry) = self.panes.iter().find(|p| p.info.id == pane) else {
-            return Vec::new();
-        };
         let drafts = self.drafts.get(&pane).filter(|d| !d.is_empty());
         let Some(drafts) = drafts else {
             self.set_flash("no comments to send");
             return Vec::new();
         };
-        if let Some(why) = refuses_review(&entry.info) {
-            self.set_flash(format!("can't send: {why}"));
+        let prompt = review::format_prompt(drafts);
+        let Some(paste) = self.paste_to_agent(pane, &prompt) else {
             return Vec::new();
-        }
-        // Without it, every line of the review would be submitted on its own.
-        if !entry.mirror.screen().bracketed_paste() {
-            self.set_flash("can't send: the program doesn't accept pasted text");
-            return Vec::new();
-        }
-        let data = format!("\x1b[200~{}\x1b[201~", review::format_prompt(drafts)).into_bytes();
-        let shell = entry
-            .info
-            .command
-            .first()
-            .and_then(|c| c.rsplit('/').next())
-            .is_some_and(|name| SHELLS.contains(&name));
-        if shell {
+        };
+        // Only a shell is left without an Enter on the way.
+        if self.pending_enter.is_none_or(|(to, ..)| to != pane) {
             self.set_flash("review pasted, press Enter to send");
-        } else {
-            self.pending_enter = Some((pane, Instant::now()));
         }
         self.drafts.remove(&pane);
         self.leave_review();
-        vec![Action::Send(ClientMsg::Input { pane, data })]
+        vec![paste]
+    }
+
+    /// Pastes `text` into a pane's agent; the Enter follows from
+    /// [`Self::tick`], except into a shell. None after flashing a refusal.
+    fn paste_to_agent(&mut self, pane: PaneId, text: &str) -> Option<Action> {
+        let Some(entry) = self.panes.iter().find(|p| p.info.id == pane) else {
+            self.set_flash("can't send: the pane is gone");
+            return None;
+        };
+        if let Some(why) = refuses_review(&entry.info) {
+            self.set_flash(format!("can't send: {why}"));
+            return None;
+        }
+        // Without it, every line of the text would be submitted on its own.
+        if !entry.mirror.screen().bracketed_paste() {
+            self.set_flash("can't send: the program doesn't accept pasted text");
+            return None;
+        }
+        if !is_shell(&entry.info) {
+            self.pending_enter = Some((pane, Instant::now(), "review"));
+        }
+        let data = format!("\x1b[200~{text}\x1b[201~").into_bytes();
+        Some(Action::Send(ClientMsg::Input { pane, data }))
     }
 
     /// Records the sizes wanted for new panes (`default`) and for the visible
@@ -892,6 +914,21 @@ impl App {
                 self.set_flash(message);
             }
             ServerMsg::Notice { message } => self.set_flash(message),
+            ServerMsg::MergeConflict { pane, files } => {
+                self.offer(Pending::Update(pane), pane, &files, "merge");
+            }
+            ServerMsg::UpdateConflict { pane, files } => {
+                // The pane's update may arrive later than this.
+                if let Some(e) = self.entry_mut(pane) {
+                    let base = e.info.base.get_or_insert_with(|| BaseStatus {
+                        branch: "the base branch".to_owned(),
+                        behind: 0,
+                        conflicts: Vec::new(),
+                    });
+                    base.conflicts.clone_from(&files);
+                }
+                self.offer(Pending::Resolve(pane), pane, &files, "update");
+            }
             ServerMsg::Diff {
                 pane,
                 text,
@@ -2023,6 +2060,8 @@ impl App {
             return Vec::new();
         }
         let msg = match pending {
+            Pending::Resolve(pane) => return self.send_conflicts(pane).into_iter().collect(),
+            Pending::Update(pane) => ClientMsg::Update { pane },
             Pending::Merge(pane) => ClientMsg::Merge { pane },
             Pending::Discard(pane) => ClientMsg::Discard { pane },
             Pending::ClosePane(pane) => ClientMsg::Close { pane },
@@ -2030,6 +2069,38 @@ impl App {
             Pending::Quit => ClientMsg::Shutdown,
         };
         vec![Action::Send(msg)]
+    }
+
+    /// Asks to confirm `pending` if nothing else is going on in its agent's
+    /// pane; otherwise, and for a shell, only names the conflicted files.
+    fn offer(&mut self, pending: Pending, pane: PaneId, files: &[String], what: &str) {
+        let agent = self
+            .panes
+            .iter()
+            .any(|p| p.info.id == pane && !is_shell(&p.info));
+        if agent && self.mode == Mode::Normal && self.focused == Some(pane) {
+            self.mode = Mode::Confirm(pending);
+        } else {
+            self.set_flash(format!("{what} conflict in {}", files.join(", ")));
+        }
+    }
+
+    /// Pastes the prompt about a pane's conflicts into its agent.
+    fn send_conflicts(&mut self, pane: PaneId) -> Option<Action> {
+        let entry = self.panes.iter().find(|p| p.info.id == pane)?;
+        let base = entry.info.base.as_ref();
+        let Some(base) = base.filter(|b| !b.conflicts.is_empty()) else {
+            self.set_flash("no conflicts left");
+            return None;
+        };
+        let prompt = review::conflict_prompt(&base.branch, &base.conflicts);
+        let paste = self.paste_to_agent(pane, &prompt)?;
+        if let Some((to, _, what)) = &mut self.pending_enter
+            && *to == pane
+        {
+            *what = "conflict prompt";
+        }
+        Some(paste)
     }
 
     /// The focused pane, if it has a worktree to review; says so otherwise.
@@ -2195,6 +2266,19 @@ impl App {
                     self.mode = Mode::Confirm(Pending::Merge(pane));
                 }
             }
+            KeyCode::Char('u') => {
+                if let Some(pane) = self.focused_worktree() {
+                    let conflicts = self
+                        .focused_entry()
+                        .and_then(|e| e.info.base.as_ref())
+                        .map(|b| b.conflicts.clone())
+                        .unwrap_or_default();
+                    if conflicts.is_empty() {
+                        return vec![Action::Send(ClientMsg::Update { pane })];
+                    }
+                    self.offer(Pending::Resolve(pane), pane, &conflicts, "update");
+                }
+            }
             KeyCode::Char('X') => {
                 if let Some(pane) = self.focused_worktree() {
                     self.mode = Mode::Confirm(Pending::Discard(pane));
@@ -2345,6 +2429,7 @@ mod tests {
             title: None,
             branch: None,
             changes: None,
+            base: None,
             restored: false,
             state_since: 0,
             activity: None,
@@ -4358,9 +4443,86 @@ mod tests {
         assert_eq!(a.diff, None);
     }
 
+    fn conflicted(command: &str) -> App {
+        let mut a = with_worktree();
+        a.panes[0].info.command = vec![command.into()];
+        a.on_server(ServerMsg::Snapshot {
+            pane: PaneId(1),
+            seq: 0,
+            size: Size { rows: 3, cols: 40 },
+            data: b"\x1b[?2004h".to_vec(),
+        });
+        a
+    }
+
+    fn update_conflict() -> ServerMsg {
+        ServerMsg::UpdateConflict {
+            pane: PaneId(1),
+            files: vec!["a.rs".into()],
+        }
+    }
+
+    #[test]
+    fn update_is_sent_without_asking() {
+        let mut a = with_worktree();
+        assert_eq!(
+            command(&mut a, 'u'),
+            vec![Action::Send(ClientMsg::Update { pane: PaneId(1) })]
+        );
+        assert_eq!(a.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn update_conflict_is_handed_to_the_agent_after_a_y() {
+        let mut a = conflicted("claude");
+        a.on_server(update_conflict());
+        assert_eq!(a.mode, Mode::Confirm(Pending::Resolve(PaneId(1))));
+        a.on_key(press(KeyCode::Esc));
+
+        // `u` offers it again.
+        assert!(command(&mut a, 'u').is_empty());
+        let actions = a.on_key(press(KeyCode::Char('y')));
+        assert!(pasted(&actions).contains("- a.rs"));
+        std::thread::sleep(ENTER_DELAY);
+        a.tick();
+        assert_eq!(a.take_actions(), vec![enter()]);
+    }
+
+    #[test]
+    fn merge_conflict_offers_an_update() {
+        let mut a = conflicted("claude");
+        a.on_server(ServerMsg::MergeConflict {
+            pane: PaneId(1),
+            files: vec!["a.rs".into()],
+        });
+        assert_eq!(a.mode, Mode::Confirm(Pending::Update(PaneId(1))));
+        assert_eq!(
+            a.on_key(press(KeyCode::Char('y'))),
+            vec![Action::Send(ClientMsg::Update { pane: PaneId(1) })]
+        );
+    }
+
+    #[test]
+    fn conflicts_are_only_named_for_a_shell_or_a_busy_screen() {
+        let mut shell = conflicted("/bin/zsh");
+        shell.on_server(update_conflict());
+        assert_eq!(shell.mode, Mode::Normal);
+        assert_eq!(shell.flash(), Some("update conflict in a.rs"));
+        assert!(command(&mut shell, 'u').is_empty());
+        assert_eq!(shell.mode, Mode::Normal);
+
+        let mut away = conflicted("claude");
+        away.on_server(ServerMsg::MergeConflict {
+            pane: PaneId(2),
+            files: vec!["b.rs".into()],
+        });
+        assert_eq!(away.mode, Mode::Normal);
+        assert_eq!(away.flash(), Some("merge conflict in b.rs"));
+    }
+
     #[test]
     fn review_commands_need_a_worktree() {
-        for c in ['v', 'm', 'X'] {
+        for c in ['v', 'm', 'X', 'u'] {
             let mut a = with_worktree();
             command(&mut a, 'n');
             assert!(command(&mut a, c).is_empty(), "{c}");

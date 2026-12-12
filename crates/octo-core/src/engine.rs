@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use octo_protocol::{
-    Activity, AgentState, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId, PaneInfo, PaneSize, Size,
-    SpawnRequest, WorkspaceId, WorkspaceInfo,
+    Activity, AgentState, BaseStatus, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId, PaneInfo,
+    PaneSize, Size, SpawnRequest, WorkspaceId, WorkspaceInfo,
 };
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::broadcast;
@@ -17,7 +17,7 @@ use crate::pane::{Pane, PaneParts, PaneState};
 use crate::profile::{self, AgentProfile, PromptMode};
 use crate::sync::lock;
 use crate::term::Emulator;
-use crate::worktree::{self, Cleanup, Worktree};
+use crate::worktree::{self, Cleanup, Worktree, WorktreeError};
 
 /// Largest diff handed out, well under the protocol's frame limit.
 /// Longest activity text kept, in chars.
@@ -99,6 +99,9 @@ pub enum CoreError {
     LastWorkspace,
     #[error("worktree error: {0}")]
     Worktree(String),
+    /// A merge stopped on these files.
+    #[error("conflicts in {}", .files.join(", "))]
+    Conflict { files: Vec<String> },
     #[error("pty error: {0}")]
     Pty(String),
     #[error("i/o error: {0}")]
@@ -120,7 +123,8 @@ struct Inner {
     next_id: AtomicU32,
     size: Mutex<Size>,
     events: broadcast::Sender<EngineEvent>,
-    /// Held while merging: two merges into one checkout would undo each other.
+    /// Held while merging or updating: two merges into one checkout would undo
+    /// each other.
     merging: Mutex<()>,
 }
 
@@ -542,6 +546,7 @@ impl Engine {
             title: None,
             branch: worktree.as_ref().map(|wt| wt.branch.clone()),
             changes: None,
+            base: None,
             restored: restoring.is_some(),
             state_since: octo_protocol::now_ms(),
             activity: None,
@@ -650,14 +655,16 @@ impl Engine {
 
     /// Squash-merges a pane's worktree into its base branch, then closes the
     /// pane. If the merge fails the pane keeps running. Returns a notice.
+    ///
+    /// Conflicts are undone and reported as [`CoreError::Conflict`];
+    /// [`update`](Self::update) brings them into the worktree to be resolved.
     pub fn merge(&self, pane: PaneId) -> Result<String, CoreError> {
         let _merging = lock(&self.inner.merging);
         let target = self.pane(pane)?;
         let wt = worktree_of(&target)?;
         let name = lock(&target.state).info.name.clone();
         let message = format!("{name} ({})", wt.branch);
-        let merged =
-            worktree::squash_merge(wt, &message).map_err(|e| CoreError::Worktree(e.to_string()))?;
+        let merged = worktree::squash_merge(wt, &message).map_err(worktree_error)?;
         // The merge is done, so a pane closed meanwhile is not an error.
         let _ = self.remove(pane);
         let base = wt.base_branch.as_deref().unwrap_or_default();
@@ -672,6 +679,39 @@ impl Engine {
         })
     }
 
+    /// Merges the base branch into a pane's worktree, committing what is
+    /// uncommitted first. Returns a notice.
+    ///
+    /// Refused while the agent is working, as it could be editing the files.
+    /// Conflicts stay in the worktree and are reported as
+    /// [`CoreError::Conflict`].
+    pub fn update(&self, pane: PaneId) -> Result<String, CoreError> {
+        let _merging = lock(&self.inner.merging);
+        let target = self.pane(pane)?;
+        let wt = worktree_of(&target)?;
+        let (name, state) = {
+            let st = lock(&target.state);
+            (st.info.name.clone(), st.info.state)
+        };
+        let refusal = match state {
+            AgentState::Working => Some("the agent is working"),
+            AgentState::Exited { .. } => Some("the pane has exited"),
+            _ => None,
+        };
+        if let Some(reason) = refusal {
+            return Err(CoreError::Worktree(reason.to_string()));
+        }
+        let updated = worktree::update(wt, &format!("{name} ({})", wt.branch));
+        // Also after a failure, which may have left conflicts or a commit.
+        self.measure(&target);
+        let base = wt.base_branch.as_deref().unwrap_or_default();
+        Ok(match updated.map_err(worktree_error)? {
+            0 => format!("{} is up to date with {base}", wt.branch),
+            1 => format!("merged 1 commit from {base} into {}", wt.branch),
+            n => format!("merged {n} commits from {base} into {}", wt.branch),
+        })
+    }
+
     /// Closes a pane and deletes its worktree and branch, **including any work
     /// in them**. Returns a notice.
     pub fn discard(&self, pane: PaneId) -> Result<String, CoreError> {
@@ -682,32 +722,46 @@ impl Engine {
         Ok(format!("discarded {}", wt.branch))
     }
 
-    /// Re-measures every worktree's changes. Runs git, so it blocks.
+    /// Re-measures every worktree's changes and where it stands against its
+    /// base branch. Runs git, so it blocks.
     pub fn refresh_changes(&self) {
         for pane in self.pane_list() {
-            let Some(wt) = &pane.worktree else {
-                continue;
-            };
-            let stat = match worktree::diff_stat(wt) {
-                Ok(stat) => stat,
-                Err(e) => {
-                    tracing::debug!(pane = %pane.id, "no diff stat: {e}");
-                    continue;
-                }
-            };
-            // Holding the map keeps this update ahead of any `PaneRemoved`.
-            let panes = lock(&self.inner.panes);
-            if !panes.contains_key(&pane.id) {
-                continue;
-            }
-            let mut st = lock(&pane.state);
-            if st.info.changes != Some(stat) {
-                st.info.changes = Some(stat);
-                let _ = self
-                    .inner
-                    .events
-                    .send(EngineEvent::PaneUpdated(st.info.clone()));
-            }
+            self.measure(&pane);
+        }
+    }
+
+    /// Measures one pane's worktree, keeping the old value of what can't be told.
+    fn measure(&self, pane: &Pane) {
+        let Some(wt) = &pane.worktree else {
+            return;
+        };
+        let failed = |e: &worktree::WorktreeError| {
+            tracing::debug!(pane = %pane.id, "not measured: {e}");
+        };
+        let changes = worktree::diff_stat(wt).inspect_err(failed).ok();
+        let base = base_status(wt).inspect_err(failed).ok();
+        // Holding the map keeps this update ahead of any `PaneRemoved`.
+        let panes = lock(&self.inner.panes);
+        if !panes.contains_key(&pane.id) {
+            return;
+        }
+        let mut st = lock(&pane.state);
+        let mut changed = false;
+        if changes.is_some() && st.info.changes != changes {
+            st.info.changes = changes;
+            changed = true;
+        }
+        if let Some(base) = base
+            && st.info.base != base
+        {
+            st.info.base = base;
+            changed = true;
+        }
+        if changed {
+            let _ = self
+                .inner
+                .events
+                .send(EngineEvent::PaneUpdated(st.info.clone()));
         }
     }
 
@@ -881,6 +935,25 @@ fn worktree_of(pane: &Pane) -> Result<&Worktree, CoreError> {
     pane.worktree
         .as_ref()
         .ok_or_else(|| CoreError::Worktree("pane has no worktree".to_string()))
+}
+
+fn worktree_error(e: WorktreeError) -> CoreError {
+    match e {
+        WorktreeError::Conflict(files) => CoreError::Conflict { files },
+        e => CoreError::Worktree(e.to_string()),
+    }
+}
+
+/// `None` for a worktree without a base branch.
+fn base_status(wt: &Worktree) -> Result<Option<BaseStatus>, WorktreeError> {
+    let Some(branch) = &wt.base_branch else {
+        return Ok(None);
+    };
+    Ok(Some(BaseStatus {
+        branch: branch.clone(),
+        behind: worktree::behind(wt)?,
+        conflicts: worktree::unmerged(&wt.path)?,
+    }))
 }
 
 #[cfg(test)]
@@ -1520,6 +1593,69 @@ mod tests {
         assert!(engine.panes().is_empty());
         assert!(repo.path().join("new.txt").exists());
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn update_brings_the_base_in_and_reports_conflicts() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let commit = |name: &str, content: &str| -> TestResult {
+            std::fs::write(repo.path().join(name), content)?;
+            crate::worktree::tests::run(repo.path(), &["add", name])?;
+            crate::worktree::tests::run(repo.path(), &["commit", "--quiet", "-m", name])?;
+            Ok(())
+        };
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
+        let path = PathBuf::from(engine.panes()[0].cwd.clone().ok_or("no cwd")?);
+        let base = || engine.panes()[0].base.clone().ok_or("not measured");
+        assert!(engine.update(id)?.contains(" is up to date with "));
+
+        commit("base.txt", "base")?;
+        engine.refresh_changes();
+        assert_eq!(base()?.behind, 1);
+        engine.hook(id, HookEvent::Working, None, None)?;
+        assert!(matches!(
+            engine.update(id),
+            Err(CoreError::Worktree(m)) if m == "the agent is working"
+        ));
+        assert!(!path.join("base.txt").exists());
+        engine.hook(id, HookEvent::Idle, None, None)?;
+
+        let notice = engine.update(id)?;
+        assert!(notice.starts_with("merged 1 commit from "), "{notice}");
+        assert!(path.join("base.txt").exists());
+        assert_eq!(base()?.behind, 0);
+
+        std::fs::write(path.join("a.txt"), "theirs\n")?;
+        commit("a.txt", "ours\n")?;
+        for result in [engine.merge(id), engine.update(id)] {
+            assert!(
+                matches!(result, Err(CoreError::Conflict { ref files }) if files == &["a.txt"]),
+                "{result:?}"
+            );
+        }
+        assert_eq!(base()?.conflicts, ["a.txt"]);
+        assert!(!engine.panes()[0].state.is_exited());
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn update_refuses_an_exited_pane() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let id = engine.spawn(in_worktree(repo.path(), "exit 0"))?;
+        wait_for(
+            &mut rx,
+            |ev| matches!(ev, EngineEvent::PaneUpdated(info) if info.state.is_exited()),
+        );
+
+        assert!(matches!(
+            engine.update(id),
+            Err(CoreError::Worktree(m)) if m == "the pane has exited"
+        ));
         Ok(())
     }
 

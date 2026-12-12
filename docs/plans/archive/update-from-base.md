@@ -1,3 +1,5 @@
+Status: done 2026-12-12
+
 # Update a worktree from its base branch
 **Goal:** prefix `u` merges the base branch into the focused agent's worktree. Conflicts stay
 in the worktree, and octo offers to send them to the agent. The main checkout changes only on `m`.

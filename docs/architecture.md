@@ -19,7 +19,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0019](decisions/0019-themes.md) (themes),
 [0020](decisions/0020-theme-picker.md) (theme picker),
 [0023](decisions/0023-welcome-and-dialogs.md) (welcome screen and dialogs),
-[0024](decisions/0024-review-comments.md) (review comments).
+[0024](decisions/0024-review-comments.md) (review comments),
+[0025](decisions/0025-update-from-base.md) (update from base).
 
 ## Processes
 
@@ -53,7 +54,7 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 | Crate           | Owns                                                        | Entry points |
 |-----------------|-------------------------------------------------------------|--------------|
 | `octo-protocol` | `ClientMsg`/`ServerMsg`, framing, `PROTOCOL_VERSION`, paths | `src/messages.rs`, `src/frame.rs` |
-| `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state, git worktrees (diff, merge, discard), the saved-panes file, workspaces | `src/engine.rs`, `src/pane.rs`, `src/worktree.rs`, `src/manifest.rs` |
+| `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state, git worktrees (diff, merge, update, discard), the saved-panes file, workspaces | `src/engine.rs`, `src/pane.rs`, `src/worktree.rs`, `src/manifest.rs` |
 | `octo-server`   | Socket listener, one task per connection, resync, periodic tasks | `src/lib.rs` (`run`), `src/connection.rs` |
 | `octo-client`   | Connect + handshake, autostart, typed send/recv             | `src/lib.rs` |
 | `octo-tui`      | `App` state (pure), layout/drawing, diff view, key encoding, mirrors | `src/app.rs`, `src/view.rs`, `src/lib.rs` (`run`) |
@@ -117,11 +118,14 @@ pane. From then on it rewrites the file whenever the saved fields change, and a 
 time on shutdown, before closing the panes
 ([ADR 0008](decisions/0008-session-restore.md)).
 
-**Worktree review.** Every 2 s the daemon measures each worktree's changes and sends
-`PaneUpdated` if they differ. The client asks for a full diff with `Diff`; `Merge`
-and `Discard` answer with a `Notice` or an `Error`
-([ADR 0006](decisions/0006-review-and-merge.md)). Comments on the diff stay in the
-client, which sends them to the agent as ordinary `Input`
+**Worktree review.** Every 2 s the daemon measures each worktree's changes and how it
+stands against its base branch (`PaneInfo.base`), and sends `PaneUpdated` if either
+differs. The client asks for a full diff with `Diff`; `Merge`, `Update` and `Discard`
+answer with a `Notice` or an `Error`
+([ADR 0006](decisions/0006-review-and-merge.md)). A conflict is answered with
+`MergeConflict` or `UpdateConflict` instead: only an update leaves it in the worktree
+([ADR 0025](decisions/0025-update-from-base.md)). Comments on the diff, and the prompt
+about conflicts, are composed in the client and sent to the agent as ordinary `Input`
 ([ADR 0024](decisions/0024-review-comments.md)).
 
 **Scripting.** `octo wait` sends `Wait` on a Control connection. The server subscribes
@@ -156,9 +160,11 @@ running until the state matches or the pane goes away
   ([ADR 0022](decisions/0022-copy-selection.md)).
 - A restored pane starts with an empty screen, and only Claude resumes its
   conversation ([ADR 0008](decisions/0008-session-restore.md)).
-- Diff, merge and discard run git synchronously, stalling the client that asked.
-- Merging is squash-only, into the branch the worktree started from. Conflicts have to
-  be resolved with git by hand ([ADR 0006](decisions/0006-review-and-merge.md)).
+- Diff, merge, update and discard run git synchronously, stalling the client that asked.
+- Merging is squash-only, into the branch the worktree started from
+  ([ADR 0006](decisions/0006-review-and-merge.md)).
+- Updating is manual, uses the local base branch (no fetch) and has no abort key
+  ([ADR 0025](decisions/0025-update-from-base.md)).
 - The diff view is a snapshot; `R` fetches it again.
 - Unsent review comments are lost on detach
   ([ADR 0024](decisions/0024-review-comments.md)).

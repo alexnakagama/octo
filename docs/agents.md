@@ -168,6 +168,19 @@ shell it only pastes, and you press Enter. Anything already typed in the agent's
 box is sent with the review. Agents without hooks don't report permission prompts, so
 check the screen before sending to one.
 
+### Updating from the base branch
+
+Prefix `u` merges the branch the worktree started from into it, committing
+uncommitted work first. The local branch is used: nothing is fetched. The sidebar
+shows `↓N` when the worktree is N commits behind. Updating is refused while the agent
+is working or has exited.
+
+If the merge conflicts, the files stay conflicted in the worktree, the sidebar shows
+`conflict`, and octo asks whether to send them to the agent (same rules as a review;
+a shell pane only gets the file names). Press `u` to be asked again. To give up, run
+`git merge --abort` in the worktree. When `m` hits a conflict, it leaves your checkout
+as it was and offers the update.
+
 ## Scripting
 
 Scripts can drive panes and block until an agent finishes:

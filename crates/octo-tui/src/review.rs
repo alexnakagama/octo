@@ -371,6 +371,20 @@ pub fn format_prompt(comments: &[Comment]) -> String {
     out
 }
 
+/// What an agent is told after an update from `base` left `files` in conflict.
+pub fn conflict_prompt(base: &str, files: &[String]) -> String {
+    let mut out = format!("Merging {base} into your branch left conflicts in:\n");
+    for file in files {
+        out.push_str(&format!("- {file}\n"));
+    }
+    out.push_str(
+        "\nResolve them, keeping the intent of both sides, and run the tests. \
+         Then `git add` the files and `git commit --no-edit`. Don't abort the merge.",
+    );
+    out.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +423,18 @@ untracked: other";
             new,
             kind,
         }
+    }
+
+    #[test]
+    fn review_conflict_prompt_names_the_base_and_every_file() {
+        let prompt = conflict_prompt("main", &["a.rs".into(), "b\x1b.rs".into()]);
+        assert!(
+            prompt.starts_with(
+                "Merging main into your branch left conflicts in:\n- a.rs\n- b.rs\n\n"
+            )
+        );
+        assert!(prompt.contains("git commit --no-edit"), "{prompt}");
+        assert!(prompt.contains("Don't abort the merge"), "{prompt}");
     }
 
     #[test]
