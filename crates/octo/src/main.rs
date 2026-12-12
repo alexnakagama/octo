@@ -442,6 +442,9 @@ async fn attach(
         mouse: config.mouse,
         sidebar_order: config.sidebar_order,
         theme: config.theme,
+        save_theme: Box::new(|name| {
+            config::save_theme(&paths::config_path(), name).map_err(|e| format!("{e:#}"))
+        }),
     };
     let exit = octo_tui::run(conn, welcome, opts).await?;
     match exit {

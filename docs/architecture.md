@@ -15,7 +15,9 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0013](decisions/0013-attention-queue.md) (attention queue),
 [0015](decisions/0015-workspaces.md) (workspaces),
 [0016](decisions/0016-activity-detail.md) (activity detail),
-[0018](decisions/0018-manual-splits.md) (manual splits).
+[0018](decisions/0018-manual-splits.md) (manual splits),
+[0019](decisions/0019-themes.md) (themes),
+[0020](decisions/0020-theme-picker.md) (theme picker).
 
 ## Processes
 
@@ -39,6 +41,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
   next start; `--forget` deletes it.
 - Config: `$XDG_CONFIG_HOME/octo/config.toml` (fallback `~/.config/octo/config.toml`),
   read by the `octo` binary at startup ([ADR 0009](decisions/0009-config-file.md)).
+  The binary writes back only `theme`, when the user applies one in the picker
+  ([ADR 0020](decisions/0020-theme-picker.md)).
 - A client and daemon with different `PROTOCOL_VERSION`s refuse each other.
   `octo kill-server` still works then: it sends the daemon SIGTERM.
 

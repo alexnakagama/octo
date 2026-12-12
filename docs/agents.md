@@ -245,6 +245,11 @@ command = ["aider"]
   goes to the selected one.
 - Prefix `S` toggles the sidebar between creation order and attention order
   (waiting agents first). `sidebar_order` sets the starting order.
+- Prefix `t` lists the themes and previews the selected one. Enter (or a click)
+  applies it and saves it as `theme`; Esc goes back. This is the only key octo writes
+  to the file: comments and formatting are kept, and the file is created if missing.
+  If saving fails, the status line says why and the theme lasts until you detach
+  ([ADR 0020](decisions/0020-theme-picker.md)).
 - `theme` is one of `default`, `catppuccin-mocha`, `catppuccin-latte` (light),
   `tokyo-night` or `gruvbox-dark`. It colors octo's bars, sidebar, headers, menus
   and diff view, not what the agents print. All but `default` need a truecolor
@@ -255,9 +260,9 @@ command = ["aider"]
 - An invalid file (bad TOML, unknown key, empty name or command, duplicate profile,
   bad prefix, unknown theme) makes `octo` print the error and exit. `octo hook` and
   `octo kill-server` ignore the file.
-- The file is read once at startup. The daemon uses the profiles, notifier and
+- Settings are read once at startup. The daemon uses the profiles, notifier and
   hooks setting it started with, so after changing them run `octo kill-server`
-  (the panes come back at the next start). A new `prefix` or `theme` applies the next
-  time you attach.
+  (the panes come back at the next start). A new `prefix` or `theme` edited by hand
+  applies the next time you attach.
 - If a saved pane's profile is no longer in the file, that pane isn't restored (the
   daemon logs it); the others are.

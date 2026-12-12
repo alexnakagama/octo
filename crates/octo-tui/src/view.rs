@@ -132,6 +132,10 @@ pub enum Target {
     MenuItem(usize),
     /// Outside the workspace menu, while it is open.
     MenuOutside,
+    /// A row of the theme picker, indexing [`Theme::presets`].
+    ThemeRow(usize),
+    /// Outside the theme picker, while it is open.
+    ThemeOutside,
 }
 
 /// What `draw` put at (`col`, `row`) on a `screen`-sized frame, from the same
@@ -174,6 +178,16 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
         return inner
             .contains(pos)
             .then(|| Target::MenuItem(usize::from(row - inner.y)));
+    }
+    if let Mode::ThemePick { selected } = app.mode {
+        let area = theme_area(screen);
+        if !area.contains(pos) {
+            return Some(Target::ThemeOutside);
+        }
+        let inner = Block::bordered().inner(area);
+        return inner.contains(pos).then(|| {
+            Target::ThemeRow(theme_offset(selected, inner.height) + usize::from(row - inner.y))
+        });
     }
     let areas = layout(screen, app.show_sidebar, app.show_bar());
     if let Some(bar) = areas.bar
@@ -256,7 +270,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         draw_pane(f, app, id, header, term);
     }
     for d in divider_areas(app, areas.main) {
-        let style = Style::default().fg(app.theme.border).bg(app.theme.base);
+        let style = Style::default().fg(app.theme().border).bg(app.theme().base);
         let col = vec![Line::from("│"); usize::from(d.rect.height)];
         f.render_widget(Paragraph::new(col).style(style), d.rect);
     }
@@ -287,6 +301,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     } = app.mode
     {
         draw_workspace_menu(f, app, workspace, selected);
+    }
+    if let Mode::ThemePick { selected } = app.mode {
+        draw_theme_menu(f, app, selected);
     }
 }
 
@@ -330,8 +347,8 @@ fn draw_workspace_menu(f: &mut Frame, app: &App, workspace: WorkspaceId, selecte
         .map(|s| ListItem::new(format!(" {s}")))
         .collect();
     let list = List::new(items)
-        .block(overlay_block(&app.theme))
-        .highlight_style(menu_highlight(&app.theme));
+        .block(overlay_block(&app.theme()))
+        .highlight_style(menu_highlight(&app.theme()));
     let mut state = ListState::default().with_selected(Some(selected));
     f.render_widget(Clear, area);
     f.render_stateful_widget(list, area, &mut state);
@@ -367,7 +384,7 @@ fn bar_entries(app: &App, bar: Rect) -> Vec<(WorkspaceId, Rect)> {
 }
 
 fn draw_bar(f: &mut Frame, app: &App, bar: Rect) {
-    let theme = &app.theme;
+    let theme = &app.theme();
     let surface = Style::default().bg(theme.surface);
     f.render_widget(Block::default().style(surface.fg(theme.text)), bar);
     for (id, rect) in bar_entries(app, bar) {
@@ -401,7 +418,7 @@ fn sidebar_block() -> Block<'static> {
 }
 
 fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
-    let theme = &app.theme;
+    let theme = &app.theme();
     let title = match app.sidebar_order {
         SidebarOrder::Created => " octo ",
         SidebarOrder::Attention => " octo · attention ",
@@ -494,8 +511,8 @@ fn sidebar_rows(app: &App, inner: Rect) -> Vec<(PaneId, Rect)> {
 
 fn sidebar_entry(app: &App, i: usize, n: usize, width: usize) -> Vec<Line<'static>> {
     let p = &app.panes[i];
-    let muted = app.theme.muted;
-    let (glyph, color) = state_glyph(p.info.state, app.frame, &app.theme);
+    let muted = app.theme().muted;
+    let (glyph, color) = state_glyph(p.info.state, app.frame, &app.theme());
     // The glyph says enough, except for the states that need the user.
     let label = match p.info.state {
         AgentState::Waiting | AgentState::Exited { .. } => p.info.state.label(),
@@ -515,7 +532,7 @@ fn sidebar_entry(app: &App, i: usize, n: usize, width: usize) -> Vec<Line<'stati
     // A full bar marks the focused agent; a thin one, agents that are on screen
     // in a split but not focused.
     let focused = app.focused() == Some(p.info.id);
-    let accent = Style::default().fg(app.theme.accent);
+    let accent = Style::default().fg(app.theme().accent);
     let bar = focused.then(|| Span::styled("▌", accent));
     let mark = bar.clone().unwrap_or_else(|| {
         if app.splits.as_ref().is_some_and(|t| t.contains(p.info.id)) {
@@ -529,8 +546,8 @@ fn sidebar_entry(app: &App, i: usize, n: usize, width: usize) -> Vec<Line<'stati
         Span::raw(format!("{n} ")).fg(muted),
         Span::styled(format!("{glyph} "), Style::default().fg(color)),
         Span::raw(name),
-        Span::raw(added).fg(app.theme.ok),
-        Span::raw(removed).fg(app.theme.error),
+        Span::raw(added).fg(app.theme().ok),
+        Span::raw(removed).fg(app.theme().error),
         Span::raw(" ".repeat(pad + 1)),
         Span::styled(label, Style::default().fg(color)),
     ])];
@@ -547,7 +564,7 @@ fn draw_empty(f: &mut Frame, app: &App, main: Rect) {
     if matches!(app.mode, Mode::Spawn { .. }) {
         return; // The spawn menu says it all.
     }
-    let style = Style::default().fg(app.theme.text).bg(app.theme.base);
+    let style = Style::default().fg(app.theme().text).bg(app.theme().base);
     f.render_widget(Block::default().style(style), main);
     let msg = Paragraph::new(vec![
         Line::from("No agents running.").bold(),
@@ -566,7 +583,7 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
     };
     let focused = app.focused() == Some(id);
 
-    let theme = &app.theme;
+    let theme = &app.theme();
     let (glyph, color) = state_glyph(entry.info.state, app.frame, theme);
     let mut spans = vec![
         Span::styled(format!(" {glyph} "), Style::default().fg(color)),
@@ -689,7 +706,7 @@ fn confirm_prompt(app: &App, pending: Pending) -> String {
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
-    let theme = &app.theme;
+    let theme = &app.theme();
     let key_style = Style::default().fg(theme.accent).bold();
     let badge = |bg: Color| Style::default().bg(bg).fg(theme.on_accent).bold();
     let key = |k: &'static str| Span::styled(k, key_style);
@@ -787,6 +804,15 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             ),
             badge(theme.accent),
         )],
+        Mode::ThemePick { .. } => vec![
+            Span::raw(" "),
+            key("↑/↓"),
+            Span::raw(" choose  "),
+            key("enter"),
+            Span::raw(" save  "),
+            key("esc"),
+            Span::raw(" cancel"),
+        ],
         Mode::Normal => vec![
             Span::raw(" "),
             Span::styled(app.prefix.to_string(), key_style),
@@ -861,6 +887,7 @@ fn key_groups(review: bool) -> Vec<KeyGroup> {
                 ("s", "sidebar"),
                 ("S", "sort sidebar"),
                 ("[", "scroll"),
+                ("t", "theme"),
                 ("d", "detach"),
                 ("q", "quit"),
             ],
@@ -902,7 +929,7 @@ fn draw_prefix_menu(f: &mut Frame, app: &App, status: Rect) {
     let (mut x, mut y, mut row_height, mut width) = (0u16, 0u16, 0u16, 0u16);
     let mut columns = Vec::new();
     for group in key_groups(review) {
-        let (lines, w) = key_column(group, &app.theme);
+        let (lines, w) = key_column(group, &app.theme());
         if x > 0 && x.saturating_add(w) > room {
             y = y.saturating_add(row_height + 1);
             (x, row_height) = (0, 0);
@@ -927,7 +954,7 @@ fn draw_prefix_menu(f: &mut Frame, app: &App, status: Rect) {
         screen.width,
         status.y - screen.y,
     ));
-    let block = overlay_block(&app.theme).title(" commands ");
+    let block = overlay_block(&app.theme()).title(" commands ");
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
@@ -941,6 +968,79 @@ fn draw_prefix_menu(f: &mut Frame, app: &App, status: Rect) {
         .intersection(inner);
         f.render_widget(Paragraph::new(lines), rect);
     }
+}
+
+/// A preset's swatches: a `●` per color, each between spaces.
+const SWATCHES_WIDTH: u16 = 11;
+
+/// The theme picker: bottom right, above the status line, so the sidebar and
+/// pane headers stay visible during the preview.
+fn theme_area(screen: Rect) -> Rect {
+    // Borders, a space on each side of the longest name, and the swatches.
+    let width = theme_name_width() as u16 + SWATCHES_WIDTH + 4;
+    let height = Theme::presets().len() as u16 + 2;
+    let above_status = Rect {
+        height: screen.height.saturating_sub(1),
+        ..screen
+    };
+    Rect::new(
+        screen.right().saturating_sub(width).max(screen.x),
+        above_status.bottom().saturating_sub(height).max(screen.y),
+        width,
+        height,
+    )
+    .intersection(above_status)
+}
+
+fn theme_name_width() -> usize {
+    Theme::presets()
+        .map(|(name, _)| name.len())
+        .max()
+        .unwrap_or(0)
+}
+
+/// The first row shown when only `height` fit. Used for both drawing and
+/// hit-testing.
+fn theme_offset(selected: usize, height: u16) -> usize {
+    (selected + 1).saturating_sub(usize::from(height))
+}
+
+fn draw_theme_menu(f: &mut Frame, app: &App, selected: usize) {
+    let area = theme_area(f.area());
+    let block = overlay_block(&app.theme()).title(" theme ");
+    let inner = block.inner(area);
+    let width = theme_name_width();
+    // The highlight covers only the name: a whole-row one would repaint the
+    // swatches.
+    let items: Vec<ListItem> = Theme::presets()
+        .enumerate()
+        .map(|(i, (name, preset))| {
+            let label = Span::raw(format!(" {name:<width$} "));
+            let label = if i == selected {
+                label.style(menu_highlight(&app.theme()))
+            } else {
+                label
+            };
+            let swatch = Style::default().bg(preset.base);
+            let mut spans = vec![label, Span::styled(" ", swatch)];
+            for color in [
+                preset.accent,
+                preset.working,
+                preset.waiting,
+                preset.ok,
+                preset.error,
+            ] {
+                spans.push(Span::styled("●", swatch.fg(color)));
+                spans.push(Span::styled(" ", swatch));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+    let mut state = ListState::default()
+        .with_offset(theme_offset(selected, inner.height))
+        .with_selected(Some(selected));
+    f.render_widget(Clear, area);
+    f.render_stateful_widget(List::new(items).block(block), area, &mut state);
 }
 
 fn draw_spawn_menu(f: &mut Frame, app: &App, selected: usize, worktree: bool) {
@@ -963,21 +1063,21 @@ fn draw_spawn_menu(f: &mut Frame, app: &App, selected: usize, worktree: bool) {
         .enumerate()
         .map(|(i, name)| {
             ListItem::new(Line::from(vec![
-                Span::raw(format!(" {} ", i + 1)).fg(app.theme.muted),
+                Span::raw(format!(" {} ", i + 1)).fg(app.theme().muted),
                 Span::raw(name.clone()),
             ]))
         })
         .collect();
     let list = List::new(items)
         .block(
-            overlay_block(&app.theme)
+            overlay_block(&app.theme())
                 .title(" start an agent ")
                 .title_bottom(format!(
                     " [w] worktree: {} ",
                     if worktree { "on" } else { "off" }
                 )),
         )
-        .highlight_style(menu_highlight(&app.theme));
+        .highlight_style(menu_highlight(&app.theme()));
     let mut state = ListState::default().with_selected(Some(selected));
     f.render_widget(Clear, area);
     f.render_stateful_widget(list, area, &mut state);
@@ -1015,7 +1115,7 @@ fn draw_split_menu(f: &mut Frame, app: &App, dir: Dir, selected: usize, worktree
                 }
             };
             ListItem::new(Line::from(vec![
-                Span::raw(format!(" {} ", i + 1)).fg(app.theme.muted),
+                Span::raw(format!(" {} ", i + 1)).fg(app.theme().muted),
                 Span::raw(label),
             ]))
         })
@@ -1025,11 +1125,15 @@ fn draw_split_menu(f: &mut Frame, app: &App, dir: Dir, selected: usize, worktree
         Dir::Down => " split down ",
     };
     let list = List::new(items)
-        .block(overlay_block(&app.theme).title(title).title_bottom(format!(
-            " [w] worktree: {} ",
-            if worktree { "on" } else { "off" }
-        )))
-        .highlight_style(menu_highlight(&app.theme));
+        .block(
+            overlay_block(&app.theme())
+                .title(title)
+                .title_bottom(format!(
+                    " [w] worktree: {} ",
+                    if worktree { "on" } else { "off" }
+                )),
+        )
+        .highlight_style(menu_highlight(&app.theme()));
     let mut state = ListState::default().with_selected(Some(selected));
     f.render_widget(Clear, area);
     f.render_stateful_widget(list, area, &mut state);
@@ -1062,7 +1166,7 @@ fn draw_overview(f: &mut Frame, app: &App, selected: usize) {
         .iter()
         .filter_map(|id| app.panes.iter().find(|p| p.info.id == *id))
         .map(|p| {
-            let (glyph, color) = state_glyph(p.info.state, app.frame, &app.theme);
+            let (glyph, color) = state_glyph(p.info.state, app.frame, &app.theme());
             let label = p.info.state.label();
             let stats = p
                 .info
@@ -1085,13 +1189,13 @@ fn draw_overview(f: &mut Frame, app: &App, selected: usize) {
             };
             ListItem::new(Line::from(vec![
                 Span::styled(head, Style::default().fg(color)),
-                Span::raw(truncate(&last, rest)).fg(app.theme.muted),
+                Span::raw(truncate(&last, rest)).fg(app.theme().muted),
             ]))
         })
         .collect();
     let list = List::new(items)
-        .block(overlay_block(&app.theme).title(" overview "))
-        .highlight_style(Style::default().bg(app.theme.selection).bold());
+        .block(overlay_block(&app.theme()).title(" overview "))
+        .highlight_style(Style::default().bg(app.theme().selection).bold());
     let mut state = ListState::default().with_selected(Some(selected));
     f.render_widget(Clear, area);
     f.render_stateful_widget(list, area, &mut state);
@@ -1108,7 +1212,7 @@ fn navigator_scroll(rows: &[NavRow], selected: NavRow, height: u16) -> (usize, u
 fn draw_navigator(f: &mut Frame, app: &App, selected: NavRow) {
     let rows = app.navigator_rows();
     let area = overview_area(f.area(), rows.len());
-    let block = overlay_block(&app.theme).title(" go to ");
+    let block = overlay_block(&app.theme()).title(" go to ");
     let inner = block.inner(area);
     let width = usize::from(inner.width);
 
@@ -1123,7 +1227,7 @@ fn draw_navigator(f: &mut Frame, app: &App, selected: NavRow) {
         .collect();
     let list = List::new(items)
         .block(block)
-        .highlight_style(Style::default().bg(app.theme.selection).bold());
+        .highlight_style(Style::default().bg(app.theme().selection).bold());
     let (at, offset) = navigator_scroll(&rows, selected, inner.height);
     let mut state = ListState::default()
         .with_offset(offset)
@@ -1137,12 +1241,12 @@ fn navigator_workspace(app: &App, id: WorkspaceId) -> Line<'static> {
         return Line::default();
     };
     let (label, _) = bar_label(app, i + 1, ws);
-    let mut spans = vec![Span::raw(label).fg(app.theme.accent).bold()];
+    let mut spans = vec![Span::raw(label).fg(app.theme().accent).bold()];
     if id == app.current {
-        spans.push(Span::raw("(current) ").fg(app.theme.muted));
+        spans.push(Span::raw("(current) ").fg(app.theme().muted));
     }
     if !app.panes.iter().any(|p| p.info.workspace == id) {
-        spans.push(Span::raw("(empty)").fg(app.theme.muted));
+        spans.push(Span::raw("(empty)").fg(app.theme().muted));
     }
     Line::from(spans)
 }
@@ -1151,7 +1255,7 @@ fn navigator_pane(app: &App, id: PaneId, width: usize) -> Line<'static> {
     let Some(p) = app.panes.iter().find(|p| p.info.id == id) else {
         return Line::default();
     };
-    let (glyph, color) = state_glyph(p.info.state, app.frame, &app.theme);
+    let (glyph, color) = state_glyph(p.info.state, app.frame, &app.theme());
     let name = format!("{:<20}", truncate(&display_name(&p.info), 20));
     let state = format!(" {:<9} ", p.info.state.label());
     // What tells panes of the same name apart: what it's doing, or its title.
@@ -1168,7 +1272,7 @@ fn navigator_pane(app: &App, id: PaneId, width: usize) -> Line<'static> {
         Span::styled(format!("    {glyph} "), Style::default().fg(color)),
         Span::raw(name),
         Span::styled(state, Style::default().fg(color)),
-        Span::raw(truncate(&detail, width.saturating_sub(used))).fg(app.theme.muted),
+        Span::raw(truncate(&detail, width.saturating_sub(used))).fg(app.theme().muted),
     ])
 }
 
@@ -1490,9 +1594,97 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(60, 30)).unwrap();
         term.draw(|f| draw(f, &app)).unwrap();
         let text: String = (0..30).map(|y| row_text(&term, y)).collect();
-        for hint in ["Agents", "Review", "Splits", "Workspaces", "q quit"] {
+        for hint in [
+            "Agents",
+            "Review",
+            "Splits",
+            "Workspaces",
+            "t theme",
+            "q quit",
+        ] {
             assert!(text.contains(hint), "missing {hint}");
         }
+    }
+
+    #[test]
+    fn theme_menu_lists_every_preset_with_its_swatches() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        command(&mut app, 't');
+        let mut term = Terminal::new(TestBackend::new(110, 12)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let area = theme_area(Rect::new(0, 0, 110, 12));
+        for (i, (name, preset)) in Theme::presets().enumerate() {
+            let y = area.y + 1 + i as u16;
+            let row = row_text(&term, y);
+            assert!(row.contains(name), "{name} not in {row}");
+            let swatches: Vec<_> = (area.x..area.right())
+                .map(|x| term.backend().buffer()[(x, y)].clone())
+                .filter(|c| c.symbol() == "●")
+                .map(|c| (c.fg, c.bg))
+                .collect();
+            let colors = [
+                preset.accent,
+                preset.working,
+                preset.waiting,
+                preset.ok,
+                preset.error,
+            ];
+            assert_eq!(swatches, colors.map(|c| (c, preset.base)), "{name}");
+        }
+        assert!(row_text(&term, 11).contains("enter save"));
+    }
+
+    #[test]
+    fn theme_menu_preview_recolors_the_sidebar() {
+        let mut app = worktree_app(AgentState::Waiting, 1);
+        command(&mut app, 't');
+        for (_, preset) in Theme::presets() {
+            let mut term = Terminal::new(TestBackend::new(110, 12)).unwrap();
+            term.draw(|f| draw(f, &app)).unwrap();
+            let glyph = &term.backend().buffer()[(3, 1)];
+            assert_eq!(
+                (glyph.fg, glyph.bg),
+                (preset.waiting, preset.selection),
+                "{preset:?}"
+            );
+            app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+    }
+
+    #[test]
+    fn theme_menu_hits_rows_and_outside() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        command(&mut app, 't');
+        let screen = Rect::new(0, 0, 110, 12);
+        let area = theme_area(screen);
+        assert_eq!((area.right(), area.bottom()), (110, 11));
+        assert_eq!(
+            hit(&app, screen, area.x + 2, area.y + 3),
+            Some(Target::ThemeRow(2))
+        );
+        assert_eq!(hit(&app, screen, 0, 0), Some(Target::ThemeOutside));
+        assert_eq!(hit(&app, screen, 109, 11), Some(Target::ThemeOutside));
+        assert_eq!(hit(&app, screen, area.x, area.y), None);
+    }
+
+    #[test]
+    fn theme_menu_fits_a_tiny_screen() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        command(&mut app, 't');
+        for _ in 0..Theme::presets().len() {
+            app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        for (w, h) in [(1, 1), (10, 3), (20, 5)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| draw(f, &app)).unwrap();
+            let screen = Rect::new(0, 0, w, h);
+            hit(&app, screen, 0, 0);
+            assert_eq!(theme_area(screen).intersection(screen), theme_area(screen));
+        }
+        // Two rows fit, so the list has scrolled to the selected last one.
+        let screen = Rect::new(0, 0, 40, 5);
+        let last = Theme::presets().len() - 1;
+        assert_eq!(hit(&app, screen, 38, 2), Some(Target::ThemeRow(last)));
     }
 
     #[test]
@@ -1537,15 +1729,15 @@ mod tests {
         term.draw(|f| draw(f, &app)).unwrap();
         for y in [1, 2] {
             let cell = &term.backend().buffer()[(0, y)];
-            assert_eq!((cell.symbol(), cell.fg), ("▌", app.theme.accent));
+            assert_eq!((cell.symbol(), cell.fg), ("▌", app.theme().accent));
         }
         let fg = |symbol: &str| {
             let buf = term.backend().buffer();
             let x = (0..30).find(|&x| buf[(x, 1)].symbol() == symbol);
             buf[(x.expect(symbol), 1)].fg
         };
-        assert_eq!(fg("+"), app.theme.ok);
-        assert_eq!(fg("−"), app.theme.error);
+        assert_eq!(fg("+"), app.theme().ok);
+        assert_eq!(fg("−"), app.theme().error);
     }
 
     #[test]

@@ -37,6 +37,9 @@ const TICK: Duration = Duration::from_millis(100);
 /// Max server messages applied before redrawing, so floods don't starve input.
 const MAX_BATCH: usize = 512;
 
+/// See [`TuiOptions::save_theme`].
+type SaveTheme = Box<dyn Fn(&str) -> Result<(), String> + Send>;
+
 pub struct TuiOptions {
     /// Working directory for agents started from this client.
     pub cwd: Option<String>,
@@ -50,6 +53,9 @@ pub struct TuiOptions {
     pub sidebar_order: SidebarOrder,
     /// Colors of the UI chrome.
     pub theme: Theme,
+    /// Keeps the theme of this name for future sessions; the error is shown to
+    /// the user. The client itself never touches files.
+    pub save_theme: SaveTheme,
 }
 
 /// Why the TUI stopped.
@@ -116,7 +122,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
 
     let mut app = App::new(welcome, opts.cwd, opts.prefix, opts.mouse);
     app.sidebar_order = opts.sidebar_order;
-    app.theme = opts.theme;
+    app.saved_theme = opts.theme;
     let mut tick = tokio::time::interval(TICK);
     let exit = 'main: loop {
         let size = terminal.size()?;
@@ -183,6 +189,10 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
                         out.write_all(&bytes)?;
                         out.flush()?;
                     }
+                }
+                Action::SaveTheme(name) => {
+                    let result = (opts.save_theme)(name);
+                    app.theme_saved(name, result);
                 }
                 Action::Detach => break 'main Exit::Detached,
             }

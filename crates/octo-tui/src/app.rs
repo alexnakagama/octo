@@ -109,6 +109,8 @@ pub enum Action {
         title: String,
         body: String,
     },
+    /// Keep the theme of this name for future sessions.
+    SaveTheme(&'static str),
     Detach,
 }
 
@@ -151,6 +153,10 @@ pub enum Mode {
     /// indexes [`WORKSPACE_MENU`].
     WorkspaceMenu {
         workspace: WorkspaceId,
+        selected: usize,
+    },
+    /// Choosing a theme; `selected` indexes [`Theme::presets`].
+    ThemePick {
         selected: usize,
     },
 }
@@ -284,8 +290,8 @@ pub struct App {
     drag: Option<(usize, Rect)>,
     /// Mouse capture is on for the whole session.
     pub mouse: bool,
-    /// The colors the UI is drawn with.
-    pub theme: Theme,
+    /// The colors in use, not counting a preview; draw with [`App::theme`].
+    pub saved_theme: Theme,
 }
 
 impl App {
@@ -341,8 +347,18 @@ impl App {
             cwd,
             drag: None,
             mouse,
-            theme: Theme::default(),
+            saved_theme: Theme::default(),
         }
+    }
+
+    /// The colors to draw with: the highlighted preset while the theme picker
+    /// is open, otherwise [`App::saved_theme`].
+    pub fn theme(&self) -> Theme {
+        let preview = match self.mode {
+            Mode::ThemePick { selected } => Theme::presets().nth(selected),
+            _ => None,
+        };
+        preview.map_or(self.saved_theme, |(_, theme)| theme)
     }
 
     /// The pane that gets the keys.
@@ -894,6 +910,50 @@ impl App {
         Vec::new()
     }
 
+    /// Opens the theme picker on the theme in use.
+    fn open_theme_pick(&mut self) {
+        let selected = Theme::presets()
+            .position(|(_, theme)| theme == self.saved_theme)
+            .unwrap_or(0);
+        self.mode = Mode::ThemePick { selected };
+    }
+
+    /// Moves the theme picker's selection by `delta` rows, stopping at the ends.
+    fn theme_move(&mut self, selected: usize, delta: isize) {
+        let last = Theme::presets().len().saturating_sub(1);
+        self.mode = Mode::ThemePick {
+            selected: selected.saturating_add_signed(delta).min(last),
+        };
+    }
+
+    fn apply_theme(&mut self, index: usize) -> Vec<Action> {
+        let Some((name, theme)) = Theme::presets().nth(index) else {
+            return Vec::new();
+        };
+        self.saved_theme = theme;
+        self.mode = Mode::Normal;
+        vec![Action::SaveTheme(name)]
+    }
+
+    /// Says how saving the theme named by [`Action::SaveTheme`] went.
+    pub(crate) fn theme_saved(&mut self, name: &str, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.set_flash(format!("theme: {name}")),
+            Err(e) => self.set_flash(format!("theme not saved: {e}")),
+        }
+    }
+
+    fn on_key_theme_pick(&mut self, key: KeyEvent, selected: usize) -> Vec<Action> {
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => self.theme_move(selected, 1),
+            KeyCode::Up | KeyCode::Char('k') => self.theme_move(selected, -1),
+            KeyCode::Enter => return self.apply_theme(selected),
+            KeyCode::Esc | KeyCode::Char('q' | 't') => self.mode = Mode::Normal,
+            _ => {}
+        }
+        Vec::new()
+    }
+
     /// Navigator rows: each workspace followed by its panes, in id order.
     pub fn navigator_rows(&self) -> Vec<NavRow> {
         let mut rows = Vec::new();
@@ -1067,6 +1127,7 @@ impl App {
                 workspace,
                 selected,
             } => self.on_key_workspace_menu(key, workspace, selected),
+            Mode::ThemePick { selected } => self.on_key_theme_pick(key, selected),
         }
     }
 
@@ -1274,6 +1335,14 @@ impl App {
             }
             return Vec::new();
         }
+        if let Mode::ThemePick { .. } = self.mode {
+            match target {
+                Some(Target::ThemeRow(i)) => return self.apply_theme(i),
+                Some(Target::ThemeOutside) => self.mode = Mode::Normal,
+                _ => {}
+            }
+            return Vec::new();
+        }
         if !matches!(self.mode, Mode::Normal | Mode::Scroll | Mode::Diff) {
             return Vec::new();
         }
@@ -1329,6 +1398,13 @@ impl App {
         if let Mode::Navigator { selected } = self.mode {
             if dir != 0 {
                 self.navigator_move(selected, -dir);
+            }
+            return (dir != 0).then(Vec::new);
+        }
+        // Theme picker: likewise.
+        if let Mode::ThemePick { selected } = self.mode {
+            if dir != 0 {
+                self.theme_move(selected, -dir);
             }
             return (dir != 0).then(Vec::new);
         }
@@ -1632,6 +1708,7 @@ impl App {
                 };
             }
             KeyCode::Char('s') => self.show_sidebar = !self.show_sidebar,
+            KeyCode::Char('t') => self.open_theme_pick(),
             KeyCode::Char('z') => self.zoomed = !self.zoomed,
             KeyCode::Char('[') => {
                 if self.focused.is_some() {
@@ -1858,6 +1935,22 @@ mod tests {
     fn open_navigator(a: &mut App) {
         a.on_key(a.prefix.key());
         a.on_key(press(KeyCode::Char('g')));
+    }
+
+    #[test]
+    fn theme_is_the_saved_one_unless_picking() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        let presets: Vec<_> = Theme::presets().collect();
+        a.saved_theme = presets[1].1;
+        assert_eq!(a.theme(), presets[1].1);
+        a.mode = Mode::ThemePick { selected: 2 };
+        assert_eq!(a.theme(), presets[2].1);
+        a.mode = Mode::ThemePick {
+            selected: presets.len(),
+        };
+        assert_eq!(a.theme(), presets[1].1);
+        a.mode = Mode::Normal;
+        assert_eq!(a.theme(), presets[1].1);
     }
 
     #[test]
@@ -3280,5 +3373,113 @@ mod tests {
         a.on_server(ServerMsg::Spawned { pane: PaneId(2) });
         assert_eq!(a.mode, Mode::Normal);
         assert_eq!(a.diff, None);
+    }
+
+    fn picking() -> App {
+        let mut a = two();
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('t')));
+        a
+    }
+
+    fn preset(i: usize) -> (&'static str, Theme) {
+        Theme::presets().nth(i).unwrap()
+    }
+
+    #[test]
+    fn theme_pick_opens_on_the_saved_theme_and_previews() {
+        let mut a = two();
+        a.saved_theme = preset(2).1;
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('t')));
+        assert_eq!(a.mode, Mode::ThemePick { selected: 2 });
+        a.on_key(press(KeyCode::Down));
+        assert_eq!(a.theme(), preset(3).1);
+        a.on_key(press(KeyCode::Char('k')));
+        assert_eq!(a.theme(), preset(2).1);
+        assert_eq!(a.saved_theme, preset(2).1);
+    }
+
+    #[test]
+    fn theme_pick_cancel_drops_the_preview() {
+        for code in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('t')] {
+            let mut a = picking();
+            a.on_key(press(KeyCode::Char('j')));
+            assert_eq!(a.on_key(press(code)), vec![]);
+            assert_eq!(a.mode, Mode::Normal);
+            assert_eq!(a.theme(), Theme::default());
+        }
+    }
+
+    #[test]
+    fn theme_pick_apply_keeps_it_and_asks_to_save() {
+        let mut a = picking();
+        a.on_key(press(KeyCode::Down));
+        let (name, theme) = preset(1);
+        assert_eq!(
+            a.on_key(press(KeyCode::Enter)),
+            vec![Action::SaveTheme(name)]
+        );
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.saved_theme, theme);
+        a.theme_saved(name, Ok(()));
+        assert_eq!(a.flash(), Some(format!("theme: {name}").as_str()));
+        a.theme_saved(name, Err("read-only".into()));
+        assert_eq!(a.flash(), Some("theme not saved: read-only"));
+        assert_eq!(a.saved_theme, theme);
+    }
+
+    #[test]
+    fn theme_pick_selection_stops_at_the_ends() {
+        let mut a = picking();
+        a.on_key(press(KeyCode::Up));
+        assert_eq!(a.mode, Mode::ThemePick { selected: 0 });
+        let len = Theme::presets().len();
+        for _ in 0..len + 1 {
+            a.on_key(press(KeyCode::Down));
+        }
+        assert_eq!(a.mode, Mode::ThemePick { selected: len - 1 });
+    }
+
+    #[test]
+    fn theme_pick_mouse_moves_applies_and_cancels() {
+        let wheel = |kind| MouseEvent { kind, ..click() };
+        let mut a = picking();
+        a.on_mouse(wheel(MouseEventKind::ScrollDown), None);
+        assert_eq!(a.mode, Mode::ThemePick { selected: 1 });
+        a.on_mouse(wheel(MouseEventKind::ScrollUp), None);
+        assert_eq!(a.mode, Mode::ThemePick { selected: 0 });
+
+        a.on_mouse(click(), Some(Target::Sidebar(PaneId(2))));
+        assert_eq!(a.focused(), Some(PaneId(1)));
+        assert_eq!(a.mode, Mode::ThemePick { selected: 0 });
+        assert_eq!(
+            a.on_mouse(click(), Some(Target::ThemeRow(3))),
+            vec![Action::SaveTheme(preset(3).0)]
+        );
+        assert_eq!(a.saved_theme, preset(3).1);
+
+        let mut a = picking();
+        a.on_mouse(wheel(MouseEventKind::ScrollDown), None);
+        a.on_mouse(click(), Some(Target::ThemeOutside));
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.theme(), Theme::default());
+    }
+
+    #[test]
+    fn theme_pick_interrupted_by_a_new_workspace_drops_the_preview() {
+        let mut a = two();
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('C')));
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('t')));
+        a.on_key(press(KeyCode::Down));
+        assert_eq!(a.theme(), preset(1).1);
+        a.on_server(ServerMsg::WorkspaceAdded(ws(2, "two")));
+        a.on_server(ServerMsg::WorkspaceCreated {
+            workspace: WorkspaceId(2),
+        });
+        assert_eq!(a.mode, Mode::Prompt(PromptFor::Rename(WorkspaceId(2))));
+        assert_eq!(a.theme(), Theme::default());
     }
 }

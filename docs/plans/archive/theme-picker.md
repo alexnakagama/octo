@@ -1,3 +1,5 @@
+Status: done 2026-12-11
+
 # Live theme picker
 **Goal:** Prefix `t` lists the themes and previews the selected one on the whole UI. Enter applies it and saves it to `config.toml`; Esc goes back.   **ADR:** to write (0020); builds on `docs/decisions/0019-themes.md` and `0009-config-file.md`
 ## Decisions

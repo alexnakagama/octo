@@ -1,13 +1,14 @@
-//! The config file: TOML, read once at startup.
+//! The config file: TOML, read at startup. Only `theme` is ever written back.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io;
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use octo_core::profile::{AgentHooks, AgentProfile, PromptMode};
 use octo_tui::{Prefix, SidebarOrder, Theme};
 use serde::Deserialize;
+use toml_edit::{DocumentMut, Item};
 
 /// What the config file sets. Anything it leaves out keeps its default.
 #[derive(Debug)]
@@ -103,6 +104,69 @@ pub fn load(path: &Path) -> Result<Config> {
         Err(e) => return Err(e).with_context(context),
     };
     parse(&text).with_context(context)
+}
+
+/// Sets `theme` in the config file at `path`, keeping everything else as
+/// written. The file is read again on every call, and left alone on error.
+pub fn save_theme(path: &Path, name: &str) -> Result<()> {
+    Theme::parse(name).map_err(anyhow::Error::msg)?;
+    write_theme(path, name).with_context(|| format!("config file {}", path.display()))
+}
+
+fn write_theme(path: &Path, name: &str) -> Result<()> {
+    // Renaming over a symlink would replace the link, so write to what it
+    // points at. A dangling link is an error.
+    let (target, text, permissions) = match std::fs::canonicalize(path) {
+        Ok(target) => {
+            let text = std::fs::read_to_string(&target)?;
+            let permissions = std::fs::metadata(&target)?.permissions();
+            (target, text, Some(permissions))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
+            (path.to_owned(), String::new(), None)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let text = with_theme(&text, name)?;
+    parse(&text)?;
+    replace(&target, &text, permissions)?;
+    Ok(())
+}
+
+fn with_theme(text: &str, name: &str) -> Result<String> {
+    let mut doc: DocumentMut = text.parse()?;
+    let mut value = toml_edit::Value::from(name);
+    match doc.get("theme") {
+        // The decor holds the comment after the value.
+        Some(Item::Value(old)) => *value.decor_mut() = old.decor().clone(),
+        Some(_) => bail!("`theme` is a table"),
+        None => {}
+    }
+    doc["theme"] = Item::Value(value);
+    Ok(doc.to_string())
+}
+
+/// Replaces the file at `path` atomically, creating its directory.
+fn replace(path: &Path, text: &str, permissions: Option<std::fs::Permissions>) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let write = || {
+        let mut file = std::fs::File::create(&tmp)?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.write_all(text.as_bytes())?;
+        // So a crash can't leave an empty file behind the rename.
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 fn parse(text: &str) -> Result<Config> {
@@ -290,5 +354,83 @@ mod tests {
         std::fs::write(&path, "prefix = ").unwrap();
         let message = format!("{:#}", load(&path).unwrap_err());
         assert!(message.contains(&path.display().to_string()), "{message}");
+    }
+
+    fn saved(before: &str, name: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, before).unwrap();
+        save_theme(&path, name).unwrap();
+        std::fs::read_to_string(&path).unwrap()
+    }
+
+    #[test]
+    fn save_theme_keeps_the_trailing_comment() {
+        let before = "# mine\nprefix = \"C-a\"\ntheme = \"default\" # dark\n";
+        let after = saved(before, "tokyo-night");
+        assert_eq!(
+            after,
+            "# mine\nprefix = \"C-a\"\ntheme = \"tokyo-night\" # dark\n"
+        );
+    }
+
+    #[test]
+    fn save_theme_adds_the_key_before_the_profiles() {
+        let profile = "[[profile]]\nname = \"a\"\ncommand = [\"a\"]\n";
+        let after = saved(&format!("mouse = false\n\n{profile}"), "tokyo-night");
+        assert_eq!(
+            after,
+            format!("mouse = false\ntheme = \"tokyo-night\"\n\n{profile}")
+        );
+    }
+
+    #[test]
+    fn save_theme_creates_a_missing_file_and_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("octo").join("config.toml");
+        save_theme(&path, "default").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "theme = \"default\"\n");
+    }
+
+    #[test]
+    fn save_theme_leaves_a_broken_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for before in ["prefix = ", "prefx = \"C-a\"\n", "[theme]\na = 1\n"] {
+            std::fs::write(&path, before).unwrap();
+            let message = format!("{:#}", save_theme(&path, "tokyo-night").unwrap_err());
+            assert!(message.contains(&path.display().to_string()), "{message}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+        std::fs::write(&path, "").unwrap();
+        assert!(save_theme(&path, "solarized").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn save_theme_keeps_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfiles.toml");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        save_theme(&path, "tokyo-night").unwrap();
+        assert!(path.is_symlink());
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(text, "theme = \"tokyo-night\"\n");
+    }
+
+    #[test]
+    fn save_theme_keeps_the_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        save_theme(&path, "tokyo-night").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
     }
 }

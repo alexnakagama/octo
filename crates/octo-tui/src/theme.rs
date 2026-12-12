@@ -76,6 +76,11 @@ const fn rgb(hex: u32) -> Color {
 }
 
 impl Theme {
+    /// Every preset by name, in the order they are listed.
+    pub fn presets() -> impl ExactSizeIterator<Item = (&'static str, Theme)> {
+        PRESETS.iter().map(|(name, preset)| (*name, preset()))
+    }
+
     /// The preset called `name`.
     pub fn parse(name: &str) -> Result<Theme, String> {
         match PRESETS.iter().find(|(n, _)| *n == name) {
@@ -214,6 +219,15 @@ mod tests {
     fn every_preset_parses() {
         for (name, preset) in PRESETS {
             assert_eq!(Theme::parse(name), Ok(preset()), "{name}");
+        }
+    }
+
+    #[test]
+    fn presets_are_listed_in_order() {
+        let listed: Vec<_> = Theme::presets().collect();
+        assert_eq!(listed.len(), PRESETS.len());
+        for ((name, theme), (expected, preset)) in listed.into_iter().zip(PRESETS) {
+            assert_eq!((name, theme), (expected, preset()));
         }
     }
 
