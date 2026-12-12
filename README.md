@@ -26,6 +26,12 @@ Agents run in a background daemon, so closing the terminal doesn't stop them.
 The UI shows what each one is doing, and each can work in its own git worktree,
 so they don't overwrite each other's files.
 
+<p align="center">
+  <img src="assets/demo.gif" alt="octo running three agents: one asks for permission, gets an answer from the overview, then its changes are reviewed" width="100%">
+</p>
+
+<p align="center"><sub>Recorded in the real UI, with scripted stand-ins for the agents.</sub></p>
+
 ## Contents
 
 - [Features](#features)
@@ -39,6 +45,7 @@ so they don't overwrite each other's files.
 - [How it works](#how-it-works)
 - [Known limits](#known-limits)
 - [Development](#development)
+- [License](#license)
 
 ## Features
 
@@ -292,3 +299,7 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 Stop the test session with `cargo run -p octo -- --session dev kill-server`.
 Read the [conventions](docs/conventions.md) before changing code; hard-to-reverse
 choices are recorded in [docs/decisions](docs/decisions/).
+
+## License
+
+[MIT](LICENSE)
