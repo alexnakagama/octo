@@ -1,0 +1,294 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo-light.svg" alt="octo" width="480">
+  </picture>
+</p>
+
+<p align="center">
+  <b>A terminal multiplexer for coding agents.</b><br>
+  Run Claude Code, Codex and shells side by side, and see at a glance which one needs you.
+</p>
+
+<p align="center">
+  <a href="https://github.com/alexnakagama/octo/actions/workflows/ci.yml"><img src="https://github.com/alexnakagama/octo/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/alexnakagama/octo/releases/latest"><img src="https://img.shields.io/github/v/release/alexnakagama/octo" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-informational" alt="Linux and macOS">
+  <img src="https://img.shields.io/badge/rust-1.88%2B-orange" alt="Rust 1.88 or newer">
+</p>
+
+---
+
+An octopus has many arms, and each one is partly on its own. That is the idea:
+several agents working in parallel, one head keeping track of them.
+
+Agents run in a background daemon, so closing the terminal doesn't stop them.
+The UI shows what each one is doing, and each can work in its own git worktree,
+so they don't overwrite each other's files.
+
+## Contents
+
+- [Features](#features)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Agent states](#agent-states)
+- [Keys](#keys)
+- [Reviewing and shipping work](#reviewing-and-shipping-work)
+- [Command line](#command-line)
+- [Configuration](#configuration)
+- [How it works](#how-it-works)
+- [Known limits](#known-limits)
+- [Development](#development)
+
+## Features
+
+**Watching agents**
+
+- Live state for every agent: working, waiting for you, idle or exited.
+- One line on what it is doing, such as `Edit src/pane.rs` or a permission prompt.
+- An **attention queue**: one key jumps to whoever has waited longest.
+- An **overview** with a card per agent. Reply or answer a permission prompt from there.
+- Desktop notifications, also while you are detached.
+
+**Working in parallel**
+
+- Detach and reattach; agents keep running.
+- A git **worktree and branch per agent**, on request.
+- Workspaces, manual splits, zoom and a grouped sidebar.
+- Sessions survive a daemon restart, and Claude resumes its conversation.
+
+**Finishing the job**
+
+- Review an agent's diff, comment on lines and send the comments back as one prompt.
+- Squash-merge, update from the base branch, or discard.
+- Open a GitHub pull request, follow its checks and send failures back to the agent.
+
+**Terminal comforts**
+
+- Mouse support, scrollback search and copy over SSH (OSC 52).
+- Command palette and five themes.
+- A scriptable CLI: `new`, `send`, `wait`, `capture`, `diff`, `ls --json`.
+
+## Install
+
+### Requirements
+
+| Needed for            | Tool                                                  |
+|-----------------------|-------------------------------------------------------|
+| Running agents        | The agent's own CLI (`claude`, `codex`) on your `PATH` |
+| Worktrees and review  | `git`                                                 |
+| Pull requests         | [`gh`](https://cli.github.com), logged in             |
+
+Linux is the primary platform. macOS should work.
+
+### Prebuilt binary
+
+Each [release](https://github.com/alexnakagama/octo/releases/latest) has archives
+for x86_64 and aarch64, on Linux (static) and macOS.
+
+```sh
+VERSION=v0.1.0
+TARGET=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl,
+                                   #    x86_64-apple-darwin, aarch64-apple-darwin
+curl -LO "https://github.com/alexnakagama/octo/releases/download/$VERSION/octo-$VERSION-$TARGET.tar.gz"
+tar -xzf "octo-$VERSION-$TARGET.tar.gz"
+install -Dm755 "octo-$VERSION-$TARGET/octo" ~/.local/bin/octo
+```
+
+On macOS, `install` has no `-D`: run `mkdir -p ~/.local/bin` and then
+`install -m755`. Each release also has a `SHA256SUMS` file.
+
+### From source
+
+With Rust 1.88 or newer:
+
+```sh
+cargo install --git https://github.com/alexnakagama/octo --locked octo
+```
+
+## Quick start
+
+```sh
+cd your-project
+octo
+```
+
+This starts the daemon if it isn't running and opens the UI. Then:
+
+1. Press `Ctrl-B c`. Write a task, pick an agent, choose whether it gets its own
+   worktree, and press Enter.
+2. Start as many more as you like. `Ctrl-N` in the form starts one and keeps the
+   form open.
+3. Press `Ctrl-B a` to jump to the agent that has waited longest.
+4. On an agent with a worktree, press `Ctrl-B v` to review what it changed.
+5. Press `Ctrl-B d` to detach. Run `octo` again to come back.
+
+To stop the daemon and every agent, press `Ctrl-B q` or run `octo kill-server`.
+The panes come back at the next start.
+
+## Agent states
+
+| State   | Meaning                                  |
+|---------|------------------------------------------|
+| working | The agent is busy                        |
+| waiting | It needs you: a question, a permission prompt or a finished turn |
+| idle    | Nothing going on                         |
+| exited  | The process ended                        |
+
+**Claude Code** needs no setup: octo passes the hooks on the command line, and
+your settings files aren't touched.
+
+**Codex and other agents** are judged by their output (recent output means
+working, quiet or a bell means waiting). For exact state, have them call
+`octo hook working|waiting|idle`. See [Agent setup](docs/agents.md).
+
+## Keys
+
+Press the prefix, `Ctrl-B`, then a key. The menu in the UI lists them all, and
+`Ctrl-B :` opens a command palette.
+
+| Agents                       |     | Splits and workspaces       |       |
+|------------------------------|-----|-----------------------------|-------|
+| New agent                    | `c` | Split right / down          | `\|` `-` |
+| Rename / close               | `r` `x` | Unsplit / zoom          | `0` `z` |
+| Next / previous              | `n` `p` | Move / resize           | arrows / Shift-arrows |
+| Oldest waiting               | `a` | New workspace               | `C`   |
+| Go to any agent              | `g` | Rename / close workspace    | `,` `&` |
+| Overview                     | `o` | Switch workspace            | `1`–`9`, `(` `)` |
+
+| Review (worktree agents)     |     | View and session            |       |
+|------------------------------|-----|-----------------------------|-------|
+| Diff                         | `v` | Sidebar: shrink / sort      | `s` `S` |
+| Merge                        | `m` | Scroll back (`/` searches)  | `[`   |
+| Update from base branch      | `u` | Theme                       | `t`   |
+| Open or push a pull request  | `P` | Detach                      | `d`   |
+| Pull request follow-up       | `f` | Quit (stops all agents)     | `q`   |
+| Discard worktree             | `X` | Command palette             | `:`   |
+
+## Reviewing and shipping work
+
+An agent with a worktree works in `<repo>/.octo/worktrees/<name>` on branch
+`octo/<name>`.
+
+**Review** (`Ctrl-B v`). Move with `j`/`k`, jump between files with `]`/`[`, mark
+a file as viewed with `v`, comment with `c` and send every comment to the agent
+with `s`.
+
+**Keep it current** (`Ctrl-B u`). Merges the base branch into the worktree. If it
+conflicts, octo offers to hand the conflicts to the agent.
+
+**Land it.** `Ctrl-B m` squash-merges into the branch the worktree started from.
+`Ctrl-B P` instead commits, pushes and opens a pull request. octo then shows the
+PR's status next to the agent (`#7✓`, `#7✗`, `#7±`), and `Ctrl-B f` sends failing
+logs and review comments to the agent, or cleans up after a merge.
+
+> [!WARNING]
+> Opening a pull request commits and pushes everything that isn't ignored, new
+> files included. Check the diff first. CI logs and review comments are written by
+> others, so read the preview before you send it to an agent.
+
+## Command line
+
+```sh
+octo                                  # open the UI (starts the daemon)
+octo new claude -p "fix the failing test" --worktree --name fix
+octo ls                               # every agent, its state and what it's doing
+octo send fix "also update the docs"  # type into a pane
+octo wait fix --change --timeout 10m  # block until it needs you or goes idle
+octo capture fix --lines 40           # the last 40 lines of its screen
+octo diff fix                         # the worktree's changes
+octo rename fix flaky-test
+octo workspace new api --cwd ~/code/api
+octo kill-server                      # stop everything; --forget drops saved panes
+```
+
+`new` takes a profile (`claude`, `codex` or `shell`), or any command after `--`:
+
+```sh
+octo new --name tests -- cargo watch -x test
+```
+
+`octo wait` exits with 0 when the state is reached, 1 on an error or a closed
+pane, 2 on timeout and 3 if the agent exited.
+
+Use `--session <name>` (or `OCTO_SESSION`) to keep separate sets of agents, each
+with its own daemon.
+
+## Configuration
+
+Optional, in `~/.config/octo/config.toml` (or under `$XDG_CONFIG_HOME`):
+
+```toml
+prefix = "C-a"                # C-<char> or C-Space (default: C-b)
+theme = "tokyo-night"         # default, catppuccin-mocha, catppuccin-latte,
+                              # tokyo-night or gruvbox-dark
+sidebar_order = "attention"   # or "created"
+mouse = true
+agent_hooks = true            # inject Claude Code hooks
+notify_cmd = "notify-send"    # used while detached; "off" disables it
+
+[[profile]]                   # a new name adds a profile,
+name = "aider"                # a built-in name replaces it
+command = ["aider"]
+```
+
+| Variable            | Effect                                                    |
+|---------------------|-----------------------------------------------------------|
+| `OCTO_SESSION`      | Session name                                              |
+| `OCTO_NOTIFY`       | Notification style in the UI: `osc777` (default), `osc9`, `bell`, `off` |
+| `OCTO_NOTIFY_CMD`   | Command run to notify you while detached                  |
+| `OCTO_AGENT_HOOKS`  | `off` stops octo adding hooks to Claude Code              |
+| `OCTO_LOG`          | Daemon log filter                                         |
+
+Profile options, notification details and every rule are in
+[Agent setup](docs/agents.md#configuration).
+
+> [!NOTE]
+> A tool's input, such as a Bash command, is shown as the agent's activity. It can
+> therefore appear in notifications and in `octo ls`, secrets included.
+
+## How it works
+
+```
+ ┌ octo (UI) ────┐   Unix socket    ┌ octo daemon ────────────────────────────┐
+ │ draws panes   │◀────────────────▶│ PTY ─▶ claude                           │
+ └───────────────┘                  │ PTY ─▶ codex                            │
+ ┌ octo hook ────┐   state report   │ PTY ─▶ shell                            │
+ │ run by agents │─────────────────▶│                                         │
+ └───────────────┘                  └─────────────────────────────────────────┘
+```
+
+One binary, written in Rust. The daemon owns the terminals and the UI is only a
+client. The socket is private to your user.
+
+| Crate           | Role                                        |
+|-----------------|---------------------------------------------|
+| `octo-protocol` | Messages between client and daemon          |
+| `octo-core`     | Panes, PTYs, agent state and git            |
+| `octo-server`   | The daemon                                  |
+| `octo-client`   | Connecting to the daemon                    |
+| `octo-tui`      | The terminal UI                             |
+| `octo`          | The command                                 |
+
+More in [Architecture](docs/architecture.md) and the
+[decision records](docs/decisions/).
+
+## Known limits
+
+- Scrollback is capped at 2000 rows per pane.
+- Splits reset when you detach, and so do unsent review comments.
+- A restored pane starts with an empty screen. Only Claude resumes its conversation.
+- Merging is squash-only. Updating uses your local base branch and doesn't fetch.
+- Pull requests are GitHub only and don't work from forks.
+- Inside tmux only the bell gets through, not desktop notifications.
+
+## Development
+
+```sh
+cargo run -p octo -- --session dev   # try it without touching your own session
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+```
+
+Stop the test session with `cargo run -p octo -- --session dev kill-server`.
+Read the [conventions](docs/conventions.md) before changing code; hard-to-reverse
+choices are recorded in [docs/decisions](docs/decisions/).
