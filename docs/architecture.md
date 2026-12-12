@@ -29,7 +29,9 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0032](decisions/0032-grouped-sidebar.md) (grouped sidebar),
 [0033](decisions/0033-slim-sidebar.md) (slim sidebar),
 [0034](decisions/0034-new-agent-dialog.md) (new agent dialog),
-[0035](decisions/0035-status-line-and-logo.md) (status line and living logo).
+[0035](decisions/0035-status-line-and-logo.md) (status line and living logo),
+[0036](decisions/0036-scrollback-search.md) (scrollback search),
+[0037](decisions/0037-diff-file-panel.md) (diff file panel and viewed marks).
 
 ## Processes
 
@@ -197,5 +199,6 @@ running until the state matches or the pane goes away
   saved. Logs come only from GitHub Actions, and cleanup doesn't fetch
   ([ADR 0028](decisions/0028-pr-tracking.md)).
 - The diff view is a snapshot; `R` fetches it again.
-- Unsent review comments are lost on detach
-  ([ADR 0024](decisions/0024-review-comments.md)).
+- Unsent review comments and viewed marks are lost on detach
+  ([ADR 0024](decisions/0024-review-comments.md),
+  [ADR 0037](decisions/0037-diff-file-panel.md)).

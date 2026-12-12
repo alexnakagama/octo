@@ -66,6 +66,10 @@ fn mode_badge(app: &App) -> (String, Style) {
             if diff.is_some_and(|d| d.truncated) {
                 badge.push_str(" (truncated)");
             }
+            let viewed = diff.map_or(0, |d| d.viewed.iter().filter(|&&v| v).count());
+            if let Some(d) = diff.filter(|_| viewed > 0) {
+                badge.push_str(&format!(" · {viewed}/{} viewed", d.viewed.len()));
+            }
             match drafts {
                 0 => {}
                 1 => badge.push_str(" · 1 comment"),
@@ -357,6 +361,10 @@ fn diff_status(app: &App, room: usize) -> Vec<Span<'static>> {
         Span::raw(" "),
         key("g/G"),
         Span::raw("  "),
+        key("[ ]"),
+        Span::raw(" file  "),
+        key("v"),
+        Span::raw(" viewed  "),
         key("c"),
         Span::raw(" comment  "),
         key("s"),

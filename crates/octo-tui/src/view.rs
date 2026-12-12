@@ -164,6 +164,8 @@ pub enum Target {
     },
     /// The diff view drawn over the focused pane.
     Diff,
+    /// A file in the diff's panel, indexing the files of the diff.
+    DiffFile(usize),
     /// A card or list row of the overview, indexing [`App::overview_order`].
     OverviewRow(usize),
     /// Outside every card, or the list, while the overview is open.
@@ -296,8 +298,16 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
             return Some(Target::Header(id));
         }
         if term.contains(pos) {
-            if app.focused() == Some(id) && app.diff.is_some() {
-                return Some(Target::Diff);
+            if app.focused() == Some(id)
+                && let Some(diff) = &app.diff
+            {
+                let (panel, _) = diff_areas(app, diff, term);
+                let rows = panel.map_or_else(Vec::new, |p| file_rows(diff, p));
+                let file = rows.into_iter().find_map(|(row, rect)| match row {
+                    FileRow::File(i) if rect.contains(pos) => Some(i),
+                    _ => None,
+                });
+                return Some(file.map_or(Target::Diff, Target::DiffFile));
             }
             return Some(Target::Term {
                 pane: id,
@@ -1427,7 +1437,11 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
 
     if focused && let Some(diff) = &app.diff {
         let drafts = app.drafts.get(&diff.pane).map_or(&[][..], Vec::as_slice);
-        draw_diff(f, diff, drafts, theme, term);
+        let (panel, area) = diff_areas(app, diff, term);
+        if let Some(panel) = panel {
+            draw_file_panel(f, diff, drafts, theme, panel);
+        }
+        draw_diff(f, diff, drafts, theme, area);
         return;
     }
 
@@ -1457,6 +1471,138 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
     }
 }
 
+/// The narrowest tile that still has room for the diff's file panel.
+const PANEL_FROM: u16 = 90;
+
+/// Splits a diff's tile into the file panel, if it shows, and the patch. The
+/// column between them is the divider.
+pub fn diff_areas(app: &App, diff: &DiffView, term: Rect) -> (Option<Rect>, Rect) {
+    if !app.diff_files || term.width < PANEL_FROM || diff.parsed.files.len() < 2 {
+        return (None, term);
+    }
+    let width = (term.width / 4).clamp(20, 36);
+    let panel = Rect { width, ..term };
+    let patch = Rect {
+        x: term.x + width + 1,
+        width: term.width - width - 1,
+        ..term
+    };
+    (Some(panel), patch)
+}
+
+/// A row of the diff's file panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileRow {
+    /// The directory the files below it are in.
+    Dir(String),
+    /// An index into the files of the diff.
+    File(usize),
+}
+
+/// The file the diff's cursor is in.
+fn cursor_file(diff: &DiffView) -> Option<usize> {
+    diff.parsed.rows.get(diff.cursor).and_then(|r| r.file)
+}
+
+/// The rows on screen in `panel`, scrolled so that the cursor's file is one
+/// of them.
+pub fn file_rows(diff: &DiffView, panel: Rect) -> Vec<(FileRow, Rect)> {
+    let mut rows = Vec::new();
+    let mut last = "";
+    for (index, file) in diff.parsed.files.iter().enumerate() {
+        let dir = file.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        if dir != last && !dir.is_empty() {
+            rows.push(FileRow::Dir(dir.to_owned()));
+        }
+        last = dir;
+        rows.push(FileRow::File(index));
+    }
+    let height = usize::from(panel.height);
+    let at = cursor_file(diff)
+        .and_then(|file| rows.iter().position(|r| *r == FileRow::File(file)))
+        .unwrap_or(0);
+    let offset = (at + 1)
+        .saturating_sub(height)
+        .min(rows.len().saturating_sub(height));
+    rows.into_iter()
+        .skip(offset)
+        .zip(panel.y..panel.bottom())
+        .map(|(row, y)| (row, Rect::new(panel.x, y, panel.width, 1)))
+        .collect()
+}
+
+/// The changed files, and the divider to their right.
+fn draw_file_panel(f: &mut Frame, diff: &DiffView, drafts: &[Comment], theme: &Theme, panel: Rect) {
+    let base = Style::default().fg(theme.text).bg(theme.base);
+    let muted = Style::default().fg(theme.muted);
+    f.render_widget(Block::new().style(base), panel);
+    for y in panel.y..panel.bottom() {
+        let divider = Rect::new(panel.right(), y, 1, 1);
+        f.render_widget(Paragraph::new("│").style(base.fg(theme.muted)), divider);
+    }
+    let room = usize::from(panel.width);
+    for (row, rect) in file_rows(diff, panel) {
+        let index = match row {
+            FileRow::Dir(dir) => {
+                let dir = format!("{}/", printable(&dir));
+                let line = Line::styled(truncate_start(&dir, room), muted);
+                f.render_widget(Paragraph::new(line).style(base), rect);
+                continue;
+            }
+            FileRow::File(index) => index,
+        };
+        let Some(file) = diff.parsed.files.get(index) else {
+            continue;
+        };
+        let viewed = diff.viewed.get(index) == Some(&true);
+        let color = |c: Color| {
+            if viewed {
+                muted
+            } else {
+                Style::default().fg(c)
+            }
+        };
+        let (dir, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
+        let head = match (viewed, dir.is_empty()) {
+            (true, true) => "✓ ",
+            (true, false) => "✓  ",
+            (false, true) => "  ",
+            (false, false) => "   ",
+        };
+
+        let mut tail = Vec::new();
+        let in_file =
+            |c: &&Comment| diff.parsed.rows.get(c.rows.0).and_then(|r| r.file) == Some(index);
+        let comments: Vec<&Comment> = drafts.iter().filter(in_file).collect();
+        if !comments.is_empty() {
+            let outdated = comments.iter().any(|c| c.outdated);
+            let mark = if outdated { theme.warn } else { theme.accent };
+            tail.push(Span::styled(format!(" ●{}", comments.len()), color(mark)));
+        }
+        tail.push(Span::styled(format!(" +{}", file.added), color(theme.ok)));
+        tail.push(Span::styled(
+            format!(" −{}", file.removed),
+            color(theme.error),
+        ));
+
+        let taken: usize = width(head) + tail.iter().map(Span::width).sum::<usize>();
+        let name = truncate_start(&printable(name), room.saturating_sub(taken));
+        let gap = room.saturating_sub(taken + width(&name));
+        let mut spans = vec![
+            Span::styled(head, color(theme.text)),
+            Span::styled(name, color(theme.text)),
+            Span::raw(" ".repeat(gap)),
+        ];
+        spans.extend(tail);
+        let style = if cursor_file(diff) == Some(index) {
+            base.bg(theme.selection)
+        } else {
+            base
+        };
+        f.render_widget(Paragraph::new(Line::from(spans)).style(style), rect);
+    }
+}
+
 /// The patch behind a one-column gutter that marks commented lines.
 fn draw_diff(f: &mut Frame, diff: &DiffView, drafts: &[Comment], theme: &Theme, area: Rect) {
     let base = Style::default().fg(theme.text).bg(theme.base);
@@ -1468,23 +1614,23 @@ fn draw_diff(f: &mut Frame, diff: &DiffView, drafts: &[Comment], theme: &Theme, 
         return;
     }
     let lines: Vec<Line> = diff
-        .lines
+        .visible
         .iter()
-        .enumerate()
         .skip(diff.offset)
         .take(usize::from(area.height))
+        .filter_map(|&at| Some((at, diff.lines.get(at)?)))
         .map(|(at, line)| {
-            // By kind, so that the `---` and `+++` headers aren't colored.
-            let style = match diff.parsed.rows.get(at).map(|r| r.kind) {
-                Some(RowKind::Added) => Style::default().fg(theme.ok),
-                Some(RowKind::Removed) => Style::default().fg(theme.error),
-                Some(RowKind::Hunk) => Style::default().fg(theme.accent),
-                _ => Style::default(),
+            let file = diff.parsed.rows.get(at).and_then(|r| r.file);
+            // The only row left of a viewed file is its header.
+            let folded = file
+                .filter(|&f| diff.viewed.get(f) == Some(&true))
+                .and_then(|f| diff.parsed.files.get(f));
+            // It stands for every comment in the file.
+            let marked = |c: &&Comment| match folded {
+                Some(_) => diff.parsed.rows.get(c.rows.0).and_then(|r| r.file) == file,
+                None => (c.rows.0..=c.rows.1).contains(&at),
             };
-            let mut marks = drafts
-                .iter()
-                .filter(|c| (c.rows.0..=c.rows.1).contains(&at))
-                .peekable();
+            let mut marks = drafts.iter().filter(marked).peekable();
             let gutter = if marks.peek().is_none() {
                 Span::raw(" ")
             } else if marks.any(|c| c.outdated) {
@@ -1492,7 +1638,27 @@ fn draw_diff(f: &mut Frame, diff: &DiffView, drafts: &[Comment], theme: &Theme, 
             } else {
                 Span::styled("●", Style::default().fg(theme.accent))
             };
-            Line::from(vec![gutter, Span::styled(printable(line), style)])
+            let Some(folded) = folded else {
+                // By kind, so that the `---` and `+++` headers aren't colored.
+                let style = match diff.parsed.rows.get(at).map(|r| r.kind) {
+                    Some(RowKind::Added) => Style::default().fg(theme.ok),
+                    Some(RowKind::Removed) => Style::default().fg(theme.error),
+                    Some(RowKind::Hunk) => Style::default().fg(theme.accent),
+                    _ => Style::default(),
+                };
+                return Line::from(vec![gutter, Span::styled(printable(line), style)]);
+            };
+            let muted = Style::default().fg(theme.muted);
+            Line::from(vec![
+                gutter,
+                Span::styled(format!("▸ ✓ {}  ", printable(&folded.path)), muted),
+                Span::styled(format!("+{}", folded.added), Style::default().fg(theme.ok)),
+                Span::raw(" "),
+                Span::styled(
+                    format!("−{}", folded.removed),
+                    Style::default().fg(theme.error),
+                ),
+            ])
         })
         .collect();
     let shown = lines.len();
@@ -1500,8 +1666,9 @@ fn draw_diff(f: &mut Frame, diff: &DiffView, drafts: &[Comment], theme: &Theme, 
 
     // The cursor, or the whole range, across the full width.
     let (first, last) = diff.selected_rows();
-    for (y, at) in (area.y..).zip(diff.offset..diff.offset + shown) {
-        if (first..=last).contains(&at) {
+    let rows = diff.visible.iter().skip(diff.offset).take(shown);
+    for (y, at) in (area.y..).zip(rows) {
+        if (first..=last).contains(at) {
             let row = Rect::new(area.x, y, area.width, 1);
             f.buffer_mut()
                 .set_style(row, Style::default().bg(theme.selection));
@@ -3513,6 +3680,204 @@ mod tests {
         let (x, y) = find(&term, "diff --git");
         assert_eq!(cell(&term, (x - 1, y)).fg, theme.warn);
         assert!(row_text(&term, 11).contains("(outdated) why"));
+    }
+
+    #[test]
+    fn draws_folded_diff_rows_badge_and_marks() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        command(&mut app, 'v');
+        app.on_server(ServerMsg::Diff {
+            pane: PaneId(1),
+            text: "diff --git a/a b/a\n@@ -1 +1,2 @@\n-old\n+new\n+more\n\
+                   diff --git a/b b/b\n@@ -1 +1 @@\n-was\n+is\n"
+                .into(),
+            truncated: false,
+        });
+        // A comment deep in the first file, which `v` then folds.
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
+        for code in "cwhy".chars() {
+            press(&mut app, KeyCode::Char(code));
+        }
+        press(&mut app, KeyCode::Enter);
+        let render = |app: &App| {
+            let mut term = Terminal::new(TestBackend::new(110, 12)).unwrap();
+            term.draw(|f| draw(f, app)).unwrap();
+            term
+        };
+        let find = |term: &Terminal<TestBackend>, what: &str| {
+            (0..12u16).find_map(|y| {
+                let row = row_text(term, y);
+                row.find(what).map(|i| (row[..i].chars().count() as u16, y))
+            })
+        };
+        let theme = app.theme();
+
+        let status = row_text(&render(&app), 11);
+        assert!(!status.contains("viewed ·"), "{status}");
+        press(&mut app, KeyCode::Char('v'));
+        let term = render(&app);
+        let cell = |at: (u16, u16)| term.backend().buffer()[at].clone();
+        let (x, y) = find(&term, "▸ ✓ a  +2 −1").expect("fold row");
+        assert_eq!(
+            (cell((x - 1, y)).symbol(), cell((x - 1, y)).fg),
+            ("●", theme.accent)
+        );
+        assert_eq!(cell((x, y)).fg, theme.muted);
+        assert_eq!(cell(find(&term, "+2 −1").unwrap()).fg, theme.ok);
+        assert_eq!(cell(find(&term, "−1").unwrap()).fg, theme.error);
+        assert!(find(&term, "+more").is_none());
+        // The next file follows, with the cursor on it.
+        let next = find(&term, "diff --git a/b b/b").expect("second file");
+        assert_eq!(next.1, y + 1);
+        assert_eq!(cell(next).bg, theme.selection);
+        assert_ne!(cell((x, y)).bg, theme.selection);
+        let status = row_text(&term, 11);
+        assert!(
+            status.contains("DIFF · 1/2 viewed · 1 comment "),
+            "{status}"
+        );
+        for hint in ["[ ] file", "v viewed"] {
+            assert!(status.contains(hint), "{status}");
+        }
+
+        press(&mut app, KeyCode::Char('k'));
+        let term = render(&app);
+        let at = find(&term, "▸ ✓ a").expect("fold row");
+        assert_eq!(term.backend().buffer()[at].bg, theme.selection);
+    }
+
+    /// An app showing a diff that adds one line to each of `paths`.
+    fn diff_of_files(paths: &[&str]) -> App {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        command(&mut app, 'v');
+        let text = paths
+            .iter()
+            .map(|p| format!("diff --git a/{p} b/{p}\n@@ -0,0 +1 @@\n+x\n"))
+            .collect();
+        app.on_server(ServerMsg::Diff {
+            pane: PaneId(1),
+            text,
+            truncated: false,
+        });
+        app
+    }
+
+    #[test]
+    fn diff_panel_groups_files_by_directory() {
+        let mut app = diff_of_files(&["README", "src/a.rs", "src/b.rs", "src/ui/c.rs", "z"]);
+        let diff = app.diff.as_ref().unwrap();
+        let rows: Vec<FileRow> = file_rows(diff, Rect::new(0, 0, 30, 20))
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                FileRow::File(0),
+                FileRow::Dir("src".into()),
+                FileRow::File(1),
+                FileRow::File(2),
+                FileRow::Dir("src/ui".into()),
+                FileRow::File(3),
+                FileRow::File(4),
+            ]
+        );
+
+        // A comment on the first file, which is then viewed.
+        for code in "cwhy".chars() {
+            press(&mut app, KeyCode::Char(code));
+        }
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('v'));
+        let text = screen(&app, 140, 14);
+        for part in ["✓ README", "●1 +1 −0", "src/ui/", "   c.rs", "+1 −0│"] {
+            assert!(text.contains(part), "missing {part} in\n{text}");
+        }
+        let mut term = Terminal::new(TestBackend::new(140, 14)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let theme = app.theme();
+        let cell = |what: &str| {
+            let (x, y) = (0..14u16)
+                .find_map(|y| {
+                    let row = row_text(&term, y);
+                    row.find(what).map(|i| (row[..i].chars().count() as u16, y))
+                })
+                .unwrap_or_else(|| panic!("no {what}"));
+            term.backend().buffer()[(x, y)].clone()
+        };
+        assert_eq!(cell("✓ README").fg, theme.muted);
+        // `v` moved the cursor on to the next file.
+        assert_eq!(cell("   a.rs").bg, theme.selection);
+        assert_ne!(cell("   b.rs").bg, theme.selection);
+    }
+
+    #[test]
+    fn diff_panel_scrolls_to_the_cursors_file() {
+        let paths: Vec<String> = (0..20).map(|i| format!("f{i}")).collect();
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let mut app = diff_of_files(&paths);
+        let panel = Rect::new(0, 2, 30, 5);
+        let shown = |app: &App| {
+            let rows = file_rows(app.diff.as_ref().unwrap(), panel);
+            assert_eq!(rows.first().map(|r| r.1.y), Some(2));
+            rows.into_iter().map(|r| r.0).collect::<Vec<_>>()
+        };
+        let files = |range: std::ops::Range<usize>| range.map(FileRow::File).collect::<Vec<_>>();
+        assert_eq!(shown(&app), files(0..5));
+        for _ in 0..7 {
+            press(&mut app, KeyCode::Char(']'));
+        }
+        assert_eq!(shown(&app), files(3..8));
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(shown(&app), files(15..20));
+    }
+
+    #[test]
+    fn diff_panel_hides_when_narrow_or_of_one_file_and_on_f() {
+        let mut app = diff_of_files(&["a", "b"]);
+        let diff = app.diff.as_ref().unwrap();
+        let areas = |width| diff_areas(&app, diff, Rect::new(10, 1, width, 8));
+        assert_eq!(areas(89), (None, Rect::new(10, 1, 89, 8)));
+        let (panel, patch) = areas(90);
+        assert_eq!(panel, Some(Rect::new(10, 1, 22, 8)));
+        assert_eq!(patch, Rect::new(33, 1, 67, 8));
+        assert_eq!(areas(60).0, None);
+        assert_eq!(areas(200).0.map(|p| p.width), Some(36));
+
+        assert!(screen(&app, 140, 10).contains("+1 −0"));
+        press(&mut app, KeyCode::Char('f'));
+        assert!(!screen(&app, 140, 10).contains("+1 −0"));
+        press(&mut app, KeyCode::Char('f'));
+        assert!(screen(&app, 140, 10).contains("+1 −0"));
+
+        let one = diff_of_files(&["a"]);
+        let diff = one.diff.as_ref().unwrap();
+        assert_eq!(diff_areas(&one, diff, Rect::new(0, 0, 140, 8)).0, None);
+    }
+
+    #[test]
+    fn diff_panel_hit_finds_files_but_not_directories() {
+        let app = diff_of_files(&["src/a.rs", "src/b.rs"]);
+        let screen = Rect::new(0, 0, 140, 12);
+        let mut term = Terminal::new(TestBackend::new(140, 12)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let find = |what: &str| {
+            (0..12u16)
+                .find_map(|y| {
+                    let row = row_text(&term, y);
+                    row.find(what).map(|i| (row[..i].chars().count() as u16, y))
+                })
+                .unwrap_or_else(|| panic!("no {what}"))
+        };
+        let at = |(x, y): (u16, u16)| hit(&app, screen, x, y);
+        assert_eq!(at(find("   a.rs")), Some(Target::DiffFile(0)));
+        assert_eq!(at(find("   b.rs")), Some(Target::DiffFile(1)));
+        assert_eq!(at(find("src/ ")), Some(Target::Diff));
+        let (divider, y) = find("│ diff --git");
+        assert_eq!(at((divider, y)), Some(Target::Diff));
+        assert_eq!(at((divider + 1, y)), Some(Target::Diff));
     }
 
     #[test]

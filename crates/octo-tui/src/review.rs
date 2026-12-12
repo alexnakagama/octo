@@ -1,5 +1,7 @@
 //! What the diff view knows about a patch: which file and line each row is.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use octo_protocol::{PrFeedback, PullRequest};
 use ratatui::text::Span;
 
@@ -38,6 +40,12 @@ pub struct DiffFile {
     pub path: String,
     /// The row of its `diff --git` line.
     pub first_row: usize,
+    /// Lines added.
+    pub added: u32,
+    /// Lines removed.
+    pub removed: u32,
+    /// Tells whether the changes differ. Lines that only moved don't count.
+    pub fingerprint: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -182,6 +190,9 @@ pub fn parse(lines: &[String]) -> Parsed {
             parsed.files.push(DiffFile {
                 path: header_path(names),
                 first_row: at,
+                added: 0,
+                removed: 0,
+                fingerprint: 0,
             });
         } else if line.starts_with("untracked: ") {
             file = None;
@@ -206,7 +217,40 @@ pub fn parse(lines: &[String]) -> Parsed {
             kind,
         });
     }
+    summarize(&mut parsed, lines);
     parsed
+}
+
+/// Fills in the line counts and fingerprint of each file.
+fn summarize(parsed: &mut Parsed, lines: &[String]) {
+    for (index, file) in parsed.files.iter_mut().enumerate() {
+        let patch = || {
+            parsed
+                .rows
+                .iter()
+                .zip(lines)
+                .skip(file.first_row)
+                .take_while(move |(row, _)| row.file == Some(index))
+        };
+        let has_hunks = patch().any(|(row, _)| row.kind == RowKind::Hunk);
+        let mut hasher = DefaultHasher::new();
+        let (mut added, mut removed) = (0u32, 0u32);
+        for (row, line) in patch() {
+            match row.kind {
+                RowKind::Added => added = added.saturating_add(1),
+                RowKind::Removed => removed = removed.saturating_add(1),
+                // It only says where the hunk is.
+                RowKind::Hunk => continue,
+                // The blob ids change with any edit to the file, also one
+                // from the base. A binary file has nothing else to go by.
+                RowKind::Meta if has_hunks && line.starts_with("index ") => continue,
+                RowKind::Meta | RowKind::Context => {}
+            }
+            line.hash(&mut hasher);
+        }
+        (file.added, file.removed) = (added, removed);
+        file.fingerprint = hasher.finish();
+    }
 }
 
 /// The most lines of code quoted for one comment.
@@ -593,6 +637,51 @@ untracked: other";
              --- a/x\ndiff --git \ndiff --git é",
         );
         assert_eq!(parse(&odd).rows.len(), odd.len());
+    }
+
+    #[test]
+    fn review_file_counts() {
+        let parsed = parse(&lines(PATCH));
+        let counts: Vec<(u32, u32)> = parsed.files.iter().map(|f| (f.added, f.removed)).collect();
+        assert_eq!(counts, [(1, 1), (0, 1), (0, 0), (0, 0)]);
+    }
+
+    fn fingerprint(text: &str) -> u64 {
+        parse(&lines(text)).files[0].fingerprint
+    }
+
+    const EDIT: &str = "diff --git a/a b/a\nindex 111..222 100644\n--- a/a\n+++ b/a\n\
+                        @@ -1,2 +1,2 @@\n one\n-two\n+2";
+
+    #[test]
+    fn review_file_fingerprint_ignores_a_shifted_hunk() {
+        let shifted = EDIT
+            .replace("111..222", "333..444")
+            .replace("@@ -1,2 +1,2 @@", "@@ -5,2 +5,2 @@ fn main()");
+        assert_eq!(fingerprint(EDIT), fingerprint(&shifted));
+        // Nor does it matter what comes after the file.
+        let followed = format!("{EDIT}\ndiff --git a/b b/b\nuntracked: c");
+        assert_eq!(fingerprint(EDIT), fingerprint(&followed));
+    }
+
+    #[test]
+    fn review_file_fingerprint_sees_an_edited_line() {
+        for (from, to) in [("+2", "+3"), ("-two", "-three"), (" one", " uno")] {
+            assert_ne!(
+                fingerprint(EDIT),
+                fingerprint(&EDIT.replace(from, to)),
+                "{from}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_file_fingerprint_reads_the_index_of_a_binary_file() {
+        let binary = "diff --git a/i b/i\nindex 111..222 100644\nBinary files a/i and b/i differ";
+        assert_ne!(
+            fingerprint(binary),
+            fingerprint(&binary.replace("222", "333"))
+        );
     }
 
     const BEFORE: &str = "\

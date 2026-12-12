@@ -187,6 +187,8 @@ included. You can comment on lines and send every comment to the agent as one pr
 |--------------------------------------|-------------------------------------------------|
 | `j`/`k`, arrows, PgUp/PgDn, `g`/`G`  | move the line cursor                            |
 | `]` / `[`                            | next / previous file                            |
+| `v`                                  | mark the file as viewed, or take the mark back  |
+| `f`                                  | hide or show the file panel                     |
 | `Space`                              | start or drop a range, within one hunk          |
 | `c`                                  | comment, or edit the comment ending on the line |
 | `x`                                  | delete that comment                             |
@@ -194,6 +196,14 @@ included. You can comment on lines and send every comment to the agent as one pr
 | `R`                                  | refresh the diff                                |
 | `m`                                  | merge                                           |
 | `Esc` / `q`                          | drop the range or close / close                 |
+
+With two or more changed files and at least 90 columns, a panel beside the diff lists
+them by directory, with their added and removed lines and comment counts. It
+highlights the file the cursor is in; click a file to jump to it.
+
+A viewed file folds to one row, and the cursor moves on to the next file you haven't
+viewed. The mark is kept like a comment (see below), and dropped if a refresh finds
+the file's changes are different.
 
 A commented line has a `●` in the left column. Comments are kept when you close the
 diff, until you send them, close the pane or detach. After a refresh they follow their

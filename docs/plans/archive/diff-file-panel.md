@@ -1,3 +1,4 @@
+Status: done 2026-12-12
 # Diff file panel and viewed marks
 **Goal:** List the changed files beside the diff and jump between them; mark a file as viewed to fold it, until its changes differ.   **ADR:** builds on [0024](../../decisions/0024-review-comments.md); new 0037 in the last task
 

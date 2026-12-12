@@ -315,7 +315,7 @@ fn prompt_closed(what: PromptFor) -> Mode {
 pub struct DiffView {
     pub pane: PaneId,
     pub lines: Vec<String>,
-    /// Index of the first visible line.
+    /// Index into `visible` of the first row on screen.
     pub offset: usize,
     /// The server cut the diff short.
     pub truncated: bool,
@@ -325,19 +325,68 @@ pub struct DiffView {
     pub cursor: usize,
     /// Where a range of rows was started.
     pub anchor: Option<usize>,
+    /// Whether each file is marked as viewed, which folds it to its header.
+    pub viewed: Vec<bool>,
+    /// The rows of `lines` that aren't folded away, in order.
+    pub visible: Vec<usize>,
 }
 
 impl DiffView {
     fn new(pane: PaneId, lines: Vec<String>, truncated: bool) -> DiffView {
+        let parsed = review::parse(&lines);
         DiffView {
             pane,
-            parsed: review::parse(&lines),
+            viewed: vec![false; parsed.files.len()],
+            visible: (0..lines.len()).collect(),
+            parsed,
             lines,
             offset: 0,
             truncated,
             cursor: 0,
             anchor: None,
         }
+    }
+
+    /// Whether `row` is all that shows of a viewed file.
+    fn is_fold(&self, row: usize) -> bool {
+        self.parsed
+            .rows
+            .get(row)
+            .and_then(|r| r.file)
+            .is_some_and(|f| {
+                self.viewed.get(f) == Some(&true)
+                    && self.parsed.files.get(f).is_some_and(|f| f.first_row == row)
+            })
+    }
+
+    /// Where `row` is in `visible`; a folded row counts as its file's header.
+    fn visible_index(&self, row: usize) -> usize {
+        self.visible
+            .partition_point(|&v| v <= row)
+            .saturating_sub(1)
+    }
+
+    fn visible_row(&self, index: usize) -> usize {
+        self.visible.get(index).copied().unwrap_or(0)
+    }
+
+    /// Folds the files marked in `viewed` and unfolds the rest. The top row
+    /// stays where it is, unless the cursor needs it to move.
+    fn set_viewed(&mut self, viewed: Vec<bool>, page: usize) {
+        let top = self.visible_row(self.offset);
+        self.viewed = viewed;
+        self.visible = (0..self.lines.len())
+            .filter(|&row| {
+                let file = self.parsed.rows.get(row).and_then(|r| r.file);
+                file.is_none_or(|f| self.viewed.get(f) != Some(&true)) || self.is_fold(row)
+            })
+            .collect();
+        let shown = |row: usize| self.visible.binary_search(&row).is_ok();
+        if self.anchor.is_some_and(|a| !shown(a) || self.is_fold(a)) {
+            self.anchor = None;
+        }
+        self.offset = self.visible_index(top);
+        self.move_to(self.cursor, page);
     }
 
     /// First and last row the range can reach: the hunk, or the file header,
@@ -372,21 +421,30 @@ impl DiffView {
     /// `page` rows.
     fn move_to(&mut self, row: usize, page: usize) {
         let (first, last) = self.bounds();
-        self.cursor = row.clamp(first, last.max(first));
+        let at = self.visible_index(row.clamp(first, last.max(first)));
+        self.cursor = self.visible_row(at);
         self.offset = self
             .offset
-            .max((self.cursor + 1).saturating_sub(page))
-            .min(self.cursor)
-            .min(self.lines.len().saturating_sub(page));
+            .max((at + 1).saturating_sub(page))
+            .min(at)
+            .min(self.visible.len().saturating_sub(page));
+    }
+
+    /// Moves the cursor `delta` rows of those on show.
+    fn move_by(&mut self, delta: isize, page: usize) {
+        let at = self.visible_index(self.cursor).saturating_add_signed(delta);
+        let at = at.min(self.visible.len().saturating_sub(1));
+        self.move_to(self.visible_row(at), page);
     }
 
     /// Scrolls to `offset`, taking the cursor along if it would be left out.
     fn scroll_to(&mut self, offset: usize, page: usize) {
-        self.offset = offset.min(self.lines.len().saturating_sub(page));
-        self.cursor = self
-            .cursor
+        self.offset = offset.min(self.visible.len().saturating_sub(page));
+        let at = self
+            .visible_index(self.cursor)
             .clamp(self.offset, self.offset + page - 1)
-            .min(self.lines.len().saturating_sub(1));
+            .min(self.visible.len().saturating_sub(1));
+        self.cursor = self.visible_row(at);
     }
 
     /// The first row of the next file, or of the previous one.
@@ -398,6 +456,15 @@ impl DiffView {
             rows.rfind(|&row| row < self.cursor)
         }
     }
+}
+
+/// Which files of `parsed` carry a mark for the changes they have now.
+fn marked(marks: &HashMap<String, u64>, parsed: &Parsed) -> Vec<bool> {
+    parsed
+        .files
+        .iter()
+        .map(|f| marks.get(&f.path) == Some(&f.fingerprint))
+        .collect()
 }
 
 /// Makes `hits[found]` the current match of `search`. A visible match doesn't
@@ -533,6 +600,9 @@ pub struct App {
     sent_spawns: VecDeque<SpawnForm>,
     /// Review comments not sent yet, kept until the pane goes.
     pub drafts: HashMap<PaneId, Vec<Comment>>,
+    /// Files marked as viewed: their path, and the fingerprint their changes
+    /// had. Kept like `drafts`.
+    pub viewed: HashMap<PaneId, HashMap<String, u64>>,
     /// Pastes whose Enter is still to go: the pane, when it was pasted and
     /// what it was. At most one per pane.
     pending_enter: Vec<(PaneId, Instant, &'static str)>,
@@ -542,6 +612,8 @@ pub struct App {
     pub sidebar_order: SidebarOrder,
     /// Show only the focused pane.
     pub zoomed: bool,
+    /// Show the changed files beside the diff.
+    pub diff_files: bool,
     pub frame: usize,
     /// Cards side by side in the overview, 0 for its list; the run loop sets
     /// it from the screen size.
@@ -606,12 +678,14 @@ impl App {
             spawn_worktree: false,
             sent_spawns: VecDeque::new(),
             drafts: HashMap::new(),
+            viewed: HashMap::new(),
             pending_enter: Vec::new(),
             profiles: welcome.profiles,
             prefix,
             wide_sidebar: true,
             sidebar_order: SidebarOrder::Created,
             zoomed: false,
+            diff_files: true,
             frame: 0,
             overview_cols: 1,
             preview_size: (80, 20),
@@ -1212,9 +1286,18 @@ impl App {
         let at = shown.map(|d| (d.cursor, d.offset));
         let lines = text.lines().map(str::to_owned).collect();
         let mut diff = DiffView::new(pane, lines, truncated);
+        let page = usize::from(self.focused_size().rows.max(1));
+        // A mark is only good for the changes it was made on.
+        if let Some(marks) = self.viewed.get_mut(&pane) {
+            marks.retain(|path, print| {
+                let mut files = diff.parsed.files.iter();
+                files.any(|f| f.path == *path && f.fingerprint == *print)
+            });
+            diff.set_viewed(marked(marks, &diff.parsed), page);
+        }
         if let Some((cursor, offset)) = at {
             diff.offset = offset;
-            diff.move_to(cursor, usize::from(self.focused_size().rows.max(1)));
+            diff.move_to(cursor, page);
         }
         if let Some(drafts) = self.drafts.get_mut(&pane) {
             review::reanchor(drafts, &diff.parsed, &diff.lines);
@@ -1416,6 +1499,7 @@ impl App {
         }
         self.notified.remove(&id);
         self.drafts.remove(&id);
+        self.viewed.remove(&id);
         self.sent_sizes.remove(&id);
         self.prune_views(id);
         if self.splits.as_ref().is_some_and(|t| t.contains(id))
@@ -2248,6 +2332,49 @@ impl App {
         in_file
     }
 
+    /// Marks the cursor's file as viewed and moves on to the next one that
+    /// isn't, or takes the mark back.
+    fn toggle_viewed(&mut self) {
+        let page = usize::from(self.focused_size().rows.max(1));
+        let Some(diff) = self.diff.as_mut() else {
+            return;
+        };
+        diff.anchor = None;
+        let index = diff.parsed.rows.get(diff.cursor).and_then(|r| r.file);
+        let Some((index, file)) = index.and_then(|i| Some((i, diff.parsed.files.get(i)?))) else {
+            self.set_flash("there is no file here");
+            return;
+        };
+        let marks = self.viewed.entry(diff.pane).or_default();
+        let was_viewed = diff.viewed.get(index) == Some(&true);
+        if was_viewed {
+            marks.remove(&file.path);
+        } else {
+            marks.insert(file.path.clone(), file.fingerprint);
+        }
+        let viewed = marked(marks, &diff.parsed);
+        let next = (index + 1..viewed.len())
+            .find(|&i| !was_viewed && viewed.get(i) == Some(&false))
+            .and_then(|i| diff.parsed.files.get(i))
+            .map(|f| f.first_row);
+        diff.set_viewed(viewed, page);
+        if let Some(row) = next {
+            diff.move_to(row, page);
+        }
+    }
+
+    /// Puts the cursor on the header of file `index` of the diff.
+    fn jump_to_file(&mut self, index: usize) {
+        let page = usize::from(self.focused_size().rows.max(1));
+        let Some(diff) = self.diff.as_mut() else {
+            return;
+        };
+        if let Some(row) = diff.parsed.files.get(index).map(|f| f.first_row) {
+            diff.anchor = None;
+            diff.move_to(row, page);
+        }
+    }
+
     fn prompt_comment(&mut self) {
         let text = self.edited_comment().and_then(|i| {
             let pane = self.diff.as_ref()?.pane;
@@ -2369,6 +2496,12 @@ impl App {
                 return Vec::new();
             }
             _ => return Vec::new(),
+        }
+        if self.mode == Mode::Diff
+            && let Some(Target::DiffFile(index)) = target
+        {
+            self.jump_to_file(index);
+            return Vec::new();
         }
         if matches!(self.mode, Mode::Overview { .. }) {
             match target {
@@ -2828,6 +2961,14 @@ impl App {
                 self.delete_comment();
                 return Vec::new();
             }
+            KeyCode::Char('v') => {
+                self.toggle_viewed();
+                return Vec::new();
+            }
+            KeyCode::Char('f') => {
+                self.diff_files = !self.diff_files;
+                return Vec::new();
+            }
             KeyCode::Char('s') => return self.send_review(),
             KeyCode::Char('R') => {
                 return self
@@ -2844,22 +2985,26 @@ impl App {
             self.leave_review();
             return Vec::new();
         };
-        let cursor = diff.cursor;
-        let row = match key.code {
-            KeyCode::Up | KeyCode::Char('k') => Some(cursor.saturating_sub(1)),
-            KeyCode::Down | KeyCode::Char('j') => Some(cursor + 1),
-            KeyCode::PageUp => Some(cursor.saturating_sub(page)),
-            KeyCode::PageDown => Some(cursor + page),
-            KeyCode::Char('g') => Some(0),
-            KeyCode::Char('G') => Some(diff.lines.len().saturating_sub(1)),
-            KeyCode::Char(']') => diff.file_row(true),
-            KeyCode::Char('[') => diff.file_row(false),
-            _ => None,
-        };
-        if let Some(row) = row {
-            diff.move_to(row, page);
+        let rows = isize::try_from(page).unwrap_or(isize::MAX);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => diff.move_by(-1, page),
+            KeyCode::Down | KeyCode::Char('j') => diff.move_by(1, page),
+            KeyCode::PageUp => diff.move_by(-rows, page),
+            KeyCode::PageDown => diff.move_by(rows, page),
+            KeyCode::Char('g') => diff.move_to(0, page),
+            KeyCode::Char('G') => {
+                diff.move_to(diff.visible.last().copied().unwrap_or(0), page);
+            }
+            KeyCode::Char(c @ (']' | '[')) => {
+                if let Some(row) = diff.file_row(c == ']') {
+                    diff.move_to(row, page);
+                }
+            }
+            _ => {}
         }
         match key.code {
+            // There is nothing under a folded header to take a range of.
+            KeyCode::Char(' ') if diff.anchor.is_none() && diff.is_fold(diff.cursor) => {}
             KeyCode::Char(' ') => {
                 diff.anchor = match diff.anchor {
                     Some(_) => None,
@@ -5835,6 +5980,170 @@ mod tests {
         assert_eq!(a.diff.as_ref().and_then(|d| d.anchor), None);
         a.on_key(press(KeyCode::Esc));
         assert_eq!(a.mode, Mode::Normal);
+    }
+
+    /// The diff of [`TWO_FILES`] with its first file folded.
+    fn folded() -> App {
+        let mut a = with_worktree();
+        command(&mut a, 'v');
+        a.on_server(diff_of(TWO_FILES));
+        let diff = a.diff.as_mut().unwrap();
+        diff.set_viewed(vec![true, false], 20);
+        assert_eq!(diff.visible, [0, 6, 7, 8, 9]);
+        a
+    }
+
+    #[test]
+    fn diff_fold_is_stepped_over_by_the_keys() {
+        let mut a = folded();
+        let cursor = |a: &App| a.diff.as_ref().map(|d| d.cursor);
+        for (c, row) in [
+            ('j', 6),
+            ('j', 7),
+            ('k', 6),
+            ('k', 0),
+            ('G', 9),
+            ('g', 0),
+            (']', 6),
+            ('[', 0),
+        ] {
+            a.on_key(press(KeyCode::Char(c)));
+            assert_eq!(cursor(&a), Some(row), "{c}");
+        }
+        // A page of three rows on show.
+        for (key, row) in [(KeyCode::PageDown, 8), (KeyCode::PageUp, 0)] {
+            a.on_key(press(key));
+            assert_eq!(cursor(&a), Some(row), "{key:?}");
+        }
+        a.on_key(press(KeyCode::Char(' ')));
+        assert_eq!(a.diff.as_ref().and_then(|d| d.anchor), None);
+    }
+
+    #[test]
+    fn diff_fold_scrolls_by_the_rows_on_show() {
+        let lines = TWO_FILES.lines().map(str::to_owned).collect();
+        let mut diff = DiffView::new(PaneId(1), lines, false);
+        diff.move_to(3, 2);
+        diff.set_viewed(vec![true, false], 2);
+        // The cursor was in the file that folded.
+        assert_eq!((diff.cursor, diff.offset), (0, 0));
+
+        diff.move_to(9, 2);
+        assert_eq!((diff.cursor, diff.offset), (9, 3));
+        diff.move_by(-1, 2);
+        assert_eq!((diff.cursor, diff.offset), (8, 3));
+        // The wheel counts rows on show too, and takes the cursor along.
+        diff.scroll_to(0, 2);
+        assert_eq!((diff.cursor, diff.offset), (6, 0));
+        diff.scroll_to(100, 2);
+        assert_eq!((diff.cursor, diff.offset), (8, 3));
+
+        diff.set_viewed(vec![false, false], 2);
+        assert_eq!(diff.visible.len(), 10);
+        // The top row stays on top.
+        assert_eq!((diff.cursor, diff.offset), (8, 8));
+    }
+
+    #[test]
+    fn diff_fold_leaves_ranges_below_it_alone() {
+        let mut a = folded();
+        let rows = |a: &App| a.diff.as_ref().map(DiffView::selected_rows);
+        for c in [']', 'j', 'j', ' ', 'j', 'j'] {
+            a.on_key(press(KeyCode::Char(c)));
+        }
+        assert_eq!(rows(&a), Some((8, 9)));
+        for c in ['k', 'k', 'k'] {
+            a.on_key(press(KeyCode::Char(c)));
+        }
+        assert_eq!(rows(&a), Some((7, 8)));
+        a.on_mouse(wheel(MouseEventKind::ScrollUp), Some(Target::Diff));
+        assert_eq!(rows(&a).map(|r| r.1), Some(8));
+    }
+
+    #[test]
+    fn diff_fold_of_an_empty_diff_does_not_panic() {
+        let mut diff = DiffView::new(PaneId(1), Vec::new(), false);
+        diff.set_viewed(Vec::new(), 3);
+        diff.move_to(5, 3);
+        diff.move_by(-2, 3);
+        diff.scroll_to(4, 3);
+        assert_eq!((diff.cursor, diff.offset), (0, 0));
+    }
+
+    fn view_state(a: &App) -> (usize, Vec<bool>) {
+        let diff = a.diff.as_ref().unwrap();
+        (diff.cursor, diff.viewed.clone())
+    }
+
+    #[test]
+    fn diff_viewed_advances_and_unmarks() {
+        let mut a = commenting();
+        a.on_key(press(KeyCode::Char(' ')));
+        a.on_key(press(KeyCode::Char('v')));
+        assert_eq!(view_state(&a), (6, vec![true, false]));
+        assert_eq!(a.diff.as_ref().and_then(|d| d.anchor), None);
+        // Nothing is left below the last file.
+        a.on_key(press(KeyCode::Char('v')));
+        assert_eq!(view_state(&a), (6, vec![true, true]));
+        assert_eq!(a.diff.as_ref().map(|d| d.visible.len()), Some(2));
+        // Taking a mark back stays on the file.
+        type_text(&mut a, "kv");
+        assert_eq!(view_state(&a), (0, vec![false, true]));
+        // The files already viewed are passed over.
+        a.on_key(press(KeyCode::Char('v')));
+        assert_eq!(view_state(&a), (0, vec![true, true]));
+    }
+
+    #[test]
+    fn diff_viewed_needs_a_file() {
+        let mut a = reviewing();
+        a.on_key(press(KeyCode::Char('v')));
+        assert_eq!(a.flash(), Some("there is no file here"));
+    }
+
+    #[test]
+    fn diff_viewed_survives_closing_the_diff() {
+        let mut a = commenting();
+        type_text(&mut a, "vq");
+        assert_eq!(a.diff, None);
+        a.on_server(diff_of(TWO_FILES));
+        assert_eq!(view_state(&a), (0, vec![true, false]));
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
+        assert!(a.viewed.is_empty());
+    }
+
+    #[test]
+    fn diff_viewed_clears_when_the_file_changes() {
+        let mut a = commenting();
+        a.on_key(press(KeyCode::Char('v')));
+
+        // Another file changes, and this one's hunk only moves.
+        let other = TWO_FILES.replace("+y", "+z").replace("-9 +10", "-12 +13");
+        a.on_server(diff_of(&other));
+        assert_eq!(view_state(&a), (6, vec![true, false]));
+
+        a.on_server(diff_of(&TWO_FILES.replace("+two", "+2")));
+        assert_eq!(view_state(&a).1, [false, false]);
+        // It doesn't come back with the old changes.
+        a.on_server(diff_of(TWO_FILES));
+        assert_eq!(view_state(&a).1, [false, false]);
+    }
+
+    #[test]
+    fn diff_panel_click_jumps_to_the_file() {
+        let mut a = commenting();
+        let click = || mouse_at(MouseEventKind::Down(MouseButton::Left), 1, 1);
+        let at = |a: &App| a.diff.as_ref().map(|d| (d.cursor, d.anchor));
+        a.on_key(press(KeyCode::Char('j')));
+        a.on_key(press(KeyCode::Char(' ')));
+        a.on_mouse(click(), Some(Target::DiffFile(1)));
+        assert_eq!(at(&a), Some((6, None)));
+        a.on_mouse(click(), Some(Target::DiffFile(0)));
+        assert_eq!(at(&a), Some((0, None)));
+        // The wheel over the panel still scrolls the diff.
+        a.on_mouse(wheel(MouseEventKind::ScrollDown), Some(Target::DiffFile(0)));
+        assert_eq!(a.diff.as_ref().map(|d| d.offset), Some(3));
+        assert_eq!(a.mode, Mode::Diff);
     }
 
     fn type_text(a: &mut App, text: &str) {
