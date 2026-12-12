@@ -14,6 +14,12 @@ Events octo understands (case and separators don't matter):
 | waiting    | `waiting`, `Notification`, `Stop`, `agent-turn-complete`      |
 | idle       | `idle`, `SessionStart`                                       |
 
+The `shell` profile is the exception: it isn't an agent, so going quiet means
+idle, and output from full-screen programs (editors, pagers) is ignored. A bell
+still means waiting. This also applies to an agent you start by hand inside a
+shell: without [hooks](#manual-setup) it never shows as waiting unless it rings
+the bell.
+
 Once a pane receives any hook event, hooks take over from the heuristics for that
 pane.
 
@@ -116,7 +122,7 @@ notify = ["octo", "hook", "agent-turn-complete"]
 
 Anything that can run a command on an event can call `octo hook working|waiting|idle`.
 Without hooks, the heuristics apply: recent output means working; quiet after
-output, or a bell, means waiting.
+output, or a bell, means waiting (`shell` panes differ, see the top of this page).
 
 ## Scripting
 

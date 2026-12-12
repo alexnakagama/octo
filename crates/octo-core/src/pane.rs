@@ -181,7 +181,11 @@ fn read_loop(
         let mut st = lock(&pane.state);
         let signals = st.emulator.process(data);
         st.seq += 1;
-        st.tracker.on_output(now);
+        // In a shell pane, a full-screen program (an editor, a pager) redrawing
+        // itself isn't work.
+        if !(st.tracker.is_shell() && st.emulator.alternate_screen()) {
+            st.tracker.on_output(now);
+        }
         if signals.bell {
             st.tracker.on_bell();
         }

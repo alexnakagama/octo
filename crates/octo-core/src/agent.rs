@@ -35,6 +35,8 @@ pub struct AgentTracker {
     last_input: Option<Instant>,
     worked_since_input: bool,
     bell: bool,
+    /// The pane runs a shell, not an agent: quiet output isn't a question.
+    shell: bool,
 }
 
 impl AgentTracker {
@@ -48,7 +50,20 @@ impl AgentTracker {
             last_input: None,
             worked_since_input: false,
             bell: false,
+            shell: false,
         }
+    }
+
+    /// A tracker for a shell pane: going quiet means idle, not waiting.
+    pub fn for_shell(heuristics: Heuristics) -> Self {
+        AgentTracker {
+            shell: true,
+            ..Self::new(heuristics)
+        }
+    }
+
+    pub fn is_shell(&self) -> bool {
+        self.shell
     }
 
     pub fn state(&self) -> AgentState {
@@ -120,7 +135,7 @@ impl AgentTracker {
             .is_some_and(|t| now.saturating_duration_since(t) < self.heuristics.active_window);
         if recently_active {
             AgentState::Working
-        } else if self.worked_since_input {
+        } else if self.worked_since_input && !self.shell {
             AgentState::Waiting
         } else if self.last_output.is_none() && self.last_input.is_none() {
             AgentState::Starting
@@ -185,6 +200,17 @@ mod tests {
         assert_eq!(t.evaluate(now), Some(AgentState::Waiting));
         t.on_input(now);
         assert_eq!(t.evaluate(now), Some(AgentState::Idle));
+    }
+
+    #[test]
+    fn quiet_shell_is_idle_but_a_bell_still_means_waiting() {
+        let now = Instant::now();
+        let mut t = AgentTracker::for_shell(Heuristics::default());
+        t.on_output(now);
+        assert_eq!(t.evaluate(now + 10 * MS), Some(AgentState::Working));
+        assert_eq!(t.evaluate(now + 2000 * MS), Some(AgentState::Idle));
+        t.on_bell();
+        assert_eq!(t.evaluate(now + 2000 * MS), Some(AgentState::Waiting));
     }
 
     #[test]

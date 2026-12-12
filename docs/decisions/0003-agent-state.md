@@ -51,6 +51,9 @@ everywhere, and profiles keep agent-specific details out of the core. Screen
 scraping (A) can be added to a profile later as one more signal, if a specific agent
 needs it.
 
+Amendment: the `shell` profile isn't an agent. Its panes go idle (not waiting)
+when quiet, and ignore output drawn on the alternate screen.
+
 ## Consequences
 
 - Gains: works for any command on day one; exact for agents with hooks; new agents

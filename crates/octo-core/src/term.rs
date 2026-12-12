@@ -119,6 +119,11 @@ impl Emulator {
         }
     }
 
+    /// Whether a full-screen program has the terminal.
+    pub fn alternate_screen(&self) -> bool {
+        self.parser.screen().alternate_screen()
+    }
+
     /// Escape codes that, fed to a fresh parser, reproduce the scrollback,
     /// the visible screen and input modes.
     pub fn snapshot(&self) -> Vec<u8> {

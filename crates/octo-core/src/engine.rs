@@ -549,7 +549,12 @@ impl Engine {
         let state = PaneState {
             emulator: Emulator::new(size),
             seq: 0,
-            tracker: AgentTracker::new(self.inner.config.heuristics),
+            // A custom command may be an agent, whatever its profile says.
+            tracker: if req.profile == "shell" && req.command.is_empty() {
+                AgentTracker::for_shell(self.inner.config.heuristics)
+            } else {
+                AgentTracker::new(self.inner.config.heuristics)
+            },
             info: info.clone(),
             profile: req.profile.clone(),
             requested_command: req.command.clone(),
