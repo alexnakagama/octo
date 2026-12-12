@@ -138,6 +138,10 @@ pub enum Mode {
     Overview {
         selected: usize,
     },
+    /// Choosing where to go among [`App::navigator_rows`].
+    Navigator {
+        selected: NavRow,
+    },
     /// Waiting for a `y` before doing something that can't be undone.
     Confirm(Pending),
     /// Typing a line of text into [`App::input`].
@@ -148,6 +152,14 @@ pub enum Mode {
         workspace: WorkspaceId,
         selected: usize,
     },
+}
+
+/// One row of the navigator. The selection is kept as a row, not an index, so
+/// it stays put when panes come and go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavRow {
+    Workspace(WorkspaceId),
+    Pane(PaneId),
 }
 
 /// One row of the split picker.
@@ -672,6 +684,15 @@ impl App {
                     }
                     self.load_view(first);
                 }
+                if self.mode
+                    == (Mode::Navigator {
+                        selected: NavRow::Workspace(workspace),
+                    })
+                {
+                    self.mode = Mode::Navigator {
+                        selected: NavRow::Workspace(self.current),
+                    };
+                }
             }
             ServerMsg::Welcome { .. }
             | ServerMsg::Ok
@@ -762,7 +783,16 @@ impl App {
             self.leave_review();
         }
         let here = self.focused_index().filter(|_| self.focused == Some(id));
-        self.panes.remove(pos);
+        let removed = self.panes.remove(pos);
+        if self.mode
+            == (Mode::Navigator {
+                selected: NavRow::Pane(id),
+            })
+        {
+            self.mode = Mode::Navigator {
+                selected: NavRow::Workspace(removed.info.workspace),
+            };
+        }
         self.notified.remove(&id);
         self.sent_sizes.remove(&id);
         self.prune_views(id);
@@ -855,6 +885,53 @@ impl App {
                 self.mode = Mode::Normal;
             }
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('o') => self.mode = Mode::Normal,
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// Navigator rows: each workspace followed by its panes, in id order.
+    pub fn navigator_rows(&self) -> Vec<NavRow> {
+        let mut rows = Vec::new();
+        for ws in &self.workspaces {
+            rows.push(NavRow::Workspace(ws.id));
+            rows.extend(
+                self.panes
+                    .iter()
+                    .filter(|p| p.info.workspace == ws.id)
+                    .map(|p| NavRow::Pane(p.info.id)),
+            );
+        }
+        rows
+    }
+
+    /// Moves the navigator's selection by `delta` rows, stopping at the ends.
+    fn navigator_move(&mut self, selected: NavRow, delta: isize) {
+        let rows = self.navigator_rows();
+        let at = rows.iter().position(|&r| r == selected).unwrap_or(0);
+        let next = at
+            .saturating_add_signed(delta)
+            .min(rows.len().saturating_sub(1));
+        if let Some(&selected) = rows.get(next) {
+            self.mode = Mode::Navigator { selected };
+        }
+    }
+
+    /// Closes the navigator and goes to `row`.
+    fn navigator_pick(&mut self, row: NavRow) {
+        self.mode = Mode::Normal;
+        match row {
+            NavRow::Workspace(id) => self.switch_workspace(id),
+            NavRow::Pane(id) => self.show(id),
+        }
+    }
+
+    fn on_key_navigator(&mut self, key: KeyEvent, selected: NavRow) -> Vec<Action> {
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => self.navigator_move(selected, 1),
+            KeyCode::Up | KeyCode::Char('k') => self.navigator_move(selected, -1),
+            KeyCode::Enter => self.navigator_pick(selected),
+            KeyCode::Esc | KeyCode::Char('q' | 'g') => self.mode = Mode::Normal,
             _ => {}
         }
         Vec::new()
@@ -980,6 +1057,7 @@ impl App {
             Mode::Diff => self.on_key_diff(key),
             Mode::Confirm(pending) => self.on_key_confirm(key, pending),
             Mode::Overview { selected } => self.on_key_overview(key, selected),
+            Mode::Navigator { selected } => self.on_key_navigator(key, selected),
             Mode::Prompt(what) => self.on_key_prompt(key, what),
             Mode::WorkspaceMenu {
                 workspace,
@@ -1176,6 +1254,14 @@ impl App {
             }
             return Vec::new();
         }
+        if let Mode::Navigator { .. } = self.mode {
+            match target {
+                Some(Target::NavigatorRow(row)) => self.navigator_pick(row),
+                Some(Target::NavigatorOutside) => self.mode = Mode::Normal,
+                _ => {}
+            }
+            return Vec::new();
+        }
         if let Mode::WorkspaceMenu { workspace, .. } = self.mode {
             match target {
                 Some(Target::MenuItem(i)) => self.workspace_menu_pick(workspace, i),
@@ -1232,6 +1318,13 @@ impl App {
                 self.mode = Mode::Overview {
                     selected: selected.saturating_add_signed(-dir).min(last),
                 };
+            }
+            return (dir != 0).then(Vec::new);
+        }
+        // Navigator: likewise.
+        if let Mode::Navigator { selected } = self.mode {
+            if dir != 0 {
+                self.navigator_move(selected, -dir);
             }
             return (dir != 0).then(Vec::new);
         }
@@ -1527,6 +1620,13 @@ impl App {
                     .unwrap_or(0);
                 self.mode = Mode::Overview { selected };
             }
+            KeyCode::Char('g') => {
+                self.mode = Mode::Navigator {
+                    selected: self
+                        .focused
+                        .map_or(NavRow::Workspace(self.current), NavRow::Pane),
+                };
+            }
             KeyCode::Char('s') => self.show_sidebar = !self.show_sidebar,
             KeyCode::Char('z') => self.zoomed = !self.zoomed,
             KeyCode::Char('[') => {
@@ -1749,6 +1849,83 @@ mod tests {
             Prefix::default(),
             false,
         )
+    }
+
+    fn open_navigator(a: &mut App) {
+        a.on_key(a.prefix.key());
+        a.on_key(press(KeyCode::Char('g')));
+    }
+
+    #[test]
+    fn navigator_lists_panes_under_their_workspace() {
+        let mut a = two_workspaces();
+        a.on_server(ServerMsg::WorkspaceAdded(ws(3, "empty")));
+        let w = |id| NavRow::Workspace(WorkspaceId(id));
+        let p = |id| NavRow::Pane(PaneId(id));
+        assert_eq!(
+            a.navigator_rows(),
+            vec![w(1), p(1), p(2), w(2), p(3), p(4), w(3)]
+        );
+        open_navigator(&mut a);
+        assert_eq!(a.mode, Mode::Navigator { selected: p(1) });
+    }
+
+    #[test]
+    fn navigator_goes_to_a_pane_in_another_workspace() {
+        let mut a = two_workspaces();
+        open_navigator(&mut a);
+        for _ in 0..4 {
+            a.on_key(press(KeyCode::Down));
+        }
+        a.on_key(press(KeyCode::Enter));
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.current, WorkspaceId(2));
+        assert_eq!(a.focused(), Some(PaneId(4)));
+    }
+
+    #[test]
+    fn navigator_goes_to_a_workspace_and_keeps_its_focus() {
+        let mut a = two_workspaces();
+        a.show(PaneId(4));
+        a.show(PaneId(1));
+        open_navigator(&mut a);
+        a.on_key(press(KeyCode::Char('j')));
+        a.on_key(press(KeyCode::Char('j')));
+        a.on_key(press(KeyCode::Enter));
+        assert_eq!(a.current, WorkspaceId(2));
+        assert_eq!(a.focused(), Some(PaneId(4)));
+    }
+
+    #[test]
+    fn navigator_closes_without_moving() {
+        for code in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('g')] {
+            let mut a = two_workspaces();
+            open_navigator(&mut a);
+            a.on_key(press(KeyCode::Down));
+            a.on_key(press(code));
+            assert_eq!(a.mode, Mode::Normal);
+            assert_eq!(a.focused(), Some(PaneId(1)));
+        }
+    }
+
+    #[test]
+    fn navigator_selection_survives_changes() {
+        let mut a = two_workspaces();
+        a.show(PaneId(3));
+        open_navigator(&mut a);
+        let selected = |row| Mode::Navigator { selected: row };
+        // Rows above the selection come and go: same row.
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
+        a.on_server(ServerMsg::PaneAdded(info(5, AgentState::Idle)));
+        assert_eq!(a.mode, selected(NavRow::Pane(PaneId(3))));
+        // The row itself goes: its workspace, then the current one.
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(3) });
+        assert_eq!(a.mode, selected(NavRow::Workspace(WorkspaceId(2))));
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(4) });
+        a.on_server(ServerMsg::WorkspaceRemoved {
+            workspace: WorkspaceId(2),
+        });
+        assert_eq!(a.mode, selected(NavRow::Workspace(WorkspaceId(1))));
     }
 
     #[test]

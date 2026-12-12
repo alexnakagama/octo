@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 
 use crate::age::age_label;
 use crate::app::{
-    App, DiffView, Mode, Pending, PromptFor, SidebarOrder, SplitChoice, WORKSPACE_MENU,
+    App, DiffView, Mode, NavRow, Pending, PromptFor, SidebarOrder, SplitChoice, WORKSPACE_MENU,
 };
 use crate::split::{Dir, Divider, MIN_TILE};
 use crate::widget::TermView;
@@ -124,6 +124,9 @@ pub enum Target {
     OverviewRow(usize),
     /// Outside the overview list, while it is open.
     OverviewOutside,
+    NavigatorRow(NavRow),
+    /// Outside the navigator, while it is open.
+    NavigatorOutside,
     /// An entry of the workspace menu, indexing [`WORKSPACE_MENU`].
     MenuItem(usize),
     /// Outside the workspace menu, while it is open.
@@ -143,6 +146,21 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
         return inner
             .contains(pos)
             .then(|| Target::OverviewRow(usize::from(row - inner.y)));
+    }
+    if let Mode::Navigator { selected } = app.mode {
+        let rows = app.navigator_rows();
+        let area = overview_area(screen, rows.len());
+        if !area.contains(pos) {
+            return Some(Target::NavigatorOutside);
+        }
+        let inner = Block::bordered().inner(area);
+        if !inner.contains(pos) {
+            return None;
+        }
+        let (_, offset) = navigator_scroll(&rows, selected, inner.height);
+        return rows
+            .get(offset + usize::from(row - inner.y))
+            .map(|&r| Target::NavigatorRow(r));
     }
     if let Mode::WorkspaceMenu { workspace, .. } = app.mode {
         let Some(area) = menu_area(app, screen, workspace) else {
@@ -255,6 +273,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
     if let Mode::Overview { selected } = app.mode {
         draw_overview(f, app, selected);
+    }
+    if let Mode::Navigator { selected } = app.mode {
+        draw_navigator(f, app, selected);
     }
     if let Mode::WorkspaceMenu {
         workspace,
@@ -655,6 +676,8 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 Span::raw(" unsplit  "),
                 key("n/p"),
                 Span::raw(" next/prev  "),
+                key("g"),
+                Span::raw(" go to  "),
                 key("1-9"),
                 Span::raw(" workspace  "),
                 key("(/)"),
@@ -689,7 +712,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             key("esc"),
             Span::raw(" cancel"),
         ],
-        Mode::Overview { .. } => vec![
+        Mode::Overview { .. } | Mode::Navigator { .. } => vec![
             Span::raw(" "),
             key("↑/↓"),
             Span::raw(" choose  "),
@@ -957,6 +980,83 @@ fn draw_overview(f: &mut Frame, app: &App, selected: usize) {
     let mut state = ListState::default().with_selected(Some(selected));
     f.render_widget(Clear, area);
     f.render_stateful_widget(list, area, &mut state);
+}
+
+/// The index of `selected` in the navigator and the first row shown when only
+/// `height` fit. Used for both drawing and hit-testing.
+fn navigator_scroll(rows: &[NavRow], selected: NavRow, height: u16) -> (usize, usize) {
+    let at = rows.iter().position(|&r| r == selected).unwrap_or(0);
+    (at, (at + 1).saturating_sub(usize::from(height)))
+}
+
+/// Every workspace with its panes below it.
+fn draw_navigator(f: &mut Frame, app: &App, selected: NavRow) {
+    let rows = app.navigator_rows();
+    let area = overview_area(f.area(), rows.len());
+    let block = Block::bordered()
+        .title(" go to ")
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(area);
+    let width = usize::from(inner.width);
+
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|&row| {
+            ListItem::new(match row {
+                NavRow::Workspace(id) => navigator_workspace(app, id),
+                NavRow::Pane(id) => navigator_pane(app, id, width),
+            })
+        })
+        .collect();
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(Style::default().bg(Color::Indexed(236)).bold());
+    let (at, offset) = navigator_scroll(&rows, selected, inner.height);
+    let mut state = ListState::default()
+        .with_offset(offset)
+        .with_selected(Some(at));
+    f.render_widget(Clear, area);
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+fn navigator_workspace(app: &App, id: WorkspaceId) -> Line<'static> {
+    let Some((i, ws)) = app.workspaces.iter().enumerate().find(|(_, w)| w.id == id) else {
+        return Line::default();
+    };
+    let (label, _) = bar_label(app, i + 1, ws);
+    let mut spans = vec![Span::raw(label).cyan().bold()];
+    if id == app.current {
+        spans.push(Span::raw("(current) ").dark_gray());
+    }
+    if !app.panes.iter().any(|p| p.info.workspace == id) {
+        spans.push(Span::raw("(empty)").dark_gray());
+    }
+    Line::from(spans)
+}
+
+fn navigator_pane(app: &App, id: PaneId, width: usize) -> Line<'static> {
+    let Some(p) = app.panes.iter().find(|p| p.info.id == id) else {
+        return Line::default();
+    };
+    let (glyph, color) = state_glyph(p.info.state, app.frame);
+    let name = format!("{:<20}", truncate(&display_name(&p.info), 20));
+    let state = format!(" {:<9} ", p.info.state.label());
+    // What tells panes of the same name apart: what it's doing, or its title.
+    let detail = p
+        .info
+        .activity
+        .as_ref()
+        .map(|a| a.text.clone())
+        .or_else(|| p.info.title.clone())
+        .or_else(|| p.mirror.last_line())
+        .unwrap_or_default();
+    let used = 6 + name.chars().count() + state.chars().count();
+    Line::from(vec![
+        Span::styled(format!("    {glyph} "), Style::default().fg(color)),
+        Span::raw(name),
+        Span::styled(state, Style::default().fg(color)),
+        Span::raw(truncate(&detail, width.saturating_sub(used))).dark_gray(),
+    ])
 }
 
 #[cfg(test)]
@@ -1475,6 +1575,53 @@ mod tests {
         assert_eq!(hit(&app, screen, 0, 0), Some(Target::OverviewOutside));
         // The border belongs to the list but is no row.
         assert_eq!(hit(&app, screen, area.x, area.y), None);
+    }
+
+    #[test]
+    fn draws_the_navigator_grouped_by_workspace() {
+        let mut app = two_agent_app();
+        app.on_server(ServerMsg::WorkspaceAdded(octo_protocol::WorkspaceInfo {
+            id: WorkspaceId(2),
+            name: "website".into(),
+            cwd: None,
+        }));
+        let mut third = app.panes[0].info.clone();
+        third.id = PaneId(3);
+        third.workspace = WorkspaceId(2);
+        third.name = "codex".into();
+        app.on_server(ServerMsg::PaneAdded(third));
+        command(&mut app, 'g');
+        let mut term = Terminal::new(TestBackend::new(110, 12)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let rows: Vec<String> = (0..12).map(|y| row_text(&term, y)).collect();
+        let top = rows.iter().position(|r| r.contains(" go to ")).unwrap();
+        for (i, want) in ["1:main (current)", "claude", "shell", "2:website", "codex"]
+            .iter()
+            .enumerate()
+        {
+            let row = &rows[top + 1 + i];
+            assert!(row.contains(want), "{want} not in {row}");
+        }
+    }
+
+    #[test]
+    fn hit_in_navigator_follows_the_scroll() {
+        let mut app = many(9);
+        command(&mut app, 'g');
+        // Ten rows (a workspace and nine panes), six of them visible.
+        let screen = Rect::new(0, 0, 120, 8);
+        let pane = |id| Some(Target::NavigatorRow(NavRow::Pane(PaneId(id))));
+        assert_eq!(
+            hit(&app, screen, 60, 1),
+            Some(Target::NavigatorRow(NavRow::Workspace(WorkspaceId(1))))
+        );
+        assert_eq!(hit(&app, screen, 60, 6), pane(5));
+        for _ in 0..8 {
+            app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert_eq!(hit(&app, screen, 60, 1), pane(4));
+        assert_eq!(hit(&app, screen, 60, 6), pane(9));
+        assert_eq!(hit(&app, screen, 0, 0), Some(Target::NavigatorOutside));
     }
 
     #[test]

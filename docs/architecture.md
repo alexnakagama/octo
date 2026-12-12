@@ -99,7 +99,8 @@ clears it, and permission prompts sort first in the attention order
 
 **Workspaces.** The engine keeps named workspaces next to the panes; each pane belongs
 to one, and a session always has at least one. Clients show one at a time but get
-events for all, so attention and notifications cover every workspace. They are saved
+events for all, so attention and notifications cover every workspace. `Ctrl-B g`
+lists every workspace with its panes and goes to the one you pick. Workspaces are saved
 with the panes (manifest v2)
 ([ADR 0015](decisions/0015-workspaces.md)).
 

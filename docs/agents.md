@@ -234,6 +234,8 @@ command = ["aider"]
   ([ADR 0018](decisions/0018-manual-splits.md)).
 - Rename an agent with prefix `r` (the prompt starts with its current name) or
   `octo rename <pane> <name>`. The name is saved with the pane and survives a restart.
+- Prefix `g` lists every workspace with its agents and shells; Enter (or a click)
+  goes to the selected one.
 - Prefix `S` toggles the sidebar between creation order and attention order
   (waiting agents first). `sidebar_order` sets the starting order.
 - Profiles are added to the built-ins. A request's own `env` wins over a profile's.
