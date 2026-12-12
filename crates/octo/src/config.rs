@@ -24,6 +24,8 @@ pub struct Config {
     pub theme: Theme,
     /// Profiles to merge into the built-ins.
     pub profiles: Vec<AgentProfile>,
+    /// Files that don't count as overlapping, instead of the default list.
+    pub overlap_ignore: Option<Vec<String>>,
 }
 
 impl Default for Config {
@@ -36,6 +38,7 @@ impl Default for Config {
             sidebar_order: SidebarOrder::default(),
             theme: Theme::default(),
             profiles: Vec::new(),
+            overlap_ignore: None,
         }
     }
 }
@@ -55,6 +58,7 @@ struct RawConfig {
     mouse: Option<bool>,
     sidebar_order: Option<String>,
     theme: Option<String>,
+    overlap_ignore: Option<Vec<String>>,
     #[serde(default, rename = "profile")]
     profiles: Vec<RawProfile>,
 }
@@ -187,6 +191,9 @@ fn parse(text: &str) -> Result<Config> {
         Some(name) => Theme::parse(&name).map_err(anyhow::Error::msg)?,
         None => Theme::default(),
     };
+    if raw.overlap_ignore.iter().flatten().any(String::is_empty) {
+        bail!("overlap_ignore has an empty entry");
+    }
     let mut names = HashSet::new();
     let mut profiles = Vec::with_capacity(raw.profiles.len());
     for p in raw.profiles {
@@ -221,6 +228,7 @@ fn parse(text: &str) -> Result<Config> {
         sidebar_order,
         theme,
         profiles,
+        overlap_ignore: raw.overlap_ignore,
     })
 }
 
@@ -324,6 +332,19 @@ mod tests {
         assert!(error(&format!("{profile}hooks = \"codex\"")).contains("codex"));
         assert!(error("layout = \"grid\"").contains("grid"));
         assert!(error(&format!("{profile}prompt = \"pasted\"")).contains("pasted"));
+    }
+
+    #[test]
+    fn parses_overlap_ignore() {
+        assert_eq!(parse("").unwrap().overlap_ignore, None);
+        let none = parse("overlap_ignore = []").unwrap();
+        assert_eq!(none.overlap_ignore, Some(Vec::new()));
+        let some = parse("overlap_ignore = [\"Cargo.lock\", \"dist/\"]").unwrap();
+        assert_eq!(
+            some.overlap_ignore,
+            Some(vec!["Cargo.lock".to_owned(), "dist/".to_owned()])
+        );
+        assert!(error("overlap_ignore = [\"a\", \"\"]").contains("empty entry"));
     }
 
     #[test]

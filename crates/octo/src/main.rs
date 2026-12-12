@@ -488,6 +488,9 @@ async fn server(
         ),
         state_path: Some(paths::state_path(session)),
         profiles: octo_core::profile::merge(octo_core::profile::builtin(), config.profiles),
+        overlap_ignore: config
+            .overlap_ignore
+            .unwrap_or_else(octo_core::default_ignore),
     })
     .await?;
     Ok(())
@@ -790,6 +793,7 @@ mod tests {
             branch: None,
             changes: None,
             base: None,
+            overlaps: Vec::new(),
             pr: None,
             pr_status: None,
             restored: false,

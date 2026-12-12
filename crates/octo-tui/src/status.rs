@@ -403,6 +403,7 @@ mod tests {
             branch: None,
             changes: None,
             base: None,
+            overlaps: Vec::new(),
             pr: None,
             pr_status: None,
             restored: false,

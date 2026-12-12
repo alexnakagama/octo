@@ -138,7 +138,9 @@ time on shutdown, before closing the panes
 
 **Worktree review.** Every 2 s the daemon measures each worktree's changes and how it
 stands against its base branch (`PaneInfo.base`), and sends `PaneUpdated` if either
-differs. The client asks for a full diff with `Diff`; `Merge`, `Update` and `Discard`
+differs. From the paths measured, it then compares worktrees of one repository that
+share a base branch, and lists the files they both change in `PaneInfo.overlaps`
+([ADR 0039](decisions/0039-overlap-warnings.md)). The client asks for a full diff with `Diff`; `Merge`, `Update` and `Discard`
 answer with a `Notice` or an `Error`
 ([ADR 0006](decisions/0006-review-and-merge.md)). A conflict is answered with
 `MergeConflict` or `UpdateConflict` instead: only an update leaves it in the worktree

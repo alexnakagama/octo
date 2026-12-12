@@ -1,6 +1,7 @@
 //! Git worktrees for panes: each one gets its own checkout and branch, so
 //! agents working on the same repository don't clash.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -214,32 +215,63 @@ pub(crate) fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool 
     git(dir, ["merge-base", "--is-ancestor", ancestor, descendant]).is_ok()
 }
 
-/// Counts what changed in the worktree since [`current_base`], committed or not.
-pub(crate) fn diff_stat(wt: &Worktree) -> Result<DiffStat, WorktreeError> {
+/// Counts what changed in the worktree since [`current_base`], committed or not,
+/// and returns the paths involved. A rename gives both its old and new path.
+pub(crate) fn diff_stat(wt: &Worktree) -> Result<(DiffStat, BTreeSet<String>), WorktreeError> {
     let base = current_base(wt, &wt.path, worktree_tip(wt));
     // `--no-optional-locks`: this runs periodically, so it must not take the
     // index lock from under the agent's own git commands.
-    let numstat = git(
+    let numstat = nul_separated(
         &wt.path,
-        ["--no-optional-locks", "diff", "--numstat", &base, "--"],
+        [
+            "--no-optional-locks",
+            "diff",
+            "--numstat",
+            "-z",
+            &base,
+            "--",
+        ],
     )?;
     let mut stat = DiffStat {
         files: 0,
         insertions: 0,
         deletions: 0,
     };
-    for line in numstat.lines() {
-        let mut fields = line.split('\t');
+    let mut paths = BTreeSet::new();
+    let mut records = numstat.split_terminator('\0');
+    while let Some(record) = records.next() {
+        let mut fields = record.splitn(3, '\t');
         // Binary files report `-`, which counts as no lines.
         let mut count = || fields.next().and_then(|f| f.parse().ok()).unwrap_or(0);
         stat.insertions = stat.insertions.saturating_add(count());
         stat.deletions = stat.deletions.saturating_add(count());
         stat.files = stat.files.saturating_add(1);
+        match fields.next() {
+            // A rename: the old and new paths are records of their own.
+            Some("") => paths.extend(records.by_ref().take(2).map(str::to_string)),
+            Some(path) => {
+                paths.insert(path.to_string());
+            }
+            None => {}
+        }
     }
-    for _ in untracked(wt)?.lines() {
+    let untracked = nul_separated(
+        &wt.path,
+        ["ls-files", "-z", "--others", "--exclude-standard"],
+    )?;
+    for path in untracked.split_terminator('\0') {
         stat.files = stat.files.saturating_add(1);
+        paths.insert(path.to_string());
     }
-    Ok(stat)
+    Ok((stat, paths))
+}
+
+/// Stdout of a git command run with `-z`. Not trimmed: a path can start with
+/// blanks.
+fn nul_separated<const N: usize>(dir: &Path, args: [&str; N]) -> Result<String, WorktreeError> {
+    let mut command = git_command(dir);
+    command.args(args);
+    Ok(String::from_utf8_lossy(&output(command, &[])?).into_owned())
 }
 
 /// The patch against [`current_base`], untracked files included, cut to at most `max`
@@ -775,14 +807,34 @@ pub(crate) mod tests {
         let dir = repo()?;
         let wt = changed_worktree(dir.path())?;
 
+        let (stat, paths) = diff_stat(&wt)?;
         assert_eq!(
-            diff_stat(&wt)?,
+            stat,
             DiffStat {
                 files: 3,
                 insertions: 2,
                 deletions: 1
             }
         );
+        assert!(paths.iter().eq(["a.txt", "bin", "new.txt"]), "{paths:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn diff_stat_gives_both_paths_of_a_rename_and_names_unquoted() -> TestResult {
+        let dir = repo()?;
+        commit_file(dir.path(), "old.txt", "one\ntwo\n")?;
+        let wt = create(dir.path(), "claude")?;
+        run(&wt.path, &["mv", "old.txt", "new.txt"])?;
+
+        let (stat, paths) = diff_stat(&wt)?;
+        assert_eq!(stat.files, 1);
+        assert!(paths.iter().eq(["new.txt", "old.txt"]), "{paths:?}");
+
+        std::fs::write(wt.path.join("año.txt"), "hola\n")?;
+        let (stat, paths) = diff_stat(&wt)?;
+        assert_eq!(stat.files, 2);
+        assert!(paths.contains("año.txt"), "{paths:?}");
         Ok(())
     }
 
@@ -1036,7 +1088,7 @@ pub(crate) mod tests {
 
         run(&wt.path, &["merge", "--quiet", "--no-edit", &base_branch])?;
 
-        assert_eq!(diff_stat(&wt)?, one_line);
+        assert_eq!(diff_stat(&wt)?.0, one_line);
         let (text, _) = diff(&wt, 1 << 20)?;
         assert!(
             text.contains("+agent") && !text.contains("base.txt"),
@@ -1045,14 +1097,14 @@ pub(crate) mod tests {
 
         commit_file(dir.path(), "a.txt", "ours\n")?;
         commit_file(dir.path(), "more.txt", "more\n")?;
-        assert_eq!(diff_stat(&wt)?, one_line);
+        assert_eq!(diff_stat(&wt)?.0, one_line);
         assert!(run(&wt.path, &["merge", "--no-edit", &base_branch]).is_err());
 
         // Mid-conflict: only what differs from the incoming base is the agent's.
         let (text, _) = diff(&wt, 1 << 20)?;
         assert!(text.contains("+agent"), "{text}");
         assert!(!text.contains("more.txt"), "{text}");
-        assert_eq!(diff_stat(&wt)?.files, 1);
+        assert_eq!(diff_stat(&wt)?.0.files, 1);
         Ok(())
     }
 
@@ -1064,7 +1116,7 @@ pub(crate) mod tests {
         run(&wt.repo, &["reset", "--quiet", "--hard", "HEAD~"])?;
 
         assert_eq!(current_base(&wt, &wt.path, "HEAD"), wt.base);
-        assert_eq!(diff_stat(&wt)?.files, 0);
+        assert_eq!(diff_stat(&wt)?.0.files, 0);
         assert_eq!(cleanup(&wt), Cleanup::Removed);
         Ok(())
     }

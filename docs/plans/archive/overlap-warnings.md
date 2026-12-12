@@ -1,3 +1,5 @@
+Status: done 2026-12-12
+
 # Overlap warnings
 **Goal:** Show when agents in separate worktrees are changing the same files, before one of them is merged.   **ADR:** builds on [0006](../../decisions/0006-review-and-merge.md) and [0025](../../decisions/0025-update-from-base.md); new 0039 in the last task
 

@@ -5,6 +5,7 @@
 //! - writer: input queue → PTY. Writes can block when the program isn't
 //!   reading; keeping them on their own thread means callers never block.
 
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
@@ -39,6 +40,8 @@ pub(crate) struct PaneState {
     pub requested_command: Vec<String>,
     /// The agent's own conversation id, as last reported by a hook.
     pub agent_session: Option<String>,
+    /// Paths the worktree has changed, as last measured.
+    pub changed_files: Arc<BTreeSet<String>>,
 }
 
 impl PaneState {

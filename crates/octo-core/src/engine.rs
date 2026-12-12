@@ -14,6 +14,7 @@ use tokio::sync::broadcast;
 use crate::agent::{AgentTracker, Heuristics};
 use crate::folder;
 use crate::manifest::{SavedPane, SavedWorkspace, SavedWorktree};
+use crate::overlap::{self, Work};
 use crate::pane::{Pane, PaneParts, PaneState};
 use crate::pr;
 use crate::profile::{self, AgentProfile, PromptMode};
@@ -47,6 +48,8 @@ pub struct EngineConfig {
     pub profiles: Vec<AgentProfile>,
     /// The GitHub CLI used to open pull requests.
     pub gh: PathBuf,
+    /// Changed files that don't count as overlapping between worktrees.
+    pub overlap_ignore: Vec<String>,
 }
 
 impl Default for EngineConfig {
@@ -58,6 +61,7 @@ impl Default for EngineConfig {
             agent_hooks: None,
             profiles: profile::builtin(),
             gh: PathBuf::from("gh"),
+            overlap_ignore: overlap::default_ignore(),
         }
     }
 }
@@ -624,6 +628,7 @@ impl Engine {
             branch: worktree.as_ref().map(|wt| wt.branch.clone()),
             changes: None,
             base: None,
+            overlaps: Vec::new(),
             pr: restoring.and_then(|saved| saved.pr.clone()),
             pr_status: None,
             restored: restoring.is_some(),
@@ -645,6 +650,7 @@ impl Engine {
             requested_command: req.command.clone(),
             // Kept until the agent reports again, in case we restart first.
             agent_session: restoring.and_then(|saved| saved.agent_session.clone()),
+            changed_files: Arc::default(),
         };
 
         // Register and announce before the reader starts, so PaneAdded
@@ -985,10 +991,55 @@ impl Engine {
     }
 
     /// Re-measures every worktree's changes and where it stands against its
-    /// base branch. Runs git, so it blocks.
+    /// base branch, then which of them change the same files. Runs git, so it
+    /// blocks.
     pub fn refresh_changes(&self) {
         for pane in self.pane_list() {
             self.measure(&pane);
+        }
+        self.refresh_overlaps();
+    }
+
+    /// Compares the measured paths of worktrees on the same base branch. A
+    /// merged pull request's work can't collide anymore, so it is left out.
+    fn refresh_overlaps(&self) {
+        let panes = self.pane_list();
+        let work: Vec<Work> = panes
+            .iter()
+            .filter_map(|pane| {
+                let wt = pane.worktree.as_ref()?;
+                let base_branch = wt.base_branch.clone()?;
+                let st = lock(&pane.state);
+                let merged = st
+                    .info
+                    .pr_status
+                    .is_some_and(|s| s.state == PrState::Merged);
+                (!merged).then(|| Work {
+                    pane: pane.id,
+                    repo: wt.repo.clone(),
+                    base_branch,
+                    files: st.changed_files.clone(),
+                })
+            })
+            .collect();
+        // No lock is held while comparing.
+        let mut found = overlap::find(&work, &self.inner.config.overlap_ignore);
+        // Holding the map keeps these updates ahead of any `PaneRemoved`.
+        let map = lock(&self.inner.panes);
+        for pane in &panes {
+            if !map.contains_key(&pane.id) {
+                continue;
+            }
+            let mut overlaps = found.remove(&pane.id).unwrap_or_default();
+            overlaps.retain(|overlap| map.contains_key(&overlap.pane));
+            let mut st = lock(&pane.state);
+            if st.info.overlaps != overlaps {
+                st.info.overlaps = overlaps;
+                let _ = self
+                    .inner
+                    .events
+                    .send(EngineEvent::PaneUpdated(st.info.clone()));
+            }
         }
     }
 
@@ -1000,7 +1051,7 @@ impl Engine {
         let failed = |e: &worktree::WorktreeError| {
             tracing::debug!(pane = %pane.id, "not measured: {e}");
         };
-        let changes = worktree::diff_stat(wt).inspect_err(failed).ok();
+        let measured = worktree::diff_stat(wt).inspect_err(failed).ok();
         let base = base_status(wt).inspect_err(failed).ok();
         // Holding the map keeps this update ahead of any `PaneRemoved`.
         let panes = lock(&self.inner.panes);
@@ -1009,9 +1060,12 @@ impl Engine {
         }
         let mut st = lock(&pane.state);
         let mut changed = false;
-        if changes.is_some() && st.info.changes != changes {
-            st.info.changes = changes;
-            changed = true;
+        if let Some((stat, files)) = measured {
+            st.changed_files = Arc::new(files);
+            if st.info.changes != Some(stat) {
+                st.info.changes = Some(stat);
+                changed = true;
+            }
         }
         if let Some(base) = base
             && st.info.base != base
@@ -1309,7 +1363,7 @@ fn base_status(wt: &Worktree) -> Result<Option<BaseStatus>, WorktreeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octo_protocol::ActivityKind;
+    use octo_protocol::{ActivityKind, Overlap, PrChecks, PrStatus};
 
     fn sh(script: &str) -> SpawnRequest {
         SpawnRequest {
@@ -2041,6 +2095,53 @@ mod tests {
         ));
         assert!(rx.try_recv().is_err());
         assert_eq!(engine.panes()[0].changes.map(|c| c.files), Some(1));
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_changes_reports_overlaps_between_worktrees() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        let a = engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
+        let b = engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
+        for info in engine.panes() {
+            let path = PathBuf::from(info.cwd.ok_or("no cwd")?);
+            std::fs::write(path.join("new.txt"), "work")?;
+        }
+        let overlaps = |id: PaneId| -> Result<Vec<Overlap>, CoreError> {
+            Ok(lock(&engine.pane(id)?.state).info.overlaps.clone())
+        };
+        let with = |pane| Overlap {
+            pane,
+            files: vec!["new.txt".into()],
+            total: 1,
+        };
+        engine.refresh_changes();
+        assert_eq!(overlaps(a)?, [with(b)]);
+        assert_eq!(overlaps(b)?, [with(a)]);
+
+        // Nothing changed, so nothing is published.
+        let mut rx = engine.subscribe();
+        engine.refresh_changes();
+        assert!(rx.try_recv().is_err());
+
+        lock(&engine.pane(b)?.state).info.pr_status = Some(PrStatus {
+            state: PrState::Merged,
+            checks: PrChecks::None,
+            changes_requested: false,
+            approved: false,
+        });
+        engine.refresh_changes();
+        assert_eq!(overlaps(a)?, []);
+        assert_eq!(overlaps(b)?, []);
+
+        lock(&engine.pane(b)?.state).info.pr_status = None;
+        engine.refresh_changes();
+        assert_eq!(overlaps(a)?, [with(b)]);
+        engine.close(b)?;
+        engine.refresh_changes();
+        assert_eq!(overlaps(a)?, []);
         engine.shutdown();
         Ok(())
     }

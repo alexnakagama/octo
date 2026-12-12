@@ -27,6 +27,7 @@ async fn start_server_with(notifier: Notifier) -> (tempfile::TempDir, PathBuf) {
         notifier,
         state_path: None,
         profiles: profile::builtin(),
+        overlap_ignore: octo_core::default_ignore(),
     };
     tokio::spawn(run(config));
     wait_for(&socket).await;
@@ -617,6 +618,7 @@ async fn restore_brings_panes_back_after_a_restart() {
         notifier: Notifier::Off,
         state_path: Some(dir.path().join("state/test.panes.json")),
         profiles: profile::builtin(),
+        overlap_ignore: octo_core::default_ignore(),
     };
 
     let server = tokio::spawn(run(config.clone()));
@@ -835,6 +837,7 @@ async fn workspaces_survive_a_restart() {
         notifier: Notifier::Off,
         state_path: Some(dir.path().join("state/test.panes.json")),
         profiles: profile::builtin(),
+        overlap_ignore: octo_core::default_ignore(),
     };
 
     let server = tokio::spawn(run(config.clone()));

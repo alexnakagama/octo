@@ -1,5 +1,8 @@
 //! Layout and drawing. Reads [`App`]; never mutates it.
 
+use std::cmp::Reverse;
+use std::collections::HashSet;
+
 use octo_protocol::{
     AgentState, PaneId, PaneInfo, PrChecks, PrState, PrTrouble, Size, WorkspaceId,
 };
@@ -1087,9 +1090,18 @@ fn rename_field(app: &App, room: usize) -> Span<'static> {
     )
 }
 
+/// The files the pane has changed that other agents have changed too.
+fn shared_files(info: &PaneInfo) -> HashSet<&str> {
+    info.overlaps
+        .iter()
+        .flat_map(|o| &o.files)
+        .map(String::as_str)
+        .collect()
+}
+
 /// The marks of an agent's work that fit in `room` columns, and the columns they
 /// take: the change stats win, then how it stands against its base, then the
-/// pull request.
+/// files it shares with other agents, then the pull request.
 fn sidebar_badges(app: &App, info: &PaneInfo, room: usize) -> (Vec<Span<'static>>, usize) {
     let theme = app.theme();
     let mut left = room;
@@ -1111,6 +1123,12 @@ fn sidebar_badges(app: &App, info: &PaneInfo, room: usize) -> (Vec<Span<'static>
         String::new()
     };
     left -= base.chars().count();
+    let shared = Some(shared_files(info).len())
+        .filter(|&n| n > 0)
+        .map(|n| format!(" ⚠{n}"))
+        .filter(|s| width(s) <= left)
+        .unwrap_or_default();
+    left -= width(&shared);
     let pr = pr_label(info)
         .map(|pr| format!(" {pr}"))
         .filter(|pr| width(pr) <= left)
@@ -1118,6 +1136,7 @@ fn sidebar_badges(app: &App, info: &PaneInfo, room: usize) -> (Vec<Span<'static>
     left -= width(&pr);
     let spans = vec![
         Span::raw(base).fg(base_color),
+        Span::raw(shared).fg(theme.warn),
         Span::raw(pr).fg(pr_color(info, &theme)),
         Span::raw(added).fg(theme.ok),
         Span::raw(removed).fg(theme.error),
@@ -1439,7 +1458,13 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
         let drafts = app.drafts.get(&diff.pane).map_or(&[][..], Vec::as_slice);
         let (panel, area) = diff_areas(app, diff, term);
         if let Some(panel) = panel {
-            draw_file_panel(f, diff, drafts, theme, panel);
+            let shared = app
+                .panes
+                .iter()
+                .find(|p| p.info.id == diff.pane)
+                .map(|p| shared_files(&p.info))
+                .unwrap_or_default();
+            draw_file_panel(f, diff, drafts, &shared, theme, panel);
         }
         draw_diff(f, diff, drafts, theme, area);
         return;
@@ -1532,7 +1557,14 @@ pub fn file_rows(diff: &DiffView, panel: Rect) -> Vec<(FileRow, Rect)> {
 }
 
 /// The changed files, and the divider to their right.
-fn draw_file_panel(f: &mut Frame, diff: &DiffView, drafts: &[Comment], theme: &Theme, panel: Rect) {
+fn draw_file_panel(
+    f: &mut Frame,
+    diff: &DiffView,
+    drafts: &[Comment],
+    shared: &HashSet<&str>,
+    theme: &Theme,
+    panel: Rect,
+) {
     let base = Style::default().fg(theme.text).bg(theme.base);
     let muted = Style::default().fg(theme.muted);
     f.render_widget(Block::new().style(base), panel);
@@ -1571,6 +1603,9 @@ fn draw_file_panel(f: &mut Frame, diff: &DiffView, drafts: &[Comment], theme: &T
         };
 
         let mut tail = Vec::new();
+        if shared.contains(file.path.as_str()) {
+            tail.push(Span::styled(" ⚠", color(theme.warn)));
+        }
         let in_file =
             |c: &&Comment| diff.parsed.rows.get(c.rows.0).and_then(|r| r.file) == Some(index);
         let comments: Vec<&Comment> = drafts.iter().filter(in_file).collect();
@@ -2478,6 +2513,40 @@ fn draw_overview_list(f: &mut Frame, app: &App, order: &[PaneId], selected: usiz
     f.render_stateful_widget(list, area, &mut state);
 }
 
+/// The most file names a card's overlap warning spells out.
+const CARD_FILES: usize = 2;
+
+/// Which agent shares the most changed files with the pane, and some of them.
+fn overlap_warning(app: &App, info: &PaneInfo) -> Option<String> {
+    let mut peers: Vec<_> = info
+        .overlaps
+        .iter()
+        .filter_map(|o| {
+            let peer = app.panes.iter().find(|p| p.info.id == o.pane)?;
+            Some((o, peer))
+        })
+        .collect();
+    peers.sort_by_key(|(o, _)| Reverse(o.total));
+    let (overlap, peer) = peers.first()?;
+    let shown: Vec<&str> = overlap
+        .files
+        .iter()
+        .take(CARD_FILES)
+        .map(String::as_str)
+        .collect();
+    let mut text = format!("⚠ {}: {}", display_name(&peer.info), shown.join(", "));
+    let more = (overlap.total as usize).saturating_sub(shown.len());
+    if more > 0 {
+        text.push_str(&format!(" +{more}"));
+    }
+    match peers.len() - 1 {
+        0 => {}
+        1 => text.push_str(", +1 agent"),
+        n => text.push_str(&format!(", +{n} agents")),
+    }
+    Some(printable(&text))
+}
+
 /// One agent: its name and state on the top border, what it is doing and its
 /// changes on the bottom one, the end of its screen inside.
 fn draw_card(f: &mut Frame, app: &App, entry: &PaneEntry, selected: bool, area: Rect) {
@@ -2560,6 +2629,12 @@ fn draw_card(f: &mut Frame, app: &App, entry: &PaneEntry, selected: bool, area: 
         let [preview, foot] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(inner);
         draw_card_reply(f, app, reply.kind, foot);
+        inner = preview;
+    } else if let Some(warning) = overlap_warning(app, info).filter(|_| inner.height >= 4) {
+        let [preview, foot] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+        let line = Line::from(truncate(&warning, usize::from(foot.width))).fg(theme.warn);
+        f.render_widget(Paragraph::new(line), foot);
         inner = preview;
     }
     let screen = entry.mirror.live();
@@ -2825,6 +2900,7 @@ mod tests {
                     branch: None,
                     changes: None,
                     base: None,
+                    overlaps: Vec::new(),
                     pr: None,
                     pr_status: None,
                     restored: false,
@@ -2876,6 +2952,7 @@ mod tests {
                         deletions: 3,
                     }),
                     base: None,
+                    overlaps: Vec::new(),
                     pr: None,
                     pr_status: None,
                     restored: false,
@@ -3241,6 +3318,29 @@ mod tests {
         assert!(text.contains("+12 −3"), "{text}");
     }
 
+    fn overlap(pane: u32, files: &[&str]) -> octo_protocol::Overlap {
+        octo_protocol::Overlap {
+            pane: PaneId(pane),
+            files: files.iter().map(|f| (*f).to_owned()).collect(),
+            total: files.len() as u32,
+        }
+    }
+
+    #[test]
+    fn sidebar_shows_how_many_files_are_shared() {
+        let mut app = worktree_app(AgentState::Idle, 12);
+        assert!(!render(&app).contains('⚠'));
+        app.panes[0].info.base = base(2, &[]);
+        app.panes[0].info.overlaps = vec![overlap(2, &["a", "b"]), overlap(3, &["b", "c"])];
+        assert!(render(&app).contains("↓2 ⚠3 +12 −3"));
+
+        // The stats and the base win over the count.
+        app.panes[0].info.name = "agent-name-lo".into();
+        let text = render(&app);
+        assert!(!text.contains('⚠'), "{text}");
+        assert!(text.contains("↓2 +12 −3"), "{text}");
+    }
+
     fn pull_request(number: u64) -> Option<octo_protocol::PullRequest> {
         Some(octo_protocol::PullRequest {
             number,
@@ -3273,6 +3373,31 @@ mod tests {
         app.panes[0].info.changes = None;
         let text = screen(&app, 100, 24);
         assert!(text.contains(" #7 "), "{text}");
+    }
+
+    #[test]
+    fn overview_card_names_the_overlap() {
+        let mut app = two_agent_app();
+        app.panes[0].info.overlaps = vec![overlap(2, &["a.rs", "b.rs", "c.rs"])];
+        app.mode = Mode::Overview { selected: 0 };
+        let text = screen(&app, 100, 24);
+        assert!(text.contains("⚠ shell: a.rs, b.rs +1"), "{text}");
+
+        let mut third = app.panes[1].info.clone();
+        third.id = PaneId(3);
+        third.name = "codex".into();
+        app.on_server(ServerMsg::PaneAdded(third));
+        app.panes[0]
+            .info
+            .overlaps
+            .push(overlap(3, &["a.rs", "b.rs", "c.rs", "d.rs"]));
+        let text = screen(&app, 200, 24);
+        assert!(text.contains("⚠ codex: a.rs, b.rs +2, +1 agent"), "{text}");
+
+        // Peers the app doesn't know are left out.
+        app.panes[0].info.overlaps = vec![overlap(9, &["a.rs"])];
+        let text = screen(&app, 100, 24);
+        assert!(!text.contains("⚠ "), "{text}");
     }
 
     fn pr_status(state: PrState, checks: PrChecks, changes: bool) -> Option<PrStatus> {
@@ -3864,6 +3989,22 @@ mod tests {
     }
 
     #[test]
+    fn diff_panel_marks_shared_files() {
+        let mut app = diff_of_files(&["a", "b"]);
+        app.panes[0].info.overlaps = vec![overlap(2, &["b"])];
+        let text = screen(&app, 140, 14);
+        let marked: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.split('│').nth(1))
+            .filter(|panel| panel.contains('⚠'))
+            .collect();
+        assert!(
+            matches!(marked[..], [row] if row.contains(" b ") && row.contains("⚠ +1 −0")),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn diff_panel_scrolls_to_the_cursors_file() {
         let paths: Vec<String> = (0..20).map(|i| format!("f{i}")).collect();
         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
@@ -4389,6 +4530,7 @@ mod tests {
                 branch: None,
                 changes: None,
                 base: None,
+                overlaps: Vec::new(),
                 pr: None,
                 pr_status: None,
                 restored: false,

@@ -127,6 +127,18 @@ pub struct BaseStatus {
     pub conflicts: Vec<String>,
 }
 
+/// Files a pane's worktree changes that another worktree on the same base
+/// branch changes too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Overlap {
+    /// The other pane.
+    pub pane: PaneId,
+    /// Shared paths, relative to the repository; long lists are cut short.
+    pub files: Vec<String>,
+    /// How many paths are shared, including those cut from `files`.
+    pub total: u32,
+}
+
 /// A GitHub pull request opened from a pane's worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequest {
@@ -277,6 +289,8 @@ pub struct PaneInfo {
     pub changes: Option<DiffStat>,
     /// `None` until the server has measured it, or without a base branch.
     pub base: Option<BaseStatus>,
+    /// Other panes changing the same files.
+    pub overlaps: Vec<Overlap>,
     /// The pull request opened from the worktree, if any.
     pub pr: Option<PullRequest>,
     /// `None` until the server has asked GitHub about `pr`.
@@ -623,6 +637,7 @@ mod tests {
             branch: None,
             changes: None,
             base: None,
+            overlaps: Vec::new(),
             pr: None,
             pr_status: None,
             restored: false,

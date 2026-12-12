@@ -237,6 +237,23 @@ a shell pane only gets the file names). Press `u` to be asked again. To give up,
 `git merge --abort` in the worktree. When `m` hits a conflict, it leaves your checkout
 as it was and offers the update.
 
+### Overlapping changes
+
+octo warns when two worktrees on the same base branch change the same files, before
+either is merged. Committed, uncommitted and new files count, and a rename counts as
+both names. The marks can be a couple of seconds behind:
+
+| Where                | Mark                                                      |
+|----------------------|-----------------------------------------------------------|
+| sidebar              | `⚠3`: three of this agent's files are changed elsewhere too |
+| overview (prefix `o`) | the agent sharing the most files, and some of their names |
+| diff (prefix `v`)    | `⚠` on the shared files in the file panel                 |
+
+`octo ls --json` lists them as `overlaps`. A warning isn't a conflict, as the two may
+have changed different parts of a file, and nothing is blocked. An agent whose pull
+request is merged no longer counts. Lockfiles are ignored; see `overlap_ignore` under
+[Configuration](#configuration) ([ADR 0039](decisions/0039-overlap-warnings.md)).
+
 ### Opening a pull request
 
 Prefix `P` asks for a title, commits uncommitted work, pushes the branch and opens a
@@ -395,6 +412,7 @@ notify_cmd = "notify-send"  # same values as OCTO_NOTIFY_CMD
 agent_hooks = true          # false is the same as OCTO_AGENT_HOOKS=off
 sidebar_order = "attention" # "attention" (default): grouped by state; or "created"
 theme = "tokyo-night"       # colors of octo's UI (default: "default")
+overlap_ignore = ["Cargo.lock", "dist/"]  # replaces the default list; [] ignores nothing
 
 [[profile]]
 name = "claude"             # same name as a built-in: replaces it
@@ -443,14 +461,20 @@ command = ["aider"]
   `tokyo-night` or `gruvbox-dark`. It colors octo's bars, sidebar, headers, menus
   and diff view, not what the agents print. All but `default` need a truecolor
   terminal; without one their colors are approximated or wrong.
+- `overlap_ignore` lists files that don't count as
+  [overlapping](#overlapping-changes). An entry without `/` matches a file name
+  anywhere; with one, it is a path from the repository's root and everything below it.
+  There are no globs. The default is the lockfiles `Cargo.lock`, `package-lock.json`,
+  `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `uv.lock`, `poetry.lock`,
+  `Gemfile.lock`, `composer.lock` and `go.sum`. An empty entry is an error.
 - Profiles are added to the built-ins. A request's own `env` wins over a profile's.
 - Precedence: `OCTO_NOTIFY_CMD` and `OCTO_AGENT_HOOKS` win over the file.
 - `C-[`, `C-m` and `C-i` are not valid prefixes (they are Esc, Enter and Tab).
 - An invalid file (bad TOML, unknown key, empty name or command, duplicate profile,
   bad prefix, unknown theme) makes `octo` print the error and exit. `octo hook` and
   `octo kill-server` ignore the file.
-- Settings are read once at startup. The daemon uses the profiles, notifier and
-  hooks setting it started with, so after changing them run `octo kill-server`
+- Settings are read once at startup. The daemon uses the profiles, notifier,
+  hooks and `overlap_ignore` settings it started with, so after changing them run `octo kill-server`
   (the panes come back at the next start). A new `prefix` or `theme` edited by hand
   applies the next time you attach.
 - If a saved pane's profile is no longer in the file, that pane isn't restored (the

@@ -46,6 +46,8 @@ pub struct ServerConfig {
     pub state_path: Option<PathBuf>,
     /// The agents a pane can be spawned from, in menu order.
     pub profiles: Vec<AgentProfile>,
+    /// Changed files that don't count as overlapping between worktrees.
+    pub overlap_ignore: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -76,6 +78,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
         socket_path: Some(path.clone()),
         agent_hooks: config.agent_hooks,
         profiles: config.profiles,
+        overlap_ignore: config.overlap_ignore,
         ..EngineConfig::default()
     });
     // Before accepting connections, so the first client sees every pane.

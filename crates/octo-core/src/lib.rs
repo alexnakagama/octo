@@ -7,6 +7,7 @@ pub mod agent;
 mod engine;
 mod folder;
 pub mod manifest;
+mod overlap;
 mod pane;
 mod pr;
 pub mod profile;
@@ -15,3 +16,4 @@ pub mod term;
 mod worktree;
 
 pub use engine::{CoreError, Engine, EngineConfig, EngineEvent, Snapshot};
+pub use overlap::default_ignore;
