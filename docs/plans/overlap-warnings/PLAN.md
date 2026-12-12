@@ -1,5 +1,5 @@
 # Overlap warnings
-**Goal:** Show when agents in separate worktrees are changing the same files, before one of them is merged.   **ADR:** builds on [0006](../../decisions/0006-review-and-merge.md) and [0025](../../decisions/0025-update-from-base.md); new 0038 in the last task
+**Goal:** Show when agents in separate worktrees are changing the same files, before one of them is merged.   **ADR:** builds on [0006](../../decisions/0006-review-and-merge.md) and [0025](../../decisions/0025-update-from-base.md); new 0039 in the last task
 
 ## Decisions
 - Compare file paths, not hunks — cheap enough for the 2 s pass. `git merge-tree` is a later feature.

@@ -1,5 +1,5 @@
 # Tasks: Overlap warnings
-Status: not started
+Status: not started (build `workspace-folder` first; it edits the same files, so re-check the line numbers here before starting)
 
 - [ ] 1. Add the wire type and bump the protocol (one mechanical change, so over 3 files)
   - edit: `crates/octo-protocol/src/{lib,messages}.rs`, plus `overlaps: Vec::new()` in each `PaneInfo` literal: `octo-protocol/src/messages.rs:614`, `octo-core/src/engine.rs:547`, `octo-server/src/notify.rs:192,260`, `octo-tui/src/status.rs:395`, `octo-tui/src/app.rs:3404,3432,4163,4770`, `octo-tui/src/view.rs:2786,2833,4331`, `octo/src/main.rs:782` (skip those ending in `..base`)
@@ -46,5 +46,5 @@ Status: not started
   - done: `cargo run -p octo -- --session overlap` shows all three marks, `cargo run -p octo -- --session overlap ls --json` lists `overlaps`; then run `kill-server` the same way and run Verify from `CLAUDE.md`
 
 ## Fresh session
-- [ ] 10. Write `docs/decisions/0038-overlap-warnings.md` from `git diff` + `PLAN.md`; update `docs/agents.md` (after "Updating from the base branch", and the config block at 383), `docs/architecture.md:133-135` and README Features
+- [ ] 10. Write `docs/decisions/0039-overlap-warnings.md` from `git diff` + `PLAN.md`; update `docs/agents.md` (after "Updating from the base branch", and the config block at 383), `docs/architecture.md:133-135` and README Features
   - done: records shipped behavior and deviations from `PLAN.md`
