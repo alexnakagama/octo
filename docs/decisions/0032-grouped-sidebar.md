@@ -1,6 +1,6 @@
 # ADR 0032: Sidebar grouped by state
 
-Status: Accepted
+Status: Accepted, amended by [ADR 0033](0033-slim-sidebar.md) (narrow form)
 Date: 2026-12-12
 
 Amends the sidebar order of [ADR 0017](0017-agent-rename-and-sidebar-order.md) and

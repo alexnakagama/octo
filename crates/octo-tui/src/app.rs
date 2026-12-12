@@ -505,7 +505,7 @@ pub struct App {
     pending_enter: Vec<(PaneId, Instant, &'static str)>,
     pub profiles: Vec<String>,
     pub prefix: Prefix,
-    pub show_sidebar: bool,
+    pub wide_sidebar: bool,
     pub sidebar_order: SidebarOrder,
     /// Show only the focused pane.
     pub zoomed: bool,
@@ -580,7 +580,7 @@ impl App {
             pending_enter: Vec::new(),
             profiles: welcome.profiles,
             prefix,
-            show_sidebar: true,
+            wide_sidebar: true,
             sidebar_order: SidebarOrder::Created,
             zoomed: false,
             frame: 0,
@@ -2862,7 +2862,7 @@ impl App {
                         .map_or(NavRow::Workspace(self.current), NavRow::Pane),
                 };
             }
-            Command::Sidebar => self.show_sidebar = !self.show_sidebar,
+            Command::Sidebar => self.wide_sidebar = !self.wide_sidebar,
             Command::Theme => self.open_theme_pick(),
             Command::Zoom => self.zoomed = !self.zoomed,
             Command::Scroll => {

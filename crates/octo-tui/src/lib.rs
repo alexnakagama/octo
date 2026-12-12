@@ -135,7 +135,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
         let size = terminal.size()?;
         let areas = view::layout(
             Rect::new(0, 0, size.width, size.height),
-            app.show_sidebar,
+            app.wide_sidebar,
             app.show_bar(),
         );
         app.overview_cols = view::overview_cols(&app, Rect::new(0, 0, size.width, size.height));

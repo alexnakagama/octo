@@ -26,8 +26,12 @@ use crate::theme::Theme;
 use crate::widget::TermView;
 
 const SIDEBAR_WIDTH: u16 = 30;
-/// Below this total width the sidebar is hidden to leave room for the pane.
+/// Below this total width the sidebar shrinks to the rail to leave room for the
+/// pane.
 const MIN_WIDTH_FOR_SIDEBAR: u16 = SIDEBAR_WIDTH + 40;
+const RAIL_WIDTH: u16 = 5;
+/// Below this total width there is no rail either.
+const MIN_WIDTH_FOR_RAIL: u16 = RAIL_WIDTH + 40;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// The octopus and name on the welcome screen.
@@ -52,6 +56,8 @@ pub struct Areas {
     /// The workspace bar, when there is more than one workspace.
     pub bar: Option<Rect>,
     pub sidebar: Option<Rect>,
+    /// The slim sidebar, drawn instead of `sidebar`, never along with it.
+    pub rail: Option<Rect>,
     /// Where the tiles go.
     pub main: Rect,
     pub status: Rect,
@@ -65,7 +71,7 @@ impl Areas {
     }
 }
 
-pub fn layout(area: Rect, show_sidebar: bool, show_bar: bool) -> Areas {
+pub fn layout(area: Rect, wide_sidebar: bool, show_bar: bool) -> Areas {
     let bar_height = u16::from(show_bar && area.height > 2);
     let [bar, main, status] = Layout::vertical([
         Constraint::Length(bar_height),
@@ -73,16 +79,21 @@ pub fn layout(area: Rect, show_sidebar: bool, show_bar: bool) -> Areas {
         Constraint::Length(1),
     ])
     .areas(area);
-    let (sidebar, pane) = if show_sidebar && main.width >= MIN_WIDTH_FOR_SIDEBAR {
-        let [s, p] =
-            Layout::horizontal([Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(1)]).areas(main);
-        (Some(s), p)
-    } else {
-        (None, main)
+    let split = |width: u16| -> [Rect; 2] {
+        Layout::horizontal([Constraint::Length(width), Constraint::Min(1)]).areas(main)
     };
+    let (mut sidebar, mut rail, mut pane) = (None, None, main);
+    if wide_sidebar && main.width >= MIN_WIDTH_FOR_SIDEBAR {
+        let [s, p] = split(SIDEBAR_WIDTH);
+        (sidebar, pane) = (Some(s), p);
+    } else if main.width >= MIN_WIDTH_FOR_RAIL {
+        let [r, p] = split(RAIL_WIDTH);
+        (rail, pane) = (Some(r), p);
+    }
     Areas {
         bar: (bar_height > 0).then_some(bar),
         sidebar,
+        rail,
         main: pane,
         status,
     }
@@ -251,7 +262,7 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
             _ => None,
         };
     }
-    let areas = layout(screen, app.show_sidebar, app.show_bar());
+    let areas = layout(screen, app.wide_sidebar, app.show_bar());
     if let Some(bar) = areas.bar
         && bar.contains(pos)
     {
@@ -263,6 +274,15 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
     if let Some(sidebar) = areas.sidebar {
         let inner = sidebar_block().inner(sidebar);
         if let Some((SidebarRow::Pane(id), _)) = sidebar_rows(app, inner)
+            .into_iter()
+            .find(|(_, r)| r.contains(pos))
+        {
+            return Some(Target::Sidebar(id));
+        }
+    }
+    if let Some(rail) = areas.rail {
+        let inner = sidebar_block().inner(rail);
+        if let Some((RailRow::Pane(id), _)) = rail_rows(app, inner)
             .into_iter()
             .find(|(_, r)| r.contains(pos))
         {
@@ -416,12 +436,15 @@ fn state_age(info: &PaneInfo) -> String {
 }
 
 pub fn draw(f: &mut Frame, app: &App) {
-    let areas = layout(f.area(), app.show_sidebar, app.show_bar());
+    let areas = layout(f.area(), app.wide_sidebar, app.show_bar());
     if let Some(bar) = areas.bar {
         draw_bar(f, app, bar);
     }
     if let Some(sidebar) = areas.sidebar {
         draw_sidebar(f, app, sidebar);
+    }
+    if let Some(rail) = areas.rail {
+        draw_rail(f, app, rail);
     }
     if app.workspace_empty() {
         draw_welcome(f, app, areas.main);
@@ -515,7 +538,7 @@ fn rename_target(app: &App) -> Option<(PromptFor, &'static str)> {
 /// Whether the bar or the sidebar shows the entry being renamed. When neither
 /// can, a dialog asks for the name instead.
 fn renames_in_place(app: &App, screen: Rect, what: PromptFor) -> bool {
-    let areas = layout(screen, app.show_sidebar, app.show_bar());
+    let areas = layout(screen, app.wide_sidebar, app.show_bar());
     match what {
         PromptFor::Rename(workspace) => areas
             .bar
@@ -613,7 +636,7 @@ fn fade(buf: &mut Buffer, area: Rect, theme: &Theme) {
 fn menu_area(app: &App, screen: Rect, on: MenuFor) -> Option<Rect> {
     let (x, y) = match on {
         MenuFor::Workspace(workspace) => {
-            let bar = layout(screen, app.show_sidebar, app.show_bar()).bar?;
+            let bar = layout(screen, app.wide_sidebar, app.show_bar()).bar?;
             let (_, entry) = bar_entries(app, bar)
                 .into_iter()
                 .find(|(id, _)| *id == workspace)?;
@@ -795,6 +818,64 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+fn draw_rail(f: &mut Frame, app: &App, area: Rect) {
+    let theme = &app.theme();
+    let block = sidebar_block()
+        .style(Style::default().fg(theme.text).bg(theme.base))
+        .border_style(Style::default().fg(theme.border));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let focused = app.focused();
+    // Under the glyphs, past the column of the marks.
+    let count = |n: usize| format!(" {}", n.min(99));
+    for (row, rect) in rail_rows(app, inner) {
+        let line = match row {
+            RailRow::Total(n) => Line::from(count(n)).fg(theme.muted),
+            RailRow::Heading(group, n) => {
+                let (_, color) = group_label(theme, group);
+                Line::from(count(n)).fg(color).bold()
+            }
+            RailRow::Summary(group, n) => {
+                let state = match group {
+                    SidebarGroup::NeedsYou => AgentState::Waiting,
+                    SidebarGroup::Working => AgentState::Working,
+                    SidebarGroup::Quiet => AgentState::Idle,
+                };
+                let (glyph, _) = state_glyph(state, app.frame, theme);
+                let (_, color) = group_label(theme, group);
+                Line::from(format!(" {glyph}{}", n.min(99))).fg(color)
+            }
+            RailRow::Pane(id) => {
+                let Some(p) = app.panes.iter().find(|p| p.info.id == id) else {
+                    continue;
+                };
+                let (mark, _) = sidebar_marks(app, id);
+                let (glyph, color) = state_glyph(p.info.state, app.frame, theme);
+                Line::from(vec![mark, Span::styled(glyph, color)])
+            }
+        };
+        let mut para = Paragraph::new(line);
+        if focused.is_some_and(|id| row == RailRow::Pane(id)) {
+            para = para.style(
+                Style::default()
+                    .bg(theme.selection)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+        f.render_widget(para, rect);
+    }
+}
+
+/// A group's heading text and color.
+fn group_label(theme: &Theme, group: SidebarGroup) -> (&'static str, Color) {
+    match group {
+        SidebarGroup::NeedsYou => (" NEEDS YOU", theme.waiting),
+        SidebarGroup::Working => (" WORKING", theme.working),
+        SidebarGroup::Quiet => (" QUIET", theme.muted),
+    }
+}
+
 /// A group's name, with how many agents are in it on the right.
 fn sidebar_heading(
     theme: &Theme,
@@ -802,11 +883,7 @@ fn sidebar_heading(
     count: usize,
     total: usize,
 ) -> Line<'static> {
-    let (name, color) = match group {
-        SidebarGroup::NeedsYou => (" NEEDS YOU", theme.waiting),
-        SidebarGroup::Working => (" WORKING", theme.working),
-        SidebarGroup::Quiet => (" QUIET", theme.muted),
-    };
+    let (name, color) = group_label(theme, group);
     let count = format!("{count} ");
     let pad = total.saturating_sub(name.len() + count.len());
     Line::from(format!("{name}{}{count}", " ".repeat(pad)))
@@ -928,6 +1005,63 @@ fn grouped_rows(app: &App, inner: Rect) -> Vec<(SidebarRow, Rect)> {
     }
     let order: Vec<PaneId> = groups.into_iter().flat_map(|(_, ids)| ids).collect();
     list_rows(app, &order, inner, 1, 0)
+}
+
+/// One line of the rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RailRow {
+    /// How many agents there are, over the flat list.
+    Total(usize),
+    /// How many agents are in the group listed below.
+    Heading(SidebarGroup, usize),
+    /// A group's count standing in for its agents, when they don't fit.
+    Summary(SidebarGroup, usize),
+    Pane(PaneId),
+}
+
+/// Where each rail row is drawn inside `inner`, in the sidebar's order: every
+/// agent if they all fit, otherwise one count per group. The one source for
+/// both drawing and hit-testing.
+fn rail_rows(app: &App, inner: Rect) -> Vec<(RailRow, Rect)> {
+    let fits = |rows: &[Option<RailRow>]| rows.len() <= usize::from(inner.height);
+    // `None` is a blank row.
+    let full = match app.sidebar_order {
+        SidebarOrder::Created => {
+            let order = app.sidebar_order();
+            let mut rows = Vec::new();
+            if !order.is_empty() {
+                rows.push(Some(RailRow::Total(order.len())));
+                rows.extend(order.into_iter().map(|id| Some(RailRow::Pane(id))));
+            }
+            Some(rows).filter(|r| fits(r))
+        }
+        // With a blank row between groups if there is room for it.
+        SidebarOrder::Attention => [true, false].into_iter().find_map(|blank| {
+            let mut rows = Vec::new();
+            for (group, ids) in app.sidebar_groups() {
+                if blank && !rows.is_empty() {
+                    rows.push(None);
+                }
+                rows.push(Some(RailRow::Heading(group, ids.len())));
+                rows.extend(ids.into_iter().map(|id| Some(RailRow::Pane(id))));
+            }
+            Some(rows).filter(|r| fits(r))
+        }),
+    };
+    let rows = full.unwrap_or_else(|| {
+        use SidebarGroup::{NeedsYou, Quiet, Working};
+        [NeedsYou, Working, Quiet]
+            .into_iter()
+            .filter_map(|group| {
+                let count = app.current_panes().filter(|p| p.group == group).count();
+                (count > 0).then_some(Some(RailRow::Summary(group, count)))
+            })
+            .collect()
+    });
+    (inner.y..inner.bottom())
+        .zip(rows)
+        .filter_map(|(y, row)| Some((row?, Rect::new(inner.x, y, inner.width, 1))))
+        .collect()
 }
 
 /// What leads an entry's lines: a full bar marks the focused agent; a thin one
@@ -2196,7 +2330,7 @@ fn overview_area(screen: Rect, n: usize) -> Rect {
 /// The cards of the overview, above the status line; `None` when they don't
 /// fit and the list is shown instead.
 fn overview_grid(app: &App, screen: Rect) -> Option<Grid> {
-    let status = layout(screen, app.show_sidebar, app.show_bar()).status;
+    let status = layout(screen, app.wide_sidebar, app.show_bar()).status;
     let area = Rect {
         height: status.y.saturating_sub(screen.y),
         ..screen
@@ -2214,7 +2348,7 @@ pub fn overview_cols(app: &App, screen: Rect) -> usize {
 fn draw_overview(f: &mut Frame, app: &App, selected: usize) {
     let order = app.overview_order();
     if let Some(grid) = overview_grid(app, f.area()) {
-        let status = layout(f.area(), app.show_sidebar, app.show_bar()).status;
+        let status = layout(f.area(), app.wide_sidebar, app.show_bar()).status;
         let above = Rect {
             height: status.y.saturating_sub(f.area().y),
             ..f.area()
@@ -2570,13 +2704,21 @@ mod tests {
     use crate::app::{PrPreview, Prefix};
 
     #[test]
-    fn layout_hides_sidebar_when_narrow() {
-        let wide = layout(Rect::new(0, 0, 120, 40), true, false);
-        assert!(wide.sidebar.is_some());
+    fn layout_slims_sidebar_when_narrow() {
+        let at = |width, wide| layout(Rect::new(0, 0, width, 40), wide, false);
+        let wide = at(120, true);
+        assert!(wide.sidebar.is_some() && wide.rail.is_none());
         assert_eq!(wide.term_size(), Size { rows: 38, cols: 90 });
-        let narrow = layout(Rect::new(0, 0, 50, 20), true, false);
-        assert!(narrow.sidebar.is_none());
-        assert_eq!(narrow.main.width, 50);
+        for areas in [at(120, false), at(50, true), at(50, false)] {
+            assert!(areas.sidebar.is_none());
+            assert_eq!(areas.rail.map(|r| r.width), Some(RAIL_WIDTH));
+            assert_eq!(areas.main.x, RAIL_WIDTH);
+        }
+        for wide in [true, false] {
+            let none = at(44, wide);
+            assert!(none.sidebar.is_none() && none.rail.is_none());
+            assert_eq!(none.main.width, 44);
+        }
     }
 
     #[test]
@@ -2890,7 +3032,7 @@ mod tests {
         app.open_split_pick(Dir::Right);
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let screen = Rect::new(0, 0, 120, 20);
-        let main = layout(screen, app.show_sidebar, app.show_bar()).main;
+        let main = layout(screen, app.wide_sidebar, app.show_bar()).main;
         let d = divider_areas(&app, main)[0];
         let ev = |kind, column| ratatui::crossterm::event::MouseEvent {
             kind,
@@ -4125,6 +4267,183 @@ mod tests {
         assert_eq!(hit(&app, screen, 3, 6), Some(Target::Sidebar(PaneId(1))));
         assert_eq!(hit(&app, screen, 3, 7), Some(Target::Sidebar(PaneId(2))));
         assert!(render(&app).contains("NEEDS YOU"));
+    }
+
+    /// The rail's rows and their `y` in `height` rows.
+    fn rail(app: &App, height: u16) -> Vec<(RailRow, u16)> {
+        rail_rows(app, Rect::new(0, 0, 4, height))
+            .into_iter()
+            .map(|(row, r)| (row, r.y))
+            .collect()
+    }
+
+    #[test]
+    fn rail_rows_group_with_blank_rows_first_to_go() {
+        use RailRow::{Heading, Pane, Summary};
+        use SidebarGroup::{NeedsYou, Quiet, Working};
+        let app = grouped();
+        let full = |blank: u16| {
+            vec![
+                (Heading(NeedsYou, 1), 0),
+                (Pane(PaneId(2)), 1),
+                (Heading(Working, 1), 2 + blank),
+                (Pane(PaneId(3)), 3 + blank),
+                (Heading(Quiet, 1), 4 + 2 * blank),
+                (Pane(PaneId(1)), 5 + 2 * blank),
+            ]
+        };
+        assert_eq!(rail(&app, 8), full(1));
+        assert_eq!(rail(&app, 7), full(0));
+        assert_eq!(rail(&app, 6), full(0));
+        let summary = vec![
+            (Summary(NeedsYou, 1), 0),
+            (Summary(Working, 1), 1),
+            (Summary(Quiet, 1), 2),
+        ];
+        assert_eq!(rail(&app, 5), summary);
+        assert_eq!(rail(&app, 2), summary[..2]);
+        assert_eq!(rail(&app, 0), []);
+    }
+
+    #[test]
+    fn rail_rows_list_in_creation_order_under_a_total() {
+        use RailRow::{Pane, Summary, Total};
+        use SidebarGroup::{NeedsYou, Quiet, Working};
+        let mut app = grouped();
+        app.sidebar_order = SidebarOrder::Created;
+        assert_eq!(
+            rail(&app, 4),
+            [
+                (Total(3), 0),
+                (Pane(PaneId(1)), 1),
+                (Pane(PaneId(2)), 2),
+                (Pane(PaneId(3)), 3),
+            ]
+        );
+        assert_eq!(
+            rail(&app, 3),
+            [
+                (Summary(NeedsYou, 1), 0),
+                (Summary(Working, 1), 1),
+                (Summary(Quiet, 1), 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn rail_rows_are_empty_without_agents() {
+        let mut app = many(0);
+        for order in [SidebarOrder::Created, SidebarOrder::Attention] {
+            app.sidebar_order = order;
+            assert_eq!(rail(&app, 10), []);
+        }
+    }
+
+    /// The app drawn 50 columns wide, so with the rail.
+    fn narrow(app: &App, height: u16) -> Terminal<TestBackend> {
+        assert_eq!(app.frame, 0, "the spinner is compared by its first frame");
+        let mut term = Terminal::new(TestBackend::new(50, height)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        term
+    }
+
+    /// The first `n` rows of the rail under its title row, border included.
+    fn rail_text(term: &Terminal<TestBackend>, n: u16) -> Vec<String> {
+        (1..=n)
+            .map(|y| row_text(term, y).chars().take(5).collect())
+            .collect()
+    }
+
+    #[test]
+    fn rail_draws_the_groups() {
+        let mut app = grouped();
+        app.frame = 0;
+        let term = narrow(&app, 12);
+        assert_eq!(
+            rail_text(&term, 8),
+            [
+                " 1  │",
+                " ●  │",
+                "    │",
+                " 1  │",
+                " ⠋  │",
+                "    │",
+                " 1  │",
+                "▌○  │",
+            ]
+        );
+    }
+
+    #[test]
+    fn rail_draws_the_flat_list_under_its_total() {
+        let mut app = grouped();
+        app.sidebar_order = SidebarOrder::Created;
+        app.frame = 0;
+        let term = narrow(&app, 12);
+        assert_eq!(rail_text(&term, 4), [" 3  │", "▌○  │", " ●  │", " ⠋  │"]);
+    }
+
+    #[test]
+    fn rail_draws_the_focused_mark_and_background() {
+        let mut app = grouped();
+        app.frame = 0;
+        let term = narrow(&app, 12);
+        let buf = term.backend().buffer();
+        let theme = app.theme();
+        assert_eq!(buf[(0, 8)].symbol(), "▌");
+        assert_eq!(buf[(0, 8)].fg, theme.accent);
+        for x in 0..4 {
+            assert_eq!(buf[(x, 8)].bg, theme.selection);
+            assert_eq!(buf[(x, 2)].bg, theme.base);
+        }
+    }
+
+    #[test]
+    fn rail_draws_a_summary_when_short() {
+        let mut app = grouped();
+        app.frame = 0;
+        let term = narrow(&app, 7);
+        assert_eq!(rail_text(&term, 3), [" ●1 │", " ⠋1 │", " ○1 │"]);
+        let theme = app.theme();
+        assert_eq!(term.backend().buffer()[(1, 1)].fg, theme.waiting);
+        assert_eq!(term.backend().buffer()[(1, 3)].fg, theme.muted);
+    }
+
+    #[test]
+    fn rail_hit_finds_agents() {
+        let app = grouped();
+        let screen = Rect::new(0, 0, 50, 12);
+        for (y, id) in [(2, 2), (5, 3), (8, 1)] {
+            for x in 0..4 {
+                assert_eq!(hit(&app, screen, x, y), Some(Target::Sidebar(PaneId(id))));
+            }
+        }
+        // The title row, the counts, a blank row and the border.
+        for (x, y) in [(0, 0), (1, 1), (1, 3), (1, 4), (4, 2)] {
+            assert_eq!(hit(&app, screen, x, y), None, "{x},{y}");
+        }
+    }
+
+    #[test]
+    fn rail_renames_in_a_dialog() {
+        let mut app = many(1);
+        command(&mut app, 'r');
+        assert!(!screen(&app, 110, 20).contains("rename agent"));
+        assert!(screen(&app, 50, 20).contains("rename agent"));
+    }
+
+    #[test]
+    fn rail_toggles_with_prefix_s() {
+        let mut app = many(1);
+        let border = |app: &App| {
+            let term = drawn(app);
+            row_text(&term, 1).chars().position(|c| c == '│')
+        };
+        assert_eq!(border(&app), Some(29));
+        command(&mut app, 's');
+        assert_eq!(border(&app), Some(4));
+        command(&mut app, 's');
+        assert_eq!(border(&app), Some(29));
     }
 
     /// Pane 2 waiting in a worktree, pane 3 working and pane 1, focused, idle.

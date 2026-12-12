@@ -1,3 +1,4 @@
+Status: done 2026-12-12
 # Slim sidebar
 **Goal:** The sidebar never disappears: prefix `s` and narrow terminals shrink it to a 5-column rail with the count and state of every agent in the workspace.
 **ADR:** new 0033; amends [0032](../../decisions/0032-grouped-sidebar.md)
