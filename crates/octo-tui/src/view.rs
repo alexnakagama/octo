@@ -22,9 +22,10 @@ use crate::app::{
 };
 use crate::cards::{self, Grid};
 use crate::commands::{Command, Entry, GROUPS, Group};
+use crate::diff;
 use crate::logo;
 use crate::palette::{PaletteLine, PaletteRow};
-use crate::review::{self, Comment, RowKind};
+use crate::review::{self, Comment};
 use crate::spawn::{Field, SpawnForm, suggest_name};
 use crate::split::{Dir, Divider, MIN_TILE};
 use crate::status;
@@ -1466,7 +1467,7 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
                 .unwrap_or_default();
             draw_file_panel(f, diff, drafts, &shared, theme, panel);
         }
-        draw_diff(f, diff, drafts, theme, area);
+        diff::draw(f, diff, drafts, theme, area);
         return;
     }
 
@@ -1635,79 +1636,6 @@ fn draw_file_panel(
             base
         };
         f.render_widget(Paragraph::new(Line::from(spans)).style(style), rect);
-    }
-}
-
-/// The patch behind a one-column gutter that marks commented lines.
-fn draw_diff(f: &mut Frame, diff: &DiffView, drafts: &[Comment], theme: &Theme, area: Rect) {
-    let base = Style::default().fg(theme.text).bg(theme.base);
-    if diff.lines.is_empty() {
-        f.render_widget(
-            Paragraph::new("no changes").style(base.fg(theme.muted)),
-            area,
-        );
-        return;
-    }
-    let lines: Vec<Line> = diff
-        .visible
-        .iter()
-        .skip(diff.offset)
-        .take(usize::from(area.height))
-        .filter_map(|&at| Some((at, diff.lines.get(at)?)))
-        .map(|(at, line)| {
-            let file = diff.parsed.rows.get(at).and_then(|r| r.file);
-            // The only row left of a viewed file is its header.
-            let folded = file
-                .filter(|&f| diff.viewed.get(f) == Some(&true))
-                .and_then(|f| diff.parsed.files.get(f));
-            // It stands for every comment in the file.
-            let marked = |c: &&Comment| match folded {
-                Some(_) => diff.parsed.rows.get(c.rows.0).and_then(|r| r.file) == file,
-                None => (c.rows.0..=c.rows.1).contains(&at),
-            };
-            let mut marks = drafts.iter().filter(marked).peekable();
-            let gutter = if marks.peek().is_none() {
-                Span::raw(" ")
-            } else if marks.any(|c| c.outdated) {
-                Span::styled("●", Style::default().fg(theme.warn))
-            } else {
-                Span::styled("●", Style::default().fg(theme.accent))
-            };
-            let Some(folded) = folded else {
-                // By kind, so that the `---` and `+++` headers aren't colored.
-                let style = match diff.parsed.rows.get(at).map(|r| r.kind) {
-                    Some(RowKind::Added) => Style::default().fg(theme.ok),
-                    Some(RowKind::Removed) => Style::default().fg(theme.error),
-                    Some(RowKind::Hunk) => Style::default().fg(theme.accent),
-                    _ => Style::default(),
-                };
-                return Line::from(vec![gutter, Span::styled(printable(line), style)]);
-            };
-            let muted = Style::default().fg(theme.muted);
-            Line::from(vec![
-                gutter,
-                Span::styled(format!("▸ ✓ {}  ", printable(&folded.path)), muted),
-                Span::styled(format!("+{}", folded.added), Style::default().fg(theme.ok)),
-                Span::raw(" "),
-                Span::styled(
-                    format!("−{}", folded.removed),
-                    Style::default().fg(theme.error),
-                ),
-            ])
-        })
-        .collect();
-    let shown = lines.len();
-    f.render_widget(Paragraph::new(lines).style(base), area);
-
-    // The cursor, or the whole range, across the full width.
-    let (first, last) = diff.selected_rows();
-    let rows = diff.visible.iter().skip(diff.offset).take(shown);
-    for (y, at) in (area.y..).zip(rows) {
-        if (first..=last).contains(at) {
-            let row = Rect::new(area.x, y, area.width, 1);
-            f.buffer_mut()
-                .set_style(row, Style::default().bg(theme.selection));
-        }
     }
 }
 
@@ -3776,7 +3704,8 @@ mod tests {
             truncated: true,
         });
         let text = render(&app);
-        assert!(text.contains("@@ -1 +1 @@"));
+        assert!(text.contains("⋯"));
+        assert!(!text.contains("@@"), "{text}");
         assert!(text.contains("-old"));
         assert!(text.contains("+    new"));
         assert!(text.contains("DIFF (truncated)"));
@@ -3812,14 +3741,16 @@ mod tests {
         }
         let cell =
             |term: &Terminal<TestBackend>, at: (u16, u16)| term.backend().buffer()[at].clone();
-        let header = find(&term, "--- a/a");
-        assert_eq!(cell(&term, header).fg, theme.text);
-        assert_eq!(cell(&term, find(&term, "+++ b/a")).fg, theme.text);
+        let hunk = find(&term, "⋯");
+        let drawn: String = (0..12).map(|y| row_text(&term, y)).collect();
+        for noise in ["diff --git", "--- a/a", "+++ b/a", "@@"] {
+            assert!(!drawn.contains(noise), "{drawn}");
+        }
         assert_eq!(cell(&term, find(&term, "-old")).fg, theme.error);
         assert_eq!(cell(&term, find(&term, "+new")).fg, theme.ok);
-        let first = find(&term, "diff --git");
+        let first = find(&term, "▾ a");
         assert_eq!(cell(&term, first).bg, theme.selection);
-        assert_ne!(cell(&term, header).bg, theme.selection);
+        assert_ne!(cell(&term, hunk).bg, theme.selection);
 
         // A comment on the two added lines.
         for code in [KeyCode::Char('G'), KeyCode::Char('k'), KeyCode::Char(' ')] {
@@ -3837,7 +3768,8 @@ mod tests {
         let term = buffer(&app);
         for added in ["+new", "+more"] {
             let (x, y) = find(&term, added);
-            let gutter = cell(&term, (x - 1, y));
+            // Left of the sign: the dot, the number and a space.
+            let gutter = cell(&term, (x - 5, y));
             assert_eq!((gutter.symbol(), gutter.fg), ("●", theme.accent));
         }
         let status = row_text(&term, 11);
@@ -3852,7 +3784,7 @@ mod tests {
         });
         press(&mut app, KeyCode::Char('g'));
         let term = buffer(&app);
-        let (x, y) = find(&term, "diff --git");
+        let (x, y) = find(&term, "▾ a");
         assert_eq!(cell(&term, (x - 1, y)).fg, theme.warn);
         assert!(row_text(&term, 11).contains("(outdated) why"));
     }
@@ -3904,7 +3836,7 @@ mod tests {
         assert_eq!(cell(find(&term, "−1").unwrap()).fg, theme.error);
         assert!(find(&term, "+more").is_none());
         // The next file follows, with the cursor on it.
-        let next = find(&term, "diff --git a/b b/b").expect("second file");
+        let next = find(&term, "▾ b  +1 −1").expect("second file");
         assert_eq!(next.1, y + 1);
         assert_eq!(cell(next).bg, theme.selection);
         assert_ne!(cell((x, y)).bg, theme.selection);
@@ -4037,11 +3969,11 @@ mod tests {
         assert_eq!(areas(60).0, None);
         assert_eq!(areas(200).0.map(|p| p.width), Some(36));
 
-        assert!(screen(&app, 140, 10).contains("+1 −0"));
+        assert!(screen(&app, 140, 10).contains("+1 −0│"));
         press(&mut app, KeyCode::Char('f'));
-        assert!(!screen(&app, 140, 10).contains("+1 −0"));
+        assert!(!screen(&app, 140, 10).contains("+1 −0│"));
         press(&mut app, KeyCode::Char('f'));
-        assert!(screen(&app, 140, 10).contains("+1 −0"));
+        assert!(screen(&app, 140, 10).contains("+1 −0│"));
 
         let one = diff_of_files(&["a"]);
         let diff = one.diff.as_ref().unwrap();
@@ -4066,7 +3998,7 @@ mod tests {
         assert_eq!(at(find("   a.rs")), Some(Target::DiffFile(0)));
         assert_eq!(at(find("   b.rs")), Some(Target::DiffFile(1)));
         assert_eq!(at(find("src/ ")), Some(Target::Diff));
-        let (divider, y) = find("│ diff --git");
+        let (divider, y) = find("│ ▾");
         assert_eq!(at((divider, y)), Some(Target::Diff));
         assert_eq!(at((divider + 1, y)), Some(Target::Diff));
     }

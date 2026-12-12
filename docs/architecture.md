@@ -32,7 +32,9 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0035](decisions/0035-status-line-and-logo.md) (status line and living logo),
 [0036](decisions/0036-scrollback-search.md) (scrollback search),
 [0037](decisions/0037-diff-file-panel.md) (diff file panel and viewed marks),
-[0038](decisions/0038-workspace-folder.md) (workspace folder).
+[0038](decisions/0038-workspace-folder.md) (workspace folder),
+[0039](decisions/0039-overlap-warnings.md) (overlap warnings),
+[0040](decisions/0040-diff-design.md) (diff view design and `octo` theme).
 
 ## Processes
 
@@ -69,7 +71,7 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 | `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state, git worktrees (diff, merge, update, discard, pull requests), the saved-panes file, workspaces | `src/engine.rs`, `src/pane.rs`, `src/worktree.rs`, `src/pr.rs`, `src/manifest.rs` |
 | `octo-server`   | Socket listener, one task per connection, resync, periodic tasks | `src/lib.rs` (`run`), `src/connection.rs` |
 | `octo-client`   | Connect + handshake, autostart, typed send/recv             | `src/lib.rs` |
-| `octo-tui`      | `App` state (pure), layout/drawing, diff view, key encoding, mirrors | `src/app.rs`, `src/view.rs`, `src/lib.rs` (`run`) |
+| `octo-tui`      | `App` state (pure), layout/drawing, diff view, key encoding, mirrors | `src/app.rs`, `src/view.rs`, `src/diff.rs`, `src/lib.rs` (`run`) |
 | `octo`          | CLI: attach, server, new, ls, send, wait, capture, diff, hook, kill-server | `src/main.rs`, `src/hook.rs` |
 
 ## Data flow
@@ -206,7 +208,9 @@ running until the state matches or the pane goes away
 - PR status is polled once a minute, unknown after a push until the next poll, and not
   saved. Logs come only from GitHub Actions, and cleanup doesn't fetch
   ([ADR 0028](decisions/0028-pr-tracking.md)).
-- The diff view is a snapshot; `R` fetches it again.
+- The diff view is a snapshot; `R` fetches it again. It has no syntax highlighting,
+  side-by-side view or wrapping: long lines are cut
+  ([ADR 0040](decisions/0040-diff-design.md)).
 - Unsent review comments and viewed marks are lost on detach
   ([ADR 0024](decisions/0024-review-comments.md),
   [ADR 0037](decisions/0037-diff-file-panel.md)).

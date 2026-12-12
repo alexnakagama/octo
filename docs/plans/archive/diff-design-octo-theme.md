@@ -1,3 +1,5 @@
+Status: done 2026-12-12
+
 # Designed diff view and `octo` theme
 **Goal:** Replace raw patch text in the review view with file bars, line numbers and tinted changes; add an opt-in `octo` theme.   **ADR:** builds on [0019](../../decisions/0019-themes.md), [0024](../../decisions/0024-review-comments.md), [0037](../../decisions/0037-diff-file-panel.md); new 0040 in the last task
 

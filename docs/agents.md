@@ -206,6 +206,11 @@ included. You can comment on lines and send every comment to the agent as one pr
 | `m`                                  | merge                                           |
 | `Esc` / `q`                          | drop the range or close / close                 |
 
+Each file starts with a bar with its path and added and removed lines, which also says
+if it is new, deleted or renamed. Lines are numbered as in the new file, removed ones
+as in the old one, and `⋯` starts a hunk. Changed lines are tinted, and the words that
+differ are bold; the `default` theme colors the text instead of tinting.
+
 With two or more changed files and at least 90 columns, a panel beside the diff lists
 them by directory, with their added and removed lines and comment counts. It
 highlights the file the cursor is in; click a file to jump to it.
@@ -457,7 +462,7 @@ command = ["aider"]
   to the file: comments and formatting are kept, and the file is created if missing.
   If saving fails, the status line says why and the theme lasts until you detach
   ([ADR 0020](decisions/0020-theme-picker.md)).
-- `theme` is one of `default`, `catppuccin-mocha`, `catppuccin-latte` (light),
+- `theme` is one of `default`, `octo`, `catppuccin-mocha`, `catppuccin-latte` (light),
   `tokyo-night` or `gruvbox-dark`. It colors octo's bars, sidebar, headers, menus
   and diff view, not what the agents print. All but `default` need a truecolor
   terminal; without one their colors are approximated or wrong.

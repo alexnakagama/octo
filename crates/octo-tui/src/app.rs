@@ -328,24 +328,38 @@ pub struct DiffView {
     pub anchor: Option<usize>,
     /// Whether each file is marked as viewed, which folds it to its header.
     pub viewed: Vec<bool>,
-    /// The rows of `lines` that aren't folded away, in order.
+    /// The rows of `lines` on show, in order: all but header noise and the
+    /// insides of folded files.
     pub visible: Vec<usize>,
 }
 
 impl DiffView {
     fn new(pane: PaneId, lines: Vec<String>, truncated: bool) -> DiffView {
         let parsed = review::parse(&lines);
-        DiffView {
+        let mut diff = DiffView {
             pane,
             viewed: vec![false; parsed.files.len()],
-            visible: (0..lines.len()).collect(),
+            visible: Vec::new(),
             parsed,
             lines,
             offset: 0,
             truncated,
             cursor: 0,
             anchor: None,
-        }
+        };
+        diff.visible = diff.shown_rows();
+        diff
+    }
+
+    /// The rows that are neither header noise nor folded away.
+    fn shown_rows(&self) -> Vec<usize> {
+        (0..self.lines.len())
+            .filter(|&row| {
+                let file = self.parsed.rows.get(row).and_then(|r| r.file);
+                self.parsed.hidden.get(row) != Some(&true)
+                    && (file.is_none_or(|f| self.viewed.get(f) != Some(&true)) || self.is_fold(row))
+            })
+            .collect()
     }
 
     /// Whether `row` is all that shows of a viewed file.
@@ -360,7 +374,7 @@ impl DiffView {
             })
     }
 
-    /// Where `row` is in `visible`; a folded row counts as its file's header.
+    /// Where `row` is in `visible`; a row left out counts as the one before it.
     fn visible_index(&self, row: usize) -> usize {
         self.visible
             .partition_point(|&v| v <= row)
@@ -376,12 +390,7 @@ impl DiffView {
     fn set_viewed(&mut self, viewed: Vec<bool>, page: usize) {
         let top = self.visible_row(self.offset);
         self.viewed = viewed;
-        self.visible = (0..self.lines.len())
-            .filter(|&row| {
-                let file = self.parsed.rows.get(row).and_then(|r| r.file);
-                file.is_none_or(|f| self.viewed.get(f) != Some(&true)) || self.is_fold(row)
-            })
-            .collect();
+        self.visible = self.shown_rows();
         let shown = |row: usize| self.visible.binary_search(&row).is_ok();
         if self.anchor.is_some_and(|a| !shown(a) || self.is_fold(a)) {
             self.anchor = None;
@@ -6202,6 +6211,43 @@ mod tests {
         diff.move_by(-2, 3);
         diff.scroll_to(4, 3);
         assert_eq!((diff.cursor, diff.offset), (0, 0));
+    }
+
+    #[test]
+    fn diff_cursor_never_lands_on_a_hidden_row() {
+        const PATCH: &str = "diff --git a/a b/a\nindex 1..2 100644\n--- a/a\n+++ b/a\n\
+                             @@ -1 +1 @@\n-a\n+b\n\
+                             diff --git a/b b/c\nsimilarity index 100%\n\
+                             rename from b\nrename to c";
+        let mut a = with_worktree();
+        command(&mut a, 'v');
+        a.on_server(diff_of(PATCH));
+        let cursor = |a: &App| a.diff.as_ref().map(|d| d.cursor);
+        assert_eq!(a.diff.as_ref().unwrap().visible, [0, 4, 5, 6, 7]);
+
+        for (c, row) in [('j', 4), ('k', 0), ('G', 7), ('j', 7), ('g', 0)] {
+            a.on_key(press(KeyCode::Char(c)));
+            assert_eq!(cursor(&a), Some(row), "{c}");
+        }
+        for kind in [MouseEventKind::ScrollDown, MouseEventKind::ScrollUp] {
+            a.on_mouse(wheel(kind), Some(Target::Diff));
+            let diff = a.diff.as_ref().unwrap();
+            assert!(diff.visible.contains(&diff.cursor), "{}", diff.cursor);
+        }
+        // A range from the file's header holds nothing but the header.
+        a.on_key(press(KeyCode::Char('g')));
+        a.on_key(press(KeyCode::Char(' ')));
+        a.on_key(press(KeyCode::Char('j')));
+        assert_eq!(cursor(&a), Some(0));
+        a.on_key(press(KeyCode::Esc));
+
+        // A newer diff that has a hidden row where the cursor was.
+        a.on_key(press(KeyCode::Char('j')));
+        a.on_server(diff_of(
+            "diff --git a/a b/a\nnew file mode 100644\nindex 0..1\n--- /dev/null\n\
+             +++ b/a\n@@ -0,0 +1 @@\n+a",
+        ));
+        assert_eq!(cursor(&a), Some(0));
     }
 
     fn view_state(a: &App) -> (usize, Vec<bool>) {

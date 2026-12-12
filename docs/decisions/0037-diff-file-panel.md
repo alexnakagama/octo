@@ -4,6 +4,7 @@ Status: Accepted
 Date: 2026-12-12
 
 Extends [ADR 0024](0024-review-comments.md) (review comments).
+Amended by: [ADR 0040](0040-diff-design.md) (header rows are hidden and file headers are drawn as bars).
 
 ## Context
 

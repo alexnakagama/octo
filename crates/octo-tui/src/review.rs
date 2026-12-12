@@ -1,6 +1,8 @@
 //! What the diff view knows about a patch: which file and line each row is.
 
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 
 use octo_protocol::{PrFeedback, PullRequest};
 use ratatui::text::Span;
@@ -34,12 +36,22 @@ pub struct Row {
     pub kind: RowKind,
 }
 
+/// What happened to a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileChange {
+    Modified,
+    Added,
+    Deleted,
+    Renamed { from: String },
+}
+
 /// One file of the patch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffFile {
     pub path: String,
     /// The row of its `diff --git` line.
     pub first_row: usize,
+    pub change: FileChange,
     /// Lines added.
     pub added: u32,
     /// Lines removed.
@@ -53,6 +65,13 @@ pub struct Parsed {
     pub files: Vec<DiffFile>,
     /// One per line of the patch.
     pub rows: Vec<Row>,
+    /// One per row: header lines that say nothing the file's bar doesn't.
+    pub hidden: Vec<bool>,
+    /// Digits of the largest line number, at least 3.
+    pub number_width: usize,
+    /// The bytes of a removed or added row that differ from the row it is
+    /// paired with. The sign isn't included.
+    pub words: HashMap<usize, Range<usize>>,
 }
 
 /// The hunk being read: the next line numbers and the lines still to come.
@@ -178,27 +197,35 @@ pub fn parse(lines: &[String]) -> Parsed {
     let mut parsed = Parsed::default();
     let mut file = None;
     let mut hunk = Hunk::default();
+    // Between a `diff --git` line and the file's first hunk.
+    let mut in_header = false;
     for (at, line) in lines.iter().enumerate() {
         if let Some(row) = hunk.take(line, file) {
             parsed.rows.push(row);
+            parsed.hidden.push(false);
             continue;
         }
         hunk = Hunk::default();
         let mut kind = RowKind::Meta;
+        let mut hidden = false;
         if let Some(names) = line.strip_prefix("diff --git ") {
             file = Some(parsed.files.len());
+            in_header = true;
             parsed.files.push(DiffFile {
                 path: header_path(names),
                 first_row: at,
+                change: FileChange::Modified,
                 added: 0,
                 removed: 0,
                 fingerprint: 0,
             });
         } else if line.starts_with("untracked: ") {
             file = None;
+            in_header = false;
         } else if let Some(next) = Hunk::parse(line) {
             hunk = next;
             kind = RowKind::Hunk;
+            in_header = false;
         } else if let Some(current) = file.and_then(|i: usize| parsed.files.get_mut(i)) {
             // A deleted file only has its old path.
             let path = match (line.strip_prefix("--- "), line.strip_prefix("+++ ")) {
@@ -209,6 +236,9 @@ pub fn parse(lines: &[String]) -> Parsed {
             if let Some(path) = path {
                 current.path = path;
             }
+            if in_header {
+                hidden = read_header(line, &mut current.change);
+            }
         }
         parsed.rows.push(Row {
             file,
@@ -216,9 +246,123 @@ pub fn parse(lines: &[String]) -> Parsed {
             new: None,
             kind,
         });
+        parsed.hidden.push(hidden);
     }
     summarize(&mut parsed, lines);
+    parsed.number_width = number_width(&parsed.rows);
+    parsed.words = words(&parsed.rows, lines);
     parsed
+}
+
+/// Takes what a line of a file's header says about the change. `true` if the
+/// line can be left out of the view.
+fn read_header(line: &str, change: &mut FileChange) -> bool {
+    if line.starts_with("new file mode ") {
+        *change = FileChange::Added;
+    } else if line.starts_with("deleted file mode ") {
+        *change = FileChange::Deleted;
+    } else if let Some(from) = line.strip_prefix("rename from ") {
+        *change = FileChange::Renamed {
+            from: unquote(from),
+        };
+    } else {
+        return [
+            "index ",
+            "--- ",
+            "+++ ",
+            "similarity index ",
+            "dissimilarity index ",
+            "rename to ",
+        ]
+        .iter()
+        .any(|start| line.starts_with(start));
+    }
+    true
+}
+
+fn number_width(rows: &[Row]) -> usize {
+    let largest = rows.iter().filter_map(|r| r.old.max(r.new)).max();
+    let digits = largest.and_then(u32::checked_ilog10).map_or(1, |d| d + 1);
+    (digits as usize).max(3)
+}
+
+/// Pairs each run of removed rows with the added rows after it, by position, and
+/// finds what differs in each pair.
+fn words(rows: &[Row], lines: &[String]) -> HashMap<usize, Range<usize>> {
+    let mut words = HashMap::new();
+    let (mut removed, mut added) = (Vec::new(), Vec::new());
+    let mut pair = |removed: &mut Vec<usize>, added: &mut Vec<usize>| {
+        for (&old, &new) in removed.iter().zip(added.iter()) {
+            let code = |row: usize| lines.get(row).and_then(|l| l.get(1..));
+            let Some((a, b)) = code(old)
+                .zip(code(new))
+                .and_then(|(a, b)| changed_words(a, b))
+            else {
+                continue;
+            };
+            for (row, range) in [(old, a), (new, b)] {
+                if !range.is_empty() {
+                    words.insert(row, range.start + 1..range.end + 1);
+                }
+            }
+        }
+        removed.clear();
+        added.clear();
+    };
+    for (at, (row, line)) in rows.iter().zip(lines).enumerate() {
+        match row.kind {
+            RowKind::Removed => {
+                if !added.is_empty() {
+                    pair(&mut removed, &mut added);
+                }
+                removed.push(at);
+            }
+            RowKind::Added => added.push(at),
+            // `\ No newline at end of file` sits between the two sides.
+            RowKind::Meta if line.starts_with('\\') => {}
+            _ => pair(&mut removed, &mut added),
+        }
+    }
+    pair(&mut removed, &mut added);
+    words
+}
+
+/// What is left of two lines after their common start and end, widened to whole
+/// words. `None` if they have too little in common to be worth marking.
+fn changed_words(old: &str, new: &str) -> Option<(Range<usize>, Range<usize>)> {
+    let is_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+
+    let mut start: usize = old
+        .chars()
+        .zip(new.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    // Back out of a word that the change cuts in two.
+    while let Some(c) = old[..start].chars().next_back()
+        && is_word(Some(c))
+        && (is_word(old[start..].chars().next()) || is_word(new[start..].chars().next()))
+    {
+        start -= c.len_utf8();
+    }
+
+    let mut end: usize = old[start..]
+        .chars()
+        .rev()
+        .zip(new[start..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    while let Some(c) = old[old.len() - end..].chars().next()
+        && is_word(Some(c))
+        && (is_word(old[..old.len() - end].chars().next_back())
+            || is_word(new[..new.len() - end].chars().next_back()))
+    {
+        end -= c.len_utf8();
+    }
+
+    ((start + end) * 3 >= old.len().max(new.len()))
+        .then(|| (start..old.len() - end, start..new.len() - end))
 }
 
 /// Fills in the line counts and fingerprint of each file.
@@ -644,6 +788,126 @@ untracked: other";
         let parsed = parse(&lines(PATCH));
         let counts: Vec<(u32, u32)> = parsed.files.iter().map(|f| (f.added, f.removed)).collect();
         assert_eq!(counts, [(1, 1), (0, 1), (0, 0), (0, 0)]);
+    }
+
+    const CHANGES: &str = "\
+diff --git a/new b/new
+new file mode 100644
+index 0000000..111
+--- /dev/null
++++ b/new
+@@ -0,0 +1 @@
++hello
+diff --git a/gone b/gone
+deleted file mode 100644
+index 111..000
+--- a/gone
++++ /dev/null
+@@ -1 +0,0 @@
+-bye
+diff --git a/old b/moved
+similarity index 90%
+rename from old
+rename to moved
+diff --git a/run b/run
+old mode 100644
+new mode 100755
+untracked: index 1";
+
+    #[test]
+    fn review_parses_what_happened_to_each_file() {
+        let parsed = parse(&lines(CHANGES));
+        let changes: Vec<&FileChange> = parsed.files.iter().map(|f| &f.change).collect();
+        let renamed = FileChange::Renamed { from: "old".into() };
+        assert_eq!(
+            changes,
+            [
+                &FileChange::Added,
+                &FileChange::Deleted,
+                &renamed,
+                &FileChange::Modified,
+            ]
+        );
+    }
+
+    #[test]
+    fn review_hides_only_header_noise() {
+        let lines = lines(CHANGES);
+        let parsed = parse(&lines);
+        assert_eq!(parsed.hidden.len(), lines.len());
+        let shown: Vec<&str> = lines
+            .iter()
+            .zip(&parsed.hidden)
+            .filter(|(_, hidden)| !**hidden)
+            .map(|(line, _)| line.as_str())
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "diff --git a/new b/new",
+                "@@ -0,0 +1 @@",
+                "+hello",
+                "diff --git a/gone b/gone",
+                "@@ -1 +0,0 @@",
+                "-bye",
+                "diff --git a/old b/moved",
+                "diff --git a/run b/run",
+                "old mode 100644",
+                "new mode 100755",
+                "untracked: index 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn review_number_width_fits_the_largest_number() {
+        assert_eq!(parse(&lines(EDIT)).number_width, 3);
+        let far = EDIT.replace("@@ -1,2 +1,2 @@", "@@ -9999,2 +1,2 @@");
+        assert_eq!(parse(&lines(&far)).number_width, 5);
+    }
+
+    fn changed<'a>(old: &'a str, new: &'a str) -> Option<(&'a str, &'a str)> {
+        changed_words(old, new).map(|(a, b)| (&old[a], &new[b]))
+    }
+
+    #[test]
+    fn review_changed_words_are_whole() {
+        assert_eq!(
+            changed("let a = bar;", "let a = baz;"),
+            Some(("bar", "baz"))
+        );
+        assert_eq!(
+            changed("call(foo)", "call(foobar)"),
+            Some(("foo", "foobar"))
+        );
+        assert_eq!(changed("call(foo)", "call(myfoo)"), Some(("foo", "myfoo")));
+        assert_eq!(changed("a; b", "a, b"), Some((";", ",")));
+        assert_eq!(changed("x = 1", "x = 1"), Some(("", "")));
+        assert_eq!(
+            changed("año = vieja", "año = viejó"),
+            Some(("vieja", "viejó"))
+        );
+        assert_eq!(
+            changed("修正する value", "修正した value"),
+            Some(("修正する", "修正した"))
+        );
+        assert_eq!(changed("one two", "uno dos tres"), None);
+    }
+
+    #[test]
+    fn review_pairs_removed_and_added_rows_by_position() {
+        let patch = lines(
+            "@@ -1,3 +1,2 @@\n-let a = 1;\n-let b = 2;\n-let c = 3;\n\
+             \\ No newline at end of file\n+let a = 10;\n+let b = 2;",
+        );
+        let words = parse(&patch).words;
+        let mut found: Vec<(usize, &str)> = words
+            .iter()
+            .map(|(&row, range)| (row, &patch[row][range.clone()]))
+            .collect();
+        found.sort_unstable();
+        // The equal pair has nothing to mark and the third row has no partner.
+        assert_eq!(found, [(1, "1"), (5, "10")]);
     }
 
     fn fingerprint(text: &str) -> u64 {

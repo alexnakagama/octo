@@ -63,11 +63,16 @@ impl Default for Theme {
 /// Coral to violet, for themes whose colors can't be blended.
 const LOGO_RAMP: [u8; 7] = [209, 210, 211, 212, 177, 141, 135];
 
+/// How far a changed row and its changed words are tinted from `base`.
+pub const ROW_TINT: f32 = 0.12;
+pub const WORD_TINT: f32 = 0.25;
+
 type Preset = (&'static str, fn() -> Theme);
 
 /// Every theme by the name used to pick it.
-const PRESETS: [Preset; 5] = [
+const PRESETS: [Preset; 6] = [
     ("default", Theme::default),
+    ("octo", Theme::octo),
     ("catppuccin-mocha", Theme::catppuccin_mocha),
     ("catppuccin-latte", Theme::catppuccin_latte),
     ("tokyo-night", Theme::tokyo_night),
@@ -109,6 +114,17 @@ impl Theme {
         }
     }
 
+    /// `base` blended a fraction `amount` of the way toward `color`, or
+    /// `None` when either can't be blended.
+    pub fn tint(&self, color: Color, amount: f32) -> Option<Color> {
+        match (self.base, color) {
+            (Color::Rgb(br, bg, bb), Color::Rgb(r, g, b)) => {
+                Some(lerp((br, bg, bb), (r, g, b), amount))
+            }
+            _ => None,
+        }
+    }
+
     /// The preset called `name`.
     pub fn parse(name: &str) -> Result<Theme, String> {
         match PRESETS.iter().find(|(n, _)| *n == name) {
@@ -120,6 +136,29 @@ impl Theme {
                     names.join(", ")
                 ))
             }
+        }
+    }
+
+    fn octo() -> Theme {
+        Theme {
+            base: rgb(0x0d1428),
+            text: rgb(0xd6def5),
+            muted: rgb(0x7682a8),
+            tab: rgb(0xa3aed0),
+            border: rgb(0x2a3660),
+            accent: rgb(0xb79cff),
+            on_accent: rgb(0x080d1c),
+            status_bg: rgb(0x080d1c),
+            surface: rgb(0x111a33),
+            selection: rgb(0x22305a),
+            surface_focused: rgb(0x2c3b6b),
+            starting: rgb(0x6cb6ff),
+            working: rgb(0x5fd4c4),
+            waiting: rgb(0xff8f70),
+            idle: rgb(0x5f6b91),
+            ok: rgb(0x7fd99a),
+            error: rgb(0xf2557a),
+            warn: rgb(0xffc857),
         }
     }
 
@@ -275,6 +314,47 @@ mod tests {
         assert_eq!(theme.logo_color(-1.0), Color::Indexed(209));
         assert_eq!(theme.logo_color(0.5), Color::Indexed(212));
         assert_eq!(theme.logo_color(2.0), Color::Indexed(135));
+    }
+
+    /// WCAG contrast ratio of two RGB colors.
+    fn contrast(a: Color, b: Color) -> f32 {
+        let luminance = |color| {
+            let Color::Rgb(r, g, b) = color else {
+                panic!("not RGB: {color:?}");
+            };
+            let linear = |c: u8| {
+                let c = f32::from(c) / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        };
+        let (a, b): (f32, f32) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_is_readable_on_tints() {
+        for (name, preset) in PRESETS.iter().filter(|(n, _)| *n != "default") {
+            let theme = preset();
+            for color in [theme.ok, theme.error] {
+                for amount in [ROW_TINT, WORD_TINT] {
+                    let tint = theme.tint(color, amount).expect(name);
+                    let ratio = contrast(theme.text, tint);
+                    assert!(ratio >= 4.5, "{name}: {ratio} at {amount}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn default_theme_has_no_tints() {
+        let theme = Theme::default();
+        assert_eq!(theme.tint(theme.ok, ROW_TINT), None);
+        assert_eq!(theme.tint(theme.error, WORD_TINT), None);
     }
 
     #[test]

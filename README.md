@@ -75,7 +75,7 @@ so they don't overwrite each other's files.
 **Terminal comforts**
 
 - Mouse support, scrollback search and copy over SSH (OSC 52).
-- Command palette and five themes.
+- Command palette and six themes.
 - A scriptable CLI: `new`, `send`, `wait`, `capture`, `diff`, `ls --json`.
 
 ## Install
@@ -229,8 +229,8 @@ Optional, in `~/.config/octo/config.toml` (or under `$XDG_CONFIG_HOME`):
 
 ```toml
 prefix = "C-a"                # C-<char> or C-Space (default: C-b)
-theme = "tokyo-night"         # default, catppuccin-mocha, catppuccin-latte,
-                              # tokyo-night or gruvbox-dark
+theme = "tokyo-night"         # default, octo, catppuccin-mocha,
+                              # catppuccin-latte, tokyo-night or gruvbox-dark
 sidebar_order = "attention"   # or "created"
 mouse = true
 agent_hooks = true            # inject Claude Code hooks

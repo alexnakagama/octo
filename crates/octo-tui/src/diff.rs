@@ -1,0 +1,333 @@
+//! Draws the patch of the diff view: a bar per file, line numbers and the code.
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph};
+
+use crate::app::DiffView;
+use crate::review::{Comment, DiffFile, FileChange, RowKind};
+use crate::theme::{ROW_TINT, Theme, WORD_TINT};
+use crate::view::{printable, truncate_start, width};
+
+/// The patch behind a one-column gutter that marks commented lines.
+pub fn draw(f: &mut Frame, diff: &DiffView, drafts: &[Comment], theme: &Theme, area: Rect) {
+    let base = Style::default().fg(theme.text).bg(theme.base);
+    if diff.lines.is_empty() {
+        f.render_widget(
+            Paragraph::new("no changes").style(base.fg(theme.muted)),
+            area,
+        );
+        return;
+    }
+    let shown: Vec<usize> = diff
+        .visible
+        .iter()
+        .copied()
+        .skip(diff.offset)
+        .take(usize::from(area.height))
+        .collect();
+    // What follows the gutter.
+    let room = usize::from(area.width).saturating_sub(1);
+    let across = |y| Rect::new(area.x, y, area.width, 1);
+    f.render_widget(Block::new().style(base), area);
+    for (y, &at) in (area.y..).zip(&shown) {
+        let info = diff.parsed.rows.get(at);
+        let file = info.and_then(|r| r.file);
+        let header = file
+            .and_then(|f| diff.parsed.files.get(f))
+            .filter(|f| f.first_row == at);
+        // The only row left of a viewed file is its header.
+        let folded = file.is_some_and(|f| diff.viewed.get(f) == Some(&true));
+        let mut spans = vec![gutter(diff, drafts, theme, at, folded)];
+        let bg = if let Some(header) = header {
+            spans.extend(bar(header, folded, theme, room));
+            theme.surface
+        } else {
+            let line = diff.lines.get(at).map_or("", String::as_str);
+            spans.extend(row(diff, at, line, theme));
+            let tint = changed_color(info.map(|r| r.kind), theme)
+                .and_then(|color| theme.tint(color, ROW_TINT));
+            tint.unwrap_or(theme.base)
+        };
+        // A row at a time, so that its background reaches the right edge.
+        let line = Paragraph::new(Line::from(spans)).style(base.bg(bg));
+        f.render_widget(line, across(y));
+    }
+    // The cursor, or the whole range, across the full width.
+    let (first, last) = diff.selected_rows();
+    for (y, at) in (area.y..).zip(&shown) {
+        if (first..=last).contains(at) {
+            f.buffer_mut()
+                .set_style(across(y), Style::default().bg(theme.selection));
+        }
+    }
+}
+
+/// The dot of a commented row. A folded header stands for every comment in its
+/// file.
+fn gutter(
+    diff: &DiffView,
+    drafts: &[Comment],
+    theme: &Theme,
+    at: usize,
+    folded: bool,
+) -> Span<'static> {
+    let file = |row: usize| diff.parsed.rows.get(row).and_then(|r| r.file);
+    let marked = |c: &&Comment| {
+        if folded {
+            file(c.rows.0) == file(at)
+        } else {
+            (c.rows.0..=c.rows.1).contains(&at)
+        }
+    };
+    let mut marks = drafts.iter().filter(marked).peekable();
+    if marks.peek().is_none() {
+        Span::raw(" ")
+    } else if marks.any(|c| c.outdated) {
+        Span::styled("●", Style::default().fg(theme.warn))
+    } else {
+        Span::styled("●", Style::default().fg(theme.accent))
+    }
+}
+
+/// A file's header: its path, what happened to it and the line counts, which
+/// are kept whole when the path doesn't fit.
+fn bar(file: &DiffFile, folded: bool, theme: &Theme, room: usize) -> Vec<Span<'static>> {
+    let muted = Style::default().fg(theme.muted);
+    let (head, name) = if folded {
+        ("▸ ✓ ", muted)
+    } else {
+        ("▾ ", Style::default())
+    };
+    let added = format!("+{}", file.added);
+    let removed = format!("−{}", file.removed);
+    let taken = width(head) + 2 + width(&added) + 1 + width(&removed);
+    let left = room.saturating_sub(taken);
+    let note = match &file.change {
+        FileChange::Modified => String::new(),
+        FileChange::Added => "  new".to_owned(),
+        FileChange::Deleted => "  deleted".to_owned(),
+        FileChange::Renamed { from } => {
+            const FROM: &str = "  from ";
+            // The old path gets at most half, or what the new one leaves.
+            let spare = left.saturating_sub(width(&printable(&file.path)));
+            let budget = spare.max(left / 2).saturating_sub(width(FROM));
+            format!("{FROM}{}", truncate_start(&printable(from), budget))
+        }
+    };
+    let path = truncate_start(&printable(&file.path), left.saturating_sub(width(&note)));
+    vec![
+        Span::styled(head, name),
+        Span::styled(path, name),
+        Span::styled(note, muted),
+        Span::raw("  "),
+        Span::styled(added, Style::default().fg(theme.ok)),
+        Span::raw(" "),
+        Span::styled(removed, Style::default().fg(theme.error)),
+    ]
+}
+
+/// The color of an added or removed row.
+fn changed_color(kind: Option<RowKind>, theme: &Theme) -> Option<Color> {
+    match kind {
+        Some(RowKind::Added) => Some(theme.ok),
+        Some(RowKind::Removed) => Some(theme.error),
+        _ => None,
+    }
+}
+
+/// Any other row: the number column, then the sign and the code.
+fn row(diff: &DiffView, at: usize, line: &str, theme: &Theme) -> Vec<Span<'static>> {
+    let info = diff.parsed.rows.get(at);
+    let kind = info.map(|r| r.kind);
+    let number = info.and_then(|r| r.new.or(r.old));
+    let number = number.map(|n| n.to_string()).unwrap_or_default();
+    let number = format!("{number:>width$} ", width = diff.parsed.number_width);
+    if kind == Some(RowKind::Hunk) {
+        // The numbers say what `@@ -a,b +c,d @@` did; keep what follows it.
+        let section = line
+            .strip_prefix("@@ ")
+            .and_then(|rest| rest.split_once("@@"))
+            .map_or("", |(_, section)| section.trim());
+        let text = format!("{number}⋯ {}", printable(section));
+        return vec![Span::styled(text, Style::default().fg(theme.muted))];
+    }
+    let Some(color) = changed_color(kind, theme) else {
+        return vec![Span::raw(number), Span::raw(printable(line))];
+    };
+    let mark = Style::default().fg(color);
+    let word_bg = theme.tint(color, WORD_TINT);
+    // On a tint the code reads as any other; without one, color marks the row.
+    let code = if word_bg.is_some() {
+        Style::default()
+    } else {
+        mark
+    };
+    // The sign is one byte.
+    let (sign, rest) = line.split_at_checked(1).unwrap_or((line, ""));
+    let mut spans = vec![
+        Span::styled(number, mark),
+        Span::styled(printable(sign), mark),
+    ];
+    let split = diff.parsed.words.get(&at).and_then(|words| {
+        let start = words.start.checked_sub(1)?;
+        let end = words.end.checked_sub(1)?;
+        Some((rest.get(..start)?, rest.get(start..end)?, rest.get(end..)?))
+    });
+    let Some((before, word, after)) = split else {
+        spans.push(Span::styled(printable(rest), code));
+        return spans;
+    };
+    let mut marked = code.add_modifier(Modifier::BOLD);
+    if let Some(bg) = word_bg {
+        marked = marked.bg(bg);
+    }
+    spans.push(Span::styled(printable(before), code));
+    spans.push(Span::styled(printable(word), marked));
+    spans.push(Span::styled(printable(after), code));
+    spans
+}
+
+#[cfg(test)]
+mod tests {
+    use octo_protocol::PaneId;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::review;
+
+    fn view(patch: &str) -> DiffView {
+        let lines: Vec<String> = patch.lines().map(str::to_owned).collect();
+        let parsed = review::parse(&lines);
+        DiffView {
+            pane: PaneId(1),
+            offset: 0,
+            truncated: false,
+            cursor: 0,
+            anchor: None,
+            viewed: vec![false; parsed.files.len()],
+            visible: (0..lines.len()).filter(|&i| !parsed.hidden[i]).collect(),
+            parsed,
+            lines,
+        }
+    }
+
+    /// The rows drawn, without trailing blanks.
+    fn drawn(diff: &DiffView, columns: u16) -> Vec<String> {
+        let height = diff.visible.len() as u16;
+        let mut term = Terminal::new(TestBackend::new(columns, height)).unwrap();
+        let theme = Theme::default();
+        term.draw(|f| draw(f, diff, &[], &theme, f.area())).unwrap();
+        let buffer = term.backend().buffer();
+        (0..height)
+            .map(|y| {
+                let row: String = (0..columns).map(|x| buffer[(x, y)].symbol()).collect();
+                row.trim_end().to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn numbers_each_row_and_shortens_hunk_headers() {
+        let diff = view(
+            "diff --git a/a b/a\nindex 1..2 100644\n--- a/a\n+++ b/a\n\
+             @@ -9,2 +99,2 @@ fn main() {\n \tsame\n-old\x1b\n+new\n\
+             \\ No newline at end of file\n@@ -200 +300 @@\n-x\n+y\n\
+             untracked: notes",
+        );
+        assert_eq!(
+            drawn(&diff, 40),
+            [
+                " ▾ a  +2 −2",
+                "     ⋯ fn main() {",
+                "  99      same",
+                "  10 -old",
+                " 100 +new",
+                "     \\ No newline at end of file",
+                "     ⋯",
+                " 200 -x",
+                " 300 +y",
+                "     untracked: notes",
+            ]
+        );
+    }
+
+    #[test]
+    fn file_bars_say_what_happened() {
+        let diff = view(
+            "diff --git a/n b/n\nnew file mode 100644\n@@ -0,0 +1 @@\n+a\n\
+             diff --git a/d b/d\ndeleted file mode 100644\n@@ -1 +0,0 @@\n-a\n\
+             diff --git a/from b/to\nsimilarity index 100%\nrename from from\nrename to to",
+        );
+        let rows = drawn(&diff, 40);
+        let bars: Vec<&str> = rows.iter().filter_map(|r| r.strip_prefix(" ▾ ")).collect();
+        assert_eq!(
+            bars,
+            ["n  new  +1 −0", "d  deleted  +0 −1", "to  from from  +0 −0"]
+        );
+    }
+
+    #[test]
+    fn tints_changed_rows_and_words() {
+        // A tab and wide characters come before the changed word.
+        let diff = view("@@ -1 +1 @@\n-\t修 = old;\n+\t修 = new;");
+        for theme in [Theme::parse("octo").unwrap(), Theme::default()] {
+            let mut term = Terminal::new(TestBackend::new(30, 3)).unwrap();
+            let mut draw_with = |diff: &DiffView| {
+                term.draw(|f| draw(f, diff, &[], &theme, f.area())).unwrap();
+                term.backend().buffer().clone()
+            };
+            let buffer = draw_with(&diff);
+            for (y, color) in [(1, theme.error), (2, theme.ok)] {
+                let row = theme.tint(color, ROW_TINT).unwrap_or(theme.base);
+                let word = theme.tint(color, WORD_TINT).unwrap_or(theme.base);
+                let code = if theme.tint(color, ROW_TINT).is_some() {
+                    theme.text
+                } else {
+                    color
+                };
+                let at = |x: u16| {
+                    let cell = &buffer[(x, y)];
+                    let bold = cell.modifier.contains(Modifier::BOLD);
+                    (cell.symbol(), cell.fg, cell.bg, bold)
+                };
+                // Gutter, number and sign, then the tab and the wide character.
+                assert_eq!(at(3), ("1", color, row, false));
+                assert_eq!(at(5).1, color);
+                assert_eq!(at(10), ("修", code, row, false));
+                assert_eq!(at(29), (" ", theme.text, row, false));
+                // Only the changed word is marked, where it lands on screen.
+                let marked: Vec<u16> = (0..30).filter(|&x| at(x).3).collect();
+                assert_eq!(marked, [15, 16, 17]);
+                assert_eq!(at(15), (if y == 1 { "o" } else { "n" }, code, word, true));
+            }
+
+            let mut selected = diff.clone();
+            selected.cursor = 2;
+            let buffer = draw_with(&selected);
+            // Cell 11 is the second half of the wide character, never redrawn.
+            let mut columns = (0..30).filter(|&x| x != 11);
+            assert!(columns.all(|x| buffer[(x, 2)].bg == theme.selection));
+        }
+    }
+
+    #[test]
+    fn line_counts_win_over_long_paths() {
+        let long = "some/very/long/directory/name/file.rs";
+        let diff = view(&format!(
+            "diff --git a/{long} b/{long}\n@@ -1 +1 @@\n-a\n+b"
+        ));
+        assert_eq!(drawn(&diff, 24)[0], " ▾ …/name/file.rs  +1 −1");
+
+        let renamed = view(&format!(
+            "diff --git a/{long} b/new/{long}\nrename from {long}\nrename to new/{long}"
+        ));
+        let row = &drawn(&renamed, 40)[0];
+        assert!(row.ends_with("file.rs  +0 −0"), "{row}");
+        assert!(row.contains("  from …"), "{row}");
+        assert!(width(row) <= 40, "{row}");
+    }
+}

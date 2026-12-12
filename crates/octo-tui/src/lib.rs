@@ -6,6 +6,7 @@ mod app;
 mod cards;
 mod clipboard;
 mod commands;
+mod diff;
 mod keys;
 mod logo;
 mod mirror;
