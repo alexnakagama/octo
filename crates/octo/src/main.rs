@@ -93,6 +93,13 @@ enum Cmd {
         #[arg(long)]
         no_enter: bool,
     },
+    /// Give a pane a new name.
+    Rename {
+        /// Pane id or name.
+        pane: String,
+        /// The new name.
+        name: String,
+    },
     /// Block until a pane reaches a state. Exit code: 0 reached, 1 error or
     /// pane closed, 2 timeout, 3 pane exited (and `exited` wasn't a target).
     Wait {
@@ -250,6 +257,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             text,
             no_enter,
         } => send(&socket, &pane, &text, !no_enter).await,
+        Cmd::Rename { pane, name } => rename(&socket, &pane, name).await,
         Cmd::Hook { event, .. } => {
             hook::run(&event).await;
             Ok(())
@@ -433,6 +441,7 @@ async fn attach(
         prefix: config.prefix,
         layout: config.layout,
         mouse: config.mouse,
+        sidebar_order: config.sidebar_order,
     };
     let exit = octo_tui::run(conn, welcome, opts).await?;
     match exit {
@@ -687,6 +696,15 @@ async fn send(socket: &Path, target: &str, text: &str, enter: bool) -> Result<()
         expect_ok(conn.request(&input(b"\r")).await?)?;
     }
     Ok(())
+}
+
+async fn rename(socket: &Path, target: &str, name: String) -> Result<()> {
+    let (mut conn, welcome) = match connect(socket, ClientKind::Control).await {
+        Err(ClientError::NotRunning) => bail!("no server running"),
+        other => other?,
+    };
+    let pane = find_pane(&welcome.panes, target)?;
+    expect_ok(conn.request(&ClientMsg::RenamePane { pane, name }).await?)
 }
 
 fn expect_ok(reply: ServerMsg) -> Result<()> {

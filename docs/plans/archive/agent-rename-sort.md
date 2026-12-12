@@ -1,3 +1,5 @@
+Status: done 2026-12-11
+
 # Rename agents and sort the sidebar
 **Goal:** Give agent panes your own names (stored in the daemon, seen by all clients, kept across restore), and optionally sort the sidebar so agents needing attention come first.   **ADR:** none yet (task 10 writes 0017)
 

@@ -305,6 +305,11 @@ pub enum ClientMsg {
     },
     /// Stop the daemon and every pane.
     Shutdown,
+    /// Give a pane a new display name (trimmed; empty is refused).
+    RenamePane {
+        pane: PaneId,
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

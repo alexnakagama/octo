@@ -93,6 +93,8 @@ pub enum CoreError {
     NoSuchPane(PaneId),
     #[error("no such workspace: {0}")]
     NoSuchWorkspace(WorkspaceId),
+    #[error("a pane name cannot be empty")]
+    EmptyName,
     #[error("cannot close the last workspace")]
     LastWorkspace,
     #[error("worktree error: {0}")]
@@ -184,6 +186,24 @@ impl Engine {
             .inner
             .events
             .send(EngineEvent::WorkspaceUpdated(ws.clone()));
+        Ok(())
+    }
+
+    /// Renames a pane. The name is trimmed; an empty one is refused.
+    pub fn rename_pane(&self, id: PaneId, name: String) -> Result<(), CoreError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(CoreError::EmptyName);
+        }
+        let pane = self.pane(id)?;
+        let mut st = lock(&pane.state);
+        if st.info.name == name {
+            return Ok(());
+        }
+        st.info.name = name.to_string();
+        let info = st.info.clone();
+        drop(st);
+        let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
         Ok(())
     }
 
@@ -1231,6 +1251,39 @@ mod tests {
         let id = engine.spawn(sh("sleep 5")).unwrap();
         engine.hook(id, HookEvent::Waiting, None, None).unwrap();
         assert_eq!(engine.panes()[0].state, AgentState::Waiting);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn rename_pane_updates_info_and_saved() {
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        engine.rename_pane(id, "  reviewer  ".into()).unwrap();
+        assert_eq!(engine.panes()[0].name, "reviewer");
+        assert_eq!(engine.saved().1[0].name, "reviewer");
+        let events = wait_for(
+            &mut rx,
+            |ev| matches!(ev, EngineEvent::PaneUpdated(info) if info.name == "reviewer"),
+        );
+        assert!(!events.is_empty());
+        assert!(matches!(
+            engine.rename_pane(PaneId(999), "x".into()),
+            Err(CoreError::NoSuchPane(_))
+        ));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn rename_pane_rejects_empty() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        let before = engine.panes()[0].name.clone();
+        assert!(matches!(
+            engine.rename_pane(id, "   ".into()),
+            Err(CoreError::EmptyName)
+        ));
+        assert_eq!(engine.panes()[0].name, before);
         engine.shutdown();
     }
 

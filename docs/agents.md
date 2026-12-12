@@ -218,6 +218,7 @@ notify_cmd = "notify-send"  # same values as OCTO_NOTIFY_CMD
 agent_hooks = true          # false is the same as OCTO_AGENT_HOOKS=off
 layout = "tiled"            # "tiled" (default) or "zoomed": start with one pane
 max_tiles = 4               # 1..=9: most panes shown at once
+sidebar_order = "created"   # "created" (default) or "attention": waiting agents first
 
 [[profile]]
 name = "claude"             # same name as a built-in: replaces it
@@ -231,6 +232,10 @@ name = "aider"              # new name: added to the end of the menu
 command = ["aider"]
 ```
 
+- Rename an agent with prefix `r` (the prompt starts with its current name) or
+  `octo rename <pane> <name>`. The name is saved with the pane and survives a restart.
+- Prefix `S` toggles the sidebar between creation order and attention order
+  (waiting agents first). `sidebar_order` sets the starting order.
 - Profiles are added to the built-ins. A request's own `env` wins over a profile's.
 - Precedence: `OCTO_NOTIFY_CMD` and `OCTO_AGENT_HOOKS` win over the file.
 - `C-[`, `C-m` and `C-i` are not valid prefixes (they are Esc, Enter and Tab).

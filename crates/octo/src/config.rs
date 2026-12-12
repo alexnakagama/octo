@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use octo_core::profile::{AgentHooks, AgentProfile, PromptMode};
-use octo_tui::{LayoutOpts, Prefix};
+use octo_tui::{LayoutOpts, Prefix, SidebarOrder};
 use serde::Deserialize;
 
 /// What the config file sets. Anything it leaves out keeps its default.
@@ -18,6 +18,8 @@ pub struct Config {
     pub agent_hooks: Option<bool>,
     /// Capture the mouse for the whole session (default on).
     pub mouse: bool,
+    /// How the sidebar orders agents (default creation order).
+    pub sidebar_order: SidebarOrder,
     /// Profiles to merge into the built-ins.
     pub profiles: Vec<AgentProfile>,
 }
@@ -30,6 +32,7 @@ impl Default for Config {
             notify_cmd: None,
             agent_hooks: None,
             mouse: true,
+            sidebar_order: SidebarOrder::default(),
             profiles: Vec::new(),
         }
     }
@@ -44,6 +47,7 @@ struct RawConfig {
     notify_cmd: Option<String>,
     agent_hooks: Option<bool>,
     mouse: Option<bool>,
+    sidebar_order: Option<String>,
     #[serde(default, rename = "profile")]
     profiles: Vec<RawProfile>,
 }
@@ -112,6 +116,13 @@ fn parse(text: &str) -> Result<Config> {
             _ => bail!("invalid max_tiles `{n}`: expected 1 to 9"),
         };
     }
+    let sidebar_order = match raw.sidebar_order.as_deref() {
+        None | Some("created") => SidebarOrder::Created,
+        Some("attention") => SidebarOrder::Attention,
+        Some(other) => {
+            bail!("invalid sidebar_order `{other}`: expected \"created\" or \"attention\"")
+        }
+    };
     let mut names = HashSet::new();
     let mut profiles = Vec::with_capacity(raw.profiles.len());
     for p in raw.profiles {
@@ -144,6 +155,7 @@ fn parse(text: &str) -> Result<Config> {
         notify_cmd: raw.notify_cmd,
         agent_hooks: raw.agent_hooks,
         mouse: raw.mouse.unwrap_or(true),
+        sidebar_order,
         profiles,
     })
 }
@@ -209,6 +221,21 @@ mod tests {
         assert_eq!(aider.prompt, PromptMode::Typed);
         assert_eq!(aider.hooks, AgentHooks::None);
         assert!(aider.env.is_empty());
+    }
+
+    #[test]
+    fn parses_sidebar_order() {
+        assert_eq!(parse("").unwrap().sidebar_order, SidebarOrder::Created);
+        let created = parse("sidebar_order = \"created\"").unwrap();
+        assert_eq!(created.sidebar_order, SidebarOrder::Created);
+        let attention = parse("sidebar_order = \"attention\"").unwrap();
+        assert_eq!(attention.sidebar_order, SidebarOrder::Attention);
+    }
+
+    #[test]
+    fn rejects_bad_sidebar_order() {
+        let e = error("sidebar_order = \"alpha\"");
+        assert!(e.contains("alpha") && e.contains("attention"), "{e}");
     }
 
     #[test]

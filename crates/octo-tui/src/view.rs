@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
 use crate::age::age_label;
-use crate::app::{App, DiffView, Mode, Pending, WORKSPACE_MENU};
+use crate::app::{App, DiffView, Mode, Pending, PromptFor, SidebarOrder, WORKSPACE_MENU};
 use crate::grid;
 use crate::widget::TermView;
 
@@ -310,21 +310,24 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
         .borders(Borders::RIGHT)
         .border_style(Style::default().fg(Color::DarkGray))
-        .title(Line::from(" octo ").bold());
+        .title(
+            Line::from(match app.sidebar_order {
+                SidebarOrder::Created => " octo ",
+                SidebarOrder::Attention => " octo · attention ",
+            })
+            .bold(),
+        );
     let inner = block.inner(area);
     f.render_widget(block, area);
 
+    let order = app.sidebar_order();
     let width = usize::from(inner.width);
     let focused = app.focused;
     for (id, rect) in sidebar_rows(app, inner) {
         let Some(i) = app.panes.iter().position(|p| p.info.id == id) else {
             continue;
         };
-        let n = app
-            .current_panes()
-            .position(|p| p.info.id == id)
-            .unwrap_or(0)
-            + 1;
+        let n = order.iter().position(|&o| o == id).unwrap_or(0) + 1;
         let mut para = Paragraph::new(sidebar_entry(app, i, n, width));
         if focused == Some(id) {
             para = para.style(
@@ -349,12 +352,17 @@ fn sidebar_entry_height(app: &App, i: usize) -> u16 {
 /// Where each visible sidebar entry is drawn inside `inner`. The one source for
 /// both drawing and hit-testing. Scrolls just enough to keep the focused entry visible.
 fn sidebar_rows(app: &App, inner: Rect) -> Vec<(PaneId, Rect)> {
-    let idx: Vec<usize> = (0..app.panes.len())
-        .filter(|&i| app.panes[i].info.workspace == app.current)
+    let order = app.sidebar_order();
+    let idx: Vec<usize> = order
+        .iter()
+        .filter_map(|id| app.panes.iter().position(|p| p.info.id == *id))
         .collect();
     let heights: Vec<u16> = idx.iter().map(|&i| sidebar_entry_height(app, i)).collect();
     let mut start = 0;
-    if let Some(sel) = app.focused_index() {
+    if let Some(sel) = app
+        .focused
+        .and_then(|f| order.iter().position(|&id| id == f))
+    {
         // Drop entries from the top until the focused one fits.
         let mut used: u16 = heights[start..=sel].iter().sum();
         while used > inner.height && start < sel {
@@ -561,6 +569,8 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 Span::raw(" "),
                 key("c"),
                 Span::raw(" new  "),
+                key("r"),
+                Span::raw(" rename  "),
                 key("C"),
                 Span::raw(" workspace  "),
             ];
@@ -682,8 +692,15 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             key("esc"),
             Span::raw(" cancel"),
         ],
-        Mode::Prompt(_) => vec![Span::styled(
-            format!(" name: {}▏", app.input),
+        Mode::Prompt(what) => vec![Span::styled(
+            format!(
+                " {}: {}▏",
+                match what {
+                    PromptFor::Rename(_) => "rename workspace",
+                    PromptFor::RenamePane(_) => "rename agent",
+                },
+                app.input
+            ),
             Style::default().bg(Color::Cyan).fg(Color::Black).bold(),
         )],
         Mode::Normal => vec![
@@ -1232,6 +1249,18 @@ mod tests {
         let screen = Rect::new(0, 0, 120, 20);
         assert_eq!(hit(&app, screen, 3, 1), Some(Target::Sidebar(PaneId(1))));
         assert_eq!(hit(&app, screen, 3, 2), Some(Target::Sidebar(PaneId(2))));
+    }
+
+    #[test]
+    fn hit_sidebar_rows_follow_attention_order() {
+        let mut app = many(3);
+        app.panes[2].info.state = octo_protocol::AgentState::Waiting;
+        app.sidebar_order = SidebarOrder::Attention;
+        let screen = Rect::new(0, 0, 120, 20);
+        assert_eq!(hit(&app, screen, 3, 0), Some(Target::Sidebar(PaneId(3))));
+        assert_eq!(hit(&app, screen, 3, 1), Some(Target::Sidebar(PaneId(1))));
+        assert_eq!(hit(&app, screen, 3, 2), Some(Target::Sidebar(PaneId(2))));
+        assert!(render(&app).contains("octo · attention"));
     }
 
     #[test]

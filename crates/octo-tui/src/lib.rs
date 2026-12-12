@@ -11,7 +11,7 @@ mod view;
 mod widget;
 
 pub use age::age_label;
-pub use app::{LayoutOpts, Prefix};
+pub use app::{LayoutOpts, Prefix, SidebarOrder};
 pub use notify::NotifyStyle;
 
 use std::io::{self, Write};
@@ -46,6 +46,8 @@ pub struct TuiOptions {
     pub layout: LayoutOpts,
     /// Capture the mouse for the whole session.
     pub mouse: bool,
+    /// How the sidebar orders the agents at startup.
+    pub sidebar_order: SidebarOrder,
 }
 
 /// Why the TUI stopped.
@@ -111,6 +113,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
     });
 
     let mut app = App::new(welcome, opts.cwd, opts.prefix, opts.layout, opts.mouse);
+    app.sidebar_order = opts.sidebar_order;
     let mut tick = tokio::time::interval(TICK);
     let exit = 'main: loop {
         let size = terminal.size()?;

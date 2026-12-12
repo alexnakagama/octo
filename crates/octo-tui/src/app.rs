@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use octo_client::Welcome;
 use octo_protocol::{
-    ClientMsg, PaneId, PaneInfo, PaneSize, ServerMsg, Size, SpawnRequest, WorkspaceId,
+    AgentState, ClientMsg, PaneId, PaneInfo, PaneSize, ServerMsg, Size, SpawnRequest, WorkspaceId,
     WorkspaceInfo,
 };
 use ratatui::crossterm::event::{
@@ -164,6 +164,8 @@ pub const WORKSPACE_MENU: [&str; 2] = ["Rename", "Close"];
 pub enum PromptFor {
     /// The new name of a workspace.
     Rename(WorkspaceId),
+    /// The new name of an agent pane.
+    RenamePane(PaneId),
 }
 
 /// An action awaiting confirmation.
@@ -196,6 +198,16 @@ pub struct DiffView {
     pub truncated: bool,
 }
 
+/// How the sidebar (and `n`/`p`) order the panes of a workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarOrder {
+    /// Creation order.
+    #[default]
+    Created,
+    /// Agents that need you first, then working, starting, idle and exited.
+    Attention,
+}
+
 pub struct PaneEntry {
     pub info: PaneInfo,
     pub mirror: PaneMirror,
@@ -221,6 +233,7 @@ pub struct App {
     pub profiles: Vec<String>,
     pub prefix: Prefix,
     pub show_sidebar: bool,
+    pub sidebar_order: SidebarOrder,
     /// Show only the focused pane.
     pub zoomed: bool,
     /// Most panes shown at once when tiled.
@@ -286,6 +299,7 @@ impl App {
             profiles: welcome.profiles,
             prefix,
             show_sidebar: true,
+            sidebar_order: SidebarOrder::default(),
             zoomed: layout.zoomed,
             max_tiles: layout.max_tiles.max(1),
             frame: 0,
@@ -310,6 +324,34 @@ impl App {
         self.panes
             .iter()
             .filter(|p| p.info.workspace == self.current)
+    }
+
+    /// The panes of the current workspace in the order the sidebar shows them.
+    pub fn sidebar_order(&self) -> Vec<PaneId> {
+        let mut ids: Vec<PaneId> = self.current_panes().map(|p| p.info.id).collect();
+        if self.sidebar_order == SidebarOrder::Attention {
+            let waiting = self.waiting_by_age();
+            let rank = |id: PaneId| -> (u8, usize, PaneId) {
+                if let Some(at) = waiting.iter().position(|&w| w == id) {
+                    return (0, at, id);
+                }
+                let state = self
+                    .panes
+                    .iter()
+                    .find(|p| p.info.id == id)
+                    .map(|p| p.info.state);
+                let class = match state {
+                    Some(AgentState::Waiting) => 0,
+                    Some(AgentState::Working) => 1,
+                    Some(AgentState::Starting) => 2,
+                    Some(AgentState::Idle) => 3,
+                    Some(AgentState::Exited { .. }) | None => 4,
+                };
+                (class, 0, id)
+            };
+            ids.sort_by_key(|&id| rank(id));
+        }
+        ids
     }
 
     /// The focused pane's position among [`App::current_panes`].
@@ -719,11 +761,14 @@ impl App {
     }
 
     fn focus_offset(&mut self, delta: isize) {
-        let ids: Vec<PaneId> = self.current_panes().map(|p| p.info.id).collect();
+        let ids = self.sidebar_order();
         if ids.is_empty() {
             return;
         }
-        let cur = self.focused_index().unwrap_or(0);
+        let cur = self
+            .focused
+            .and_then(|f| ids.iter().position(|&id| id == f))
+            .unwrap_or(0);
         let next = (cur as isize + delta).rem_euclid(ids.len() as isize) as usize;
         self.focused = Some(ids[next]);
     }
@@ -885,12 +930,27 @@ impl App {
                 self.mode = Mode::Normal;
                 let text = std::mem::take(&mut self.input);
                 let text = text.trim();
-                let PromptFor::Rename(workspace) = what;
-                if !text.is_empty() {
-                    return vec![Action::Send(ClientMsg::RenameWorkspace {
-                        workspace,
-                        name: text.to_owned(),
-                    })];
+                match what {
+                    PromptFor::Rename(workspace) if !text.is_empty() => {
+                        return vec![Action::Send(ClientMsg::RenameWorkspace {
+                            workspace,
+                            name: text.to_owned(),
+                        })];
+                    }
+                    PromptFor::RenamePane(pane) => {
+                        let unchanged = self
+                            .panes
+                            .iter()
+                            .find(|p| p.info.id == pane)
+                            .is_none_or(|p| p.info.name == text);
+                        if !text.is_empty() && !unchanged {
+                            return vec![Action::Send(ClientMsg::RenamePane {
+                                pane,
+                                name: text.to_owned(),
+                            })];
+                        }
+                    }
+                    PromptFor::Rename(_) => {}
                 }
             }
             KeyCode::Backspace => {
@@ -1241,6 +1301,19 @@ impl App {
                     name: None,
                     cwd: None,
                 })];
+            }
+            KeyCode::Char('S') => {
+                self.sidebar_order = match self.sidebar_order {
+                    SidebarOrder::Created => SidebarOrder::Attention,
+                    SidebarOrder::Attention => SidebarOrder::Created,
+                };
+            }
+            KeyCode::Char('r') => {
+                if let Some(entry) = self.focused_entry() {
+                    let (id, name) = (entry.info.id, entry.info.name.clone());
+                    self.input = name;
+                    self.mode = Mode::Prompt(PromptFor::RenamePane(id));
+                }
             }
             KeyCode::Char(',') => {
                 self.input.clear();
@@ -1619,6 +1692,107 @@ mod tests {
         a.on_server(ServerMsg::WorkspaceAdded(ws(3, "3")));
         assert_eq!(a.current, WorkspaceId(3));
         assert_eq!(a.mode, Mode::Prompt(PromptFor::Rename(WorkspaceId(3))));
+    }
+
+    fn ids(a: &App) -> Vec<u32> {
+        a.sidebar_order().iter().map(|p| p.0).collect()
+    }
+
+    #[test]
+    fn created_order_is_insertion() {
+        let a = app(vec![
+            info(1, AgentState::Idle),
+            info(2, AgentState::Waiting),
+            info(3, AgentState::Working),
+        ]);
+        assert_eq!(ids(&a), [1, 2, 3]);
+    }
+
+    #[test]
+    fn attention_order_puts_waiting_first() {
+        let mut a = app(vec![
+            info(1, AgentState::Idle),
+            info(2, AgentState::Exited { code: Some(0) }),
+            info(3, AgentState::Working),
+            info(4, AgentState::Waiting),
+            info(5, AgentState::Starting),
+            info(6, AgentState::Waiting),
+            in_ws(7, 2, AgentState::Waiting),
+        ]);
+        a.panes[3].info.state_since = 20;
+        a.panes[5].info.state_since = 10;
+        a.sidebar_order = SidebarOrder::Attention;
+        // Longest-waiting first, then working, starting, idle, exited.
+        assert_eq!(ids(&a), [6, 4, 3, 5, 1, 2]);
+    }
+
+    #[test]
+    fn next_follows_sidebar_order() {
+        let mut a = app(vec![
+            info(1, AgentState::Idle),
+            info(2, AgentState::Waiting),
+            info(3, AgentState::Working),
+        ]);
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('S')));
+        assert_eq!(a.sidebar_order, SidebarOrder::Attention);
+        a.focused = Some(PaneId(2));
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('n')));
+        assert_eq!(a.focused, Some(PaneId(3)));
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('n')));
+        assert_eq!(a.focused, Some(PaneId(1)));
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('S')));
+        assert_eq!(a.sidebar_order, SidebarOrder::Created);
+    }
+
+    #[test]
+    fn prefix_r_renames_focused_pane() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('r')));
+        assert_eq!(a.mode, Mode::Prompt(PromptFor::RenamePane(PaneId(1))));
+        assert_eq!(a.input, "p1");
+        for _ in 0..2 {
+            a.on_key(press(KeyCode::Backspace));
+        }
+        for c in " api ".chars() {
+            a.on_key(press(KeyCode::Char(c)));
+        }
+        assert_eq!(
+            a.on_key(press(KeyCode::Enter)),
+            vec![Action::Send(ClientMsg::RenamePane {
+                pane: PaneId(1),
+                name: "api".into()
+            })]
+        );
+        assert_eq!(a.mode, Mode::Normal);
+
+        // No focused pane: `r` does nothing.
+        let mut empty = app(Vec::new());
+        empty.mode = Mode::Normal;
+        empty.on_key(prefix());
+        empty.on_key(press(KeyCode::Char('r')));
+        assert_eq!(empty.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn rename_pane_empty_sends_nothing() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        // Unchanged name.
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('r')));
+        assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+        // Empty name.
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('r')));
+        for _ in 0..2 {
+            a.on_key(press(KeyCode::Backspace));
+        }
+        assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+        assert_eq!(a.mode, Mode::Normal);
     }
 
     #[test]
