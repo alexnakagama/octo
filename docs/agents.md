@@ -37,6 +37,7 @@ from the payload Claude Code pipes to the hook:
 | anything else                                      | none (clears it)                            |
 
 Text is cut to 80 chars. A state change also clears it. It shows in the tile header,
+the sidebar (when entries have two lines, [ADR 0021](decisions/0021-ui-polish.md)),
 the overview (`Ctrl-B o`), `octo ls` (`DOING` column and `--json`) and
 notifications. Panes with a permission prompt come first in `Ctrl-B a` and `o`.
 Agents without hooks show none.

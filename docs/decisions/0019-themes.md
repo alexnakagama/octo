@@ -5,6 +5,7 @@ Date: 2026-12-11
 
 Adds the `theme` key to the config file; its rules are those of
 [ADR 0009](0009-config-file.md).
+The sidebar rows were later changed by [ADR 0021](0021-ui-polish.md).
 
 ## Context
 

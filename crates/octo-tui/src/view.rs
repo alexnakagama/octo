@@ -80,6 +80,16 @@ pub fn divider_areas(app: &App, main: Rect) -> Vec<Divider> {
     }
 }
 
+/// What the divider at `rect` shows on row `y`, and whether it marks the
+/// focused tile: a half block on that tile's side.
+fn divider_cell(rect: Rect, y: u16, focused: Option<Rect>) -> (&'static str, bool) {
+    match focused.filter(|t| (t.top()..t.bottom()).contains(&y)) {
+        Some(t) if t.right() == rect.left() => ("▌", true),
+        Some(t) if t.left() == rect.right() => ("▐", true),
+        _ => ("│", false),
+    }
+}
+
 /// The panes to draw in `main`, each with its header row and terminal area.
 pub fn tile_areas(app: &App, main: Rect) -> Vec<(PaneId, Rect, Rect)> {
     let Some(focus) = app.focused() else {
@@ -245,13 +255,77 @@ fn state_glyph(state: AgentState, frame: usize, theme: &Theme) -> (&'static str,
     }
 }
 
+/// The terminal columns `s` takes.
+fn width(s: &str) -> usize {
+    Span::raw(s).width()
+}
+
+fn char_width(c: char) -> usize {
+    width(c.encode_utf8(&mut [0; 4]))
+}
+
+/// `s` cut to at most `max` columns, ending in `…` if anything was dropped.
 fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_owned()
-    } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    if width(s) <= max {
+        return s.to_owned();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut used = 1; // The ellipsis.
+    let mut out: String = s
+        .chars()
+        .take_while(|&c| {
+            used += char_width(c);
+            used <= max
+        })
+        .collect();
+    out.push('…');
+    // A sequence can be wider than the sum of its characters.
+    while width(&out) > max {
+        out.pop();
+        out.pop();
         out.push('…');
-        out
+    }
+    out
+}
+
+/// Like [`truncate`], but keeps the end of `s`.
+fn truncate_start(s: &str, max: usize) -> String {
+    if width(s) <= max {
+        return s.to_owned();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut used = 1;
+    let kept: usize = s
+        .chars()
+        .rev()
+        .take_while(|&c| {
+            used += char_width(c);
+            used <= max
+        })
+        .map(char::len_utf8)
+        .sum();
+    let mut tail = &s[s.len() - kept..];
+    loop {
+        let out = format!("…{tail}");
+        if width(&out) <= max {
+            return out;
+        }
+        let mut chars = tail.chars();
+        chars.next();
+        tail = chars.as_str();
+    }
+}
+
+/// How long the pane has been in its state; empty when unknown.
+fn state_age(info: &PaneInfo) -> String {
+    if info.state_since == 0 {
+        String::new()
+    } else {
+        age_label(info.state_since, octo_protocol::now_ms())
     }
 }
 
@@ -266,13 +340,27 @@ pub fn draw(f: &mut Frame, app: &App) {
     if app.panes.is_empty() {
         draw_empty(f, app, areas.main);
     }
+    let mut focused = None;
     for (id, header, term) in tile_areas(app, areas.main) {
+        if app.focused() == Some(id) {
+            focused = Some(header.union(term));
+        }
         draw_pane(f, app, id, header, term);
     }
+    let theme = app.theme();
     for d in divider_areas(app, areas.main) {
-        let style = Style::default().fg(app.theme().border).bg(app.theme().base);
-        let col = vec![Line::from("│"); usize::from(d.rect.height)];
-        f.render_widget(Paragraph::new(col).style(style), d.rect);
+        let col: Vec<Line> = d
+            .rect
+            .rows()
+            .map(|row| {
+                let (symbol, mark) = divider_cell(d.rect, row.y, focused);
+                Line::from(symbol).fg(if mark { theme.accent } else { theme.border })
+            })
+            .collect();
+        f.render_widget(
+            Paragraph::new(col).style(Style::default().bg(theme.base)),
+            d.rect,
+        );
     }
     draw_status(f, app, areas.status);
     if app.mode == Mode::Prefix {
@@ -437,14 +525,14 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(block, area);
 
     let order = app.sidebar_order();
-    let width = usize::from(inner.width);
+    let total = usize::from(inner.width);
     let focused = app.focused();
     for (id, rect) in sidebar_rows(app, inner) {
         let Some(i) = app.panes.iter().position(|p| p.info.id == id) else {
             continue;
         };
         let n = order.iter().position(|&o| o == id).unwrap_or(0) + 1;
-        let mut para = Paragraph::new(sidebar_entry(app, i, n, width));
+        let mut para = Paragraph::new(sidebar_entry(app, i, n, total, rect.height));
         if focused == Some(id) {
             para = para.style(
                 Style::default()
@@ -456,58 +544,45 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-/// Rows an entry takes in the sidebar: its line, plus one for the title.
-fn sidebar_entry_height(app: &App, i: usize) -> u16 {
-    if app.panes[i].info.title.is_some() {
-        2
+/// The height of every sidebar entry and the blank rows between them, for `n`
+/// entries in `height` rows.
+fn sidebar_density(n: usize, height: u16) -> (u16, u16) {
+    let height = usize::from(height);
+    if (3 * n).saturating_sub(1) <= height {
+        (2, 1)
+    } else if 2 * n <= height {
+        (2, 0)
     } else {
-        1
+        (1, 0)
     }
 }
 
 /// Where each visible sidebar entry is drawn inside `inner`. The one source for
-/// both drawing and hit-testing. A blank row separates entries when they all fit;
-/// otherwise it scrolls just enough to keep the focused entry visible.
+/// both drawing and hit-testing. Scrolls just enough to keep the focused entry
+/// visible.
 fn sidebar_rows(app: &App, inner: Rect) -> Vec<(PaneId, Rect)> {
     let order = app.sidebar_order();
-    let idx: Vec<usize> = order
-        .iter()
-        .filter_map(|id| app.panes.iter().position(|p| p.info.id == *id))
-        .collect();
-    let heights: Vec<u16> = idx.iter().map(|&i| sidebar_entry_height(app, i)).collect();
-    let needed =
-        heights.iter().map(|&h| usize::from(h)).sum::<usize>() + heights.len().saturating_sub(1);
-    let gap = u16::from(needed <= usize::from(inner.height));
-    let mut start = 0;
-    if let Some(sel) = app
+    let (height, gap) = sidebar_density(order.len(), inner.height);
+    // Only one-line entries can overflow the list, so rows are entries here.
+    let start = app
         .focused()
         .and_then(|f| order.iter().position(|&id| id == f))
-    {
-        // Drop entries from the top until the focused one fits.
-        let mut used: u16 = heights[start..=sel].iter().sum();
-        while used > inner.height && start < sel {
-            used -= heights[start];
-            start += 1;
-        }
-    }
+        .map_or(0, |sel| (sel + 1).saturating_sub(inner.height.into()));
     let mut rows = Vec::new();
     let mut y = inner.y;
     let bottom = inner.y.saturating_add(inner.height);
-    for k in start..idx.len() {
-        let h = heights[k].min(bottom.saturating_sub(y));
+    for &id in order.iter().skip(start) {
+        let h = height.min(bottom.saturating_sub(y));
         if h == 0 {
             break;
         }
-        rows.push((
-            app.panes[idx[k]].info.id,
-            Rect::new(inner.x, y, inner.width, h),
-        ));
+        rows.push((id, Rect::new(inner.x, y, inner.width, h)));
         y = y.saturating_add(h + gap);
     }
     rows
 }
 
-fn sidebar_entry(app: &App, i: usize, n: usize, width: usize) -> Vec<Line<'static>> {
+fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Vec<Line<'static>> {
     let p = &app.panes[i];
     let muted = app.theme().muted;
     let (glyph, color) = state_glyph(p.info.state, app.frame, &app.theme());
@@ -516,9 +591,9 @@ fn sidebar_entry(app: &App, i: usize, n: usize, width: usize) -> Vec<Line<'stati
         AgentState::Waiting | AgentState::Exited { .. } => p.info.state.label(),
         _ => "",
     };
-    let name_width = width.saturating_sub(6 + label.len());
+    let name_width = total.saturating_sub(6 + label.len());
     let name = truncate(&display_name(&p.info), name_width);
-    let mut pad = name_width.saturating_sub(name.chars().count());
+    let mut pad = name_width.saturating_sub(width(&name));
     let (added, removed) = p
         .info
         .changes
@@ -549,13 +624,49 @@ fn sidebar_entry(app: &App, i: usize, n: usize, width: usize) -> Vec<Line<'stati
         Span::raw(" ".repeat(pad + 1)),
         Span::styled(label, Style::default().fg(color)),
     ])];
-    if let Some(title) = &p.info.title {
-        lines.push(Line::from(vec![
+    if height > 1 {
+        lines.push(sidebar_detail(
+            app,
+            &p.info,
             bar.unwrap_or_else(|| Span::raw(" ")),
-            Span::raw(format!("    {}", truncate(title, width.saturating_sub(5)))).fg(muted),
-        ]));
+            total,
+        ));
     }
     lines
+}
+
+/// An entry's second line: what the agent is doing, else its title, else the
+/// state word line 1 leaves out; the time in that state on the right.
+fn sidebar_detail(app: &App, info: &PaneInfo, bar: Span<'static>, total: usize) -> Line<'static> {
+    let theme = app.theme();
+    let mut color = theme.muted;
+    let text = if let Some(activity) = &info.activity {
+        if activity.kind == octo_protocol::ActivityKind::Permission {
+            color = theme.waiting;
+        }
+        activity.text.as_str()
+    } else if let Some(title) = &info.title {
+        title
+    } else if matches!(info.state, AgentState::Waiting | AgentState::Exited { .. }) {
+        ""
+    } else {
+        info.state.label()
+    };
+    let age = state_age(info);
+    let age_width = width(&age);
+    let room = total.saturating_sub(5);
+    let text = truncate(
+        text,
+        room.saturating_sub(age_width + usize::from(age_width > 0)),
+    );
+    let pad = room.saturating_sub(width(&text) + age_width);
+    Line::from(vec![
+        bar,
+        Span::raw("    "),
+        Span::raw(text).fg(color),
+        Span::raw(" ".repeat(pad)),
+        Span::raw(age).fg(theme.muted),
+    ])
 }
 
 fn draw_empty(f: &mut Frame, app: &App, main: Rect) {
@@ -583,19 +694,55 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
 
     let theme = &app.theme();
     let (glyph, color) = state_glyph(entry.info.state, app.frame, theme);
+    let bar = if focused {
+        Span::styled("▌", Style::default().fg(theme.accent))
+    } else {
+        Span::raw(" ")
+    };
+    let name = Span::raw(display_name(&entry.info));
+    let name = if focused {
+        name.bold()
+    } else {
+        name.fg(theme.tab)
+    };
     let mut spans = vec![
-        Span::styled(format!(" {glyph} "), Style::default().fg(color)),
-        Span::raw(display_name(&entry.info)).bold(),
+        bar,
+        Span::styled(format!("{glyph} "), Style::default().fg(color)),
+        name,
         Span::raw(" · ").fg(theme.muted),
         Span::styled(entry.info.state.label(), Style::default().fg(color)),
     ];
+    let age = state_age(&entry.info);
+    if !age.is_empty() {
+        spans.push(Span::raw(format!(" {age}")).fg(theme.muted));
+    }
     if let AgentState::Exited { code } = entry.info.state {
         let code = code.map_or("signal".to_owned(), |c| c.to_string());
         spans.push(Span::raw(format!(" ({code})")).fg(theme.muted));
     }
+    let used: usize = spans.iter().map(Span::width).sum();
+    // The place is pinned right, one column from the edge, and keeps its tail.
+    // The activity gets what is left.
+    let mut end = usize::from(header.width);
+    let place = entry
+        .info
+        .branch
+        .as_ref()
+        .or(entry.info.cwd.as_ref())
+        .map(|p| truncate_start(p, usize::from(header.width / 3)))
+        .filter(|p| !p.is_empty() && used + width(p) + 2 <= end)
+        .map(|p| {
+            let w = width(&p);
+            end -= w + 2;
+            // Bounded by the header's width.
+            let w = w as u16;
+            (
+                p,
+                Rect::new(header.right() - w - 1, header.y, w, header.height),
+            )
+        });
     if let Some(activity) = &entry.info.activity {
-        let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-        let room = usize::from(header.width).saturating_sub(used + 3);
+        let room = end.saturating_sub(used + 3);
         if room > 0 {
             let color = if activity.kind == octo_protocol::ActivityKind::Permission {
                 theme.waiting
@@ -609,10 +756,6 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
             ));
         }
     }
-    if let Some(place) = entry.info.branch.as_ref().or(entry.info.cwd.as_ref()) {
-        spans.push(Span::raw(" · ").fg(theme.muted));
-        spans.push(Span::raw(place.clone()).fg(theme.muted));
-    }
     let header_bg = if focused {
         theme.surface_focused
     } else {
@@ -622,6 +765,12 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
         Paragraph::new(Line::from(spans)).style(Style::default().fg(theme.text).bg(header_bg)),
         header,
     );
+    if let Some((place, rect)) = place {
+        f.render_widget(
+            Paragraph::new(place).style(Style::default().fg(theme.muted)),
+            rect,
+        );
+    }
 
     if focused && let Some(diff) = &app.diff {
         draw_diff(f, diff, theme, term);
@@ -1300,6 +1449,30 @@ mod tests {
     }
 
     #[test]
+    fn truncate_ascii_and_tiny_widths() {
+        assert_eq!(truncate("main", 4), "main");
+        assert_eq!(truncate("feature", 4), "fea…");
+        assert_eq!(truncate("feature", 1), "…");
+        assert_eq!(truncate("feature", 0), "");
+        assert_eq!(truncate_start("feature", 4), "…ure");
+        assert_eq!(truncate_start("feature", 1), "…");
+        assert_eq!(truncate_start("feature", 0), "");
+        assert_eq!(truncate_start("main", 4), "main");
+    }
+
+    #[test]
+    fn truncate_counts_columns_of_wide_chars() {
+        assert_eq!(truncate("修正する", 8), "修正する");
+        assert_eq!(truncate("修正する", 5), "修正…");
+        assert_eq!(truncate("修正する", 4), "修…");
+        assert_eq!(truncate_start("修正する", 4), "…る");
+        for max in 0..10 {
+            assert!(width(&truncate("a⚠️修b", max)) <= max);
+            assert!(width(&truncate_start("a⚠️修b", max)) <= max);
+        }
+    }
+
+    #[test]
     fn draws_sidebar_and_status() {
         let app = App::new(
             Welcome {
@@ -1422,8 +1595,57 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(divider_areas(&app, Rect::new(0, 0, 90, 8)).len(), 1);
         let text = render(&app);
-        assert!(text.contains('│'));
+        // The sidebar's border is a `│` too, so look for the focus mark.
+        assert!(text.contains('▐'));
         assert!(text.contains('▎'));
+    }
+
+    /// The divider cells of `app` drawn on a 110x11 screen, top to bottom.
+    fn divider_column(app: &App) -> Vec<(String, Color)> {
+        let mut term = Terminal::new(TestBackend::new(110, 11)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        let main = layout(term.backend().buffer().area, true, false).main;
+        let d = divider_areas(app, main)[0].rect;
+        d.rows()
+            .map(|r| {
+                let cell = &term.backend().buffer()[(r.x, r.y)];
+                (cell.symbol().to_owned(), cell.fg)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn divider_marks_the_side_of_the_focused_tile() {
+        let mut app = many(2);
+        app.splits
+            .as_mut()
+            .unwrap()
+            .split(PaneId(1), Dir::Right, PaneId(2));
+        let accent = app.theme().accent;
+        let all = |app: &App, symbol: &str| {
+            divider_column(app)
+                .iter()
+                .all(|(s, fg)| s == symbol && *fg == accent)
+        };
+        assert!(all(&app, "▌"));
+        app.show(PaneId(2));
+        assert!(all(&app, "▐"));
+    }
+
+    #[test]
+    fn divider_marks_only_the_rows_of_a_stacked_focused_tile() {
+        let mut app = many(3);
+        let tree = app.splits.as_mut().unwrap();
+        tree.split(PaneId(1), Dir::Right, PaneId(2));
+        tree.split(PaneId(2), Dir::Down, PaneId(3));
+        app.show(PaneId(3));
+        let plain = ("│".to_owned(), app.theme().border);
+        let marked = ("▐".to_owned(), app.theme().accent);
+        let column = divider_column(&app);
+        let first = column.iter().position(|c| *c == marked).unwrap();
+        assert!(first > 0);
+        assert!(column[..first].iter().all(|c| *c == plain));
+        assert!(column[first..].iter().all(|c| *c == marked));
     }
 
     #[test]
@@ -1522,6 +1744,53 @@ mod tests {
             "Edit src/main.rs",
         );
         assert!(render(&app).contains("working · Edit src/main.rs"));
+    }
+
+    #[test]
+    fn header_keeps_the_branch_when_the_activity_is_long() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        set_activity(
+            &mut app,
+            octo_protocol::ActivityKind::Tool,
+            &"Edit src/main.rs ".repeat(20),
+        );
+        let mut term = Terminal::new(TestBackend::new(110, 10)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let row = row_text(&term, 0);
+        assert!(row.ends_with("… octo/x "), "{row}");
+    }
+
+    #[test]
+    fn header_drops_the_place_when_narrow() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        app.panes[0].info.branch = Some("octo/feature-x".into());
+        let header = |cols| {
+            let mut term = Terminal::new(TestBackend::new(cols, 10)).unwrap();
+            term.draw(|f| draw(f, &app)).unwrap();
+            row_text(&term, 0)
+        };
+        assert!(header(36).ends_with(" …o/feature-x "), "{}", header(36));
+        assert!(!header(28).contains("feature"), "{}", header(28));
+    }
+
+    #[test]
+    fn header_cues_the_focused_tile() {
+        let mut app = many(2);
+        app.splits
+            .as_mut()
+            .unwrap()
+            .split(PaneId(1), crate::split::Dir::Right, PaneId(2));
+        let mut term = Terminal::new(TestBackend::new(110, 10)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let tiles = tile_areas(&app, layout(term.backend().buffer().area, true, false).main);
+        let cell = |x: u16| &term.backend().buffer()[(x, 0)];
+        let (on, off) = (tiles[0].1.x, tiles[1].1.x);
+        assert_eq!(cell(on).symbol(), "▌");
+        assert_eq!(cell(on).fg, app.theme().accent);
+        assert!(cell(on + 3).modifier.contains(Modifier::BOLD));
+        assert_eq!(cell(off).symbol(), " ");
+        assert_eq!(cell(off + 3).fg, app.theme().tab);
+        assert!(!cell(off + 3).modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -1936,12 +2205,13 @@ mod tests {
             .unwrap()
             .split(PaneId(1), crate::split::Dir::Right, PaneId(2));
         let screen = Rect::new(0, 0, 120, 20);
-        // Sidebar: 30 wide, title on row 0, entries on rows 1 and 3.
+        // Sidebar: 30 wide, title on row 0, entries on rows 1-2 and 4-5.
         assert_eq!(hit(&app, screen, 3, 0), None);
         assert_eq!(hit(&app, screen, 3, 1), Some(Target::Sidebar(PaneId(1))));
-        assert_eq!(hit(&app, screen, 3, 2), None);
-        assert_eq!(hit(&app, screen, 3, 3), Some(Target::Sidebar(PaneId(2))));
-        assert_eq!(hit(&app, screen, 3, 5), None);
+        assert_eq!(hit(&app, screen, 3, 2), Some(Target::Sidebar(PaneId(1))));
+        assert_eq!(hit(&app, screen, 3, 3), None);
+        assert_eq!(hit(&app, screen, 3, 4), Some(Target::Sidebar(PaneId(2))));
+        assert_eq!(hit(&app, screen, 3, 6), None);
         // Main is x 30..120: tiles of 45 columns.
         assert_eq!(hit(&app, screen, 31, 0), Some(Target::Header(PaneId(1))));
         assert_eq!(hit(&app, screen, 80, 0), Some(Target::Header(PaneId(2))));
@@ -1958,29 +2228,56 @@ mod tests {
     }
 
     #[test]
-    fn hit_sidebar_rows_follow_two_line_entries() {
-        let mut app = many(2);
-        app.panes[0].info.title = Some("fixing".into());
-        let screen = Rect::new(0, 0, 120, 20);
-        assert_eq!(hit(&app, screen, 3, 1), Some(Target::Sidebar(PaneId(1))));
-        assert_eq!(hit(&app, screen, 3, 2), Some(Target::Sidebar(PaneId(1))));
-        assert_eq!(hit(&app, screen, 3, 3), None);
-        assert_eq!(hit(&app, screen, 3, 4), Some(Target::Sidebar(PaneId(2))));
+    fn hit_sidebar_rows_follow_the_three_densities() {
+        let app = many(5);
+        let row = |id| Some(Target::Sidebar(PaneId(id)));
+        // Title, entries, status line. Five two-line entries need 14 rows with
+        // gaps and 10 without.
+        let gaps = Rect::new(0, 0, 120, 16);
+        assert_eq!(hit(&app, gaps, 3, 2), row(1));
+        assert_eq!(hit(&app, gaps, 3, 3), None);
+        assert_eq!(hit(&app, gaps, 3, 14), row(5));
+        let tight = Rect::new(0, 0, 120, 15);
+        assert_eq!(hit(&app, tight, 3, 3), row(2));
+        assert_eq!(hit(&app, tight, 3, 10), row(5));
+        assert_eq!(hit(&app, tight, 3, 11), None);
+        let short = Rect::new(0, 0, 120, 11);
+        for y in 1..=5 {
+            assert_eq!(hit(&app, short, 3, y), row(u32::from(y)));
+        }
+        assert_eq!(hit(&app, short, 3, 6), None);
     }
 
     #[test]
-    fn hit_sidebar_rows_of_a_full_list_have_no_gaps() {
-        let app = many(5);
-        // Title, five entries, status line: no room for the four gaps.
-        let screen = Rect::new(0, 0, 120, 10);
-        for row in 1..=5 {
-            let pane = Some(Target::Sidebar(PaneId(u32::from(row))));
-            assert_eq!(hit(&app, screen, 3, row), pane);
-        }
-        // One row more, and five entries with four gaps fit exactly.
-        let screen = Rect::new(0, 0, 120, 11);
-        assert_eq!(hit(&app, screen, 3, 2), None);
-        assert_eq!(hit(&app, screen, 3, 9), Some(Target::Sidebar(PaneId(5))));
+    fn sidebar_line_two_shows_activity_over_title() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        let line = |app: &App| {
+            let mut term = Terminal::new(TestBackend::new(110, 10)).unwrap();
+            term.draw(|f| draw(f, app)).unwrap();
+            row_text(&term, 2).chars().take(29).collect::<String>()
+        };
+        assert_eq!(line(&app).trim_start_matches('▌').trim(), "working");
+        app.panes[0].info.title = Some("fixing".into());
+        assert_eq!(line(&app).trim_start_matches('▌').trim(), "fixing");
+        set_activity(&mut app, octo_protocol::ActivityKind::Tool, "Edit a.rs");
+        assert_eq!(line(&app).trim_start_matches('▌').trim(), "Edit a.rs");
+    }
+
+    #[test]
+    fn sidebar_age_sits_at_the_right_edge() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        app.panes[0].info.state_since = octo_protocol::now_ms() - 3 * 3_600_000;
+        set_activity(
+            &mut app,
+            octo_protocol::ActivityKind::Tool,
+            &"修正する".repeat(10),
+        );
+        let mut term = Terminal::new(TestBackend::new(110, 10)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(27, 2)].symbol(), "3");
+        assert_eq!(buf[(28, 2)].symbol(), "h");
+        assert!((0..27).any(|x| buf[(x, 2)].symbol() == "…"));
     }
 
     #[test]
@@ -1990,8 +2287,8 @@ mod tests {
         app.sidebar_order = SidebarOrder::Attention;
         let screen = Rect::new(0, 0, 120, 20);
         assert_eq!(hit(&app, screen, 3, 1), Some(Target::Sidebar(PaneId(3))));
-        assert_eq!(hit(&app, screen, 3, 3), Some(Target::Sidebar(PaneId(1))));
-        assert_eq!(hit(&app, screen, 3, 5), Some(Target::Sidebar(PaneId(2))));
+        assert_eq!(hit(&app, screen, 3, 4), Some(Target::Sidebar(PaneId(1))));
+        assert_eq!(hit(&app, screen, 3, 7), Some(Target::Sidebar(PaneId(2))));
         assert!(render(&app).contains("octo · attention"));
     }
 

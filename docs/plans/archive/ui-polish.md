@@ -1,3 +1,5 @@
+Status: done 2026-12-11
+
 # UI polish: headers, sidebar, split focus
 **Goal:** Show what each agent is doing, for how long, and which tile has focus, without opening the overview.
 **ADR:** amends [0019](../../decisions/0019-themes.md) (sidebar rows); builds on [0016](../../decisions/0016-activity-detail.md) (activity), [0018](../../decisions/0018-manual-splits.md) (splits)
