@@ -6,14 +6,13 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use octo_core::profile::{AgentHooks, AgentProfile, PromptMode};
-use octo_tui::{LayoutOpts, Prefix, SidebarOrder};
+use octo_tui::{Prefix, SidebarOrder};
 use serde::Deserialize;
 
 /// What the config file sets. Anything it leaves out keeps its default.
 #[derive(Debug)]
 pub struct Config {
     pub prefix: Prefix,
-    pub layout: LayoutOpts,
     pub notify_cmd: Option<String>,
     pub agent_hooks: Option<bool>,
     /// Capture the mouse for the whole session (default on).
@@ -28,7 +27,6 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             prefix: Prefix::default(),
-            layout: LayoutOpts::default(),
             notify_cmd: None,
             agent_hooks: None,
             mouse: true,
@@ -42,7 +40,11 @@ impl Default for Config {
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     prefix: Option<String>,
+    /// Accepted and ignored: layouts are manual splits now (ADR 0018), and
+    /// rejecting the keys would stop octo from starting on existing files.
+    #[allow(dead_code)]
     layout: Option<RawLayout>,
+    #[allow(dead_code)]
     max_tiles: Option<i64>,
     notify_cmd: Option<String>,
     agent_hooks: Option<bool>,
@@ -105,17 +107,6 @@ fn parse(text: &str) -> Result<Config> {
         Some(s) => Prefix::parse(&s).map_err(anyhow::Error::msg)?,
         None => Prefix::default(),
     };
-    let mut layout = LayoutOpts::default();
-    match raw.layout {
-        Some(RawLayout::Zoomed) => layout.zoomed = true,
-        Some(RawLayout::Tiled) | None => {}
-    }
-    if let Some(n) = raw.max_tiles {
-        layout.max_tiles = match usize::try_from(n) {
-            Ok(n @ 1..=9) => n,
-            _ => bail!("invalid max_tiles `{n}`: expected 1 to 9"),
-        };
-    }
     let sidebar_order = match raw.sidebar_order.as_deref() {
         None | Some("created") => SidebarOrder::Created,
         Some("attention") => SidebarOrder::Attention,
@@ -151,7 +142,6 @@ fn parse(text: &str) -> Result<Config> {
     }
     Ok(Config {
         prefix,
-        layout,
         notify_cmd: raw.notify_cmd,
         agent_hooks: raw.agent_hooks,
         mouse: raw.mouse.unwrap_or(true),
@@ -172,9 +162,6 @@ mod tests {
     fn empty_file_gives_the_defaults() {
         let config = parse("").unwrap();
         assert_eq!(config.prefix.to_string(), "Ctrl-B");
-        assert_eq!(config.layout, LayoutOpts::default());
-        assert!(!config.layout.zoomed);
-        assert_eq!(config.layout.max_tiles, 4);
         assert_eq!(config.notify_cmd, None);
         assert_eq!(config.agent_hooks, None);
         assert!(config.mouse);
@@ -209,8 +196,6 @@ mod tests {
         assert_eq!(config.notify_cmd.as_deref(), Some("notify-send"));
         assert_eq!(config.agent_hooks, Some(false));
         assert!(!config.mouse);
-        assert!(config.layout.zoomed);
-        assert_eq!(config.layout.max_tiles, 6);
         let [claude, aider] = config.profiles.as_slice() else {
             panic!("{:?}", config.profiles);
         };
@@ -239,18 +224,18 @@ mod tests {
     }
 
     #[test]
+    fn retired_layout_keys_are_accepted_and_ignored() {
+        parse("layout = \"zoomed\"\nmax_tiles = 6").unwrap();
+        parse("layout = \"tiled\"\nmax_tiles = 0").unwrap();
+    }
+
+    #[test]
     fn unknown_keys_and_values_are_rejected() {
         assert!(error("prefx = \"C-a\"").contains("prefx"));
         let profile = "[[profile]]\nname = \"a\"\ncommand = [\"a\"]\n";
         assert!(error(&format!("{profile}cwd = \"/\"")).contains("cwd"));
         assert!(error(&format!("{profile}hooks = \"codex\"")).contains("codex"));
         assert!(error("layout = \"grid\"").contains("grid"));
-        for n in ["0", "10", "-1"] {
-            assert!(
-                error(&format!("max_tiles = {n}")).contains("max_tiles"),
-                "{n}"
-            );
-        }
         assert!(error(&format!("{profile}prompt = \"pasted\"")).contains("pasted"));
     }
 

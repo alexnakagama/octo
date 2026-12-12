@@ -1,6 +1,6 @@
 # ADR 0011: Tiled layouts and per-pane sizing
 
-Status: Accepted
+Status: Superseded by [ADR 0018](0018-manual-splits.md) (the grid and `layout`/`max_tiles`; per-pane sizing stays)
 Date: 2026-12-11
 
 ## Context

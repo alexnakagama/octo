@@ -439,7 +439,6 @@ async fn attach(
         cwd: current_dir(),
         notify,
         prefix: config.prefix,
-        layout: config.layout,
         mouse: config.mouse,
         sidebar_order: config.sidebar_order,
     };

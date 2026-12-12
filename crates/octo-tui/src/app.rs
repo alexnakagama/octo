@@ -12,15 +12,19 @@ use octo_protocol::{
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use ratatui::layout::Rect;
 
 use crate::keys;
 use crate::mirror::PaneMirror;
+use crate::split::{Dir, Side, Splits};
 use crate::view::Target;
 
 /// How long transient status messages stay visible.
 const FLASH_FOR: Duration = Duration::from_secs(4);
 /// Minimum gap between notifications for one pane; state heuristics can flap.
 const NOTIFY_COOLDOWN: Duration = Duration::from_secs(10);
+/// Percent a split grows or shrinks per Shift+arrow.
+const RESIZE_STEP: u16 = 5;
 /// Lines scrolled per wheel notch.
 const WHEEL_LINES: isize = 3;
 
@@ -95,24 +99,6 @@ impl fmt::Display for Prefix {
     }
 }
 
-/// How panes are arranged on screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LayoutOpts {
-    /// Show only the focused pane.
-    pub zoomed: bool,
-    /// Most panes shown at once.
-    pub max_tiles: usize,
-}
-
-impl Default for LayoutOpts {
-    fn default() -> Self {
-        LayoutOpts {
-            zoomed: false,
-            max_tiles: 4,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Send(ClientMsg),
@@ -136,6 +122,14 @@ pub enum Mode {
         /// Give the agent its own git worktree.
         worktree: bool,
     },
+    /// Choosing what fills a new split of the focused pane; the rows are
+    /// [`App::split_choices`].
+    SplitPick {
+        dir: Dir,
+        selected: usize,
+        /// Give a new agent its own git worktree.
+        worktree: bool,
+    },
     /// Looking through the focused pane's history; keys aren't forwarded.
     Scroll,
     /// Reading what the focused pane's agent changed, held in [`App::diff`].
@@ -154,6 +148,15 @@ pub enum Mode {
         workspace: WorkspaceId,
         selected: usize,
     },
+}
+
+/// One row of the split picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitChoice {
+    /// An agent of this workspace that is not on screen.
+    Pane(PaneId),
+    /// A new agent of the profile at this index of [`App::profiles`].
+    New(usize),
 }
 
 /// The entries of [`Mode::WorkspaceMenu`], in order.
@@ -213,15 +216,27 @@ pub struct PaneEntry {
     pub mirror: PaneMirror,
 }
 
+/// What is remembered of a workspace that is not on screen.
+#[derive(Default)]
+struct View {
+    focused: Option<PaneId>,
+    zoomed: bool,
+    splits: Option<Splits>,
+}
+
 pub struct App {
     /// Every pane of the session, in every workspace.
     pub panes: Vec<PaneEntry>,
     pub workspaces: Vec<WorkspaceInfo>,
     /// The workspace on screen.
     pub current: WorkspaceId,
-    /// Focus and zoom remembered for the workspaces that are not on screen.
-    views: HashMap<WorkspaceId, (Option<PaneId>, bool)>,
-    pub focused: Option<PaneId>,
+    /// Focus, zoom and splits remembered for the workspaces that are not on screen.
+    views: HashMap<WorkspaceId, View>,
+    /// Always a leaf of `splits`; no tree means no focus. Change it only
+    /// through [`App::show`].
+    focused: Option<PaneId>,
+    /// The panes on screen, laid out as split tiles.
+    pub splits: Option<Splits>,
     pub mode: Mode,
     /// The text being typed in [`Mode::Prompt`].
     pub input: String,
@@ -236,8 +251,6 @@ pub struct App {
     pub sidebar_order: SidebarOrder,
     /// Show only the focused pane.
     pub zoomed: bool,
-    /// Most panes shown at once when tiled.
-    pub max_tiles: usize,
     pub frame: usize,
     flash: Option<(String, Instant)>,
     /// The size each pane was last asked to be.
@@ -246,23 +259,22 @@ pub struct App {
     sent_default: Option<Size>,
     /// Focus this pane as soon as it appears (we asked for it).
     pending_focus: Option<PaneId>,
+    /// A split asked for by the picker, waiting for its new agent: the pane to
+    /// split and the direction. Cleared when the spawn fails.
+    pending_split: Option<(PaneId, Dir)>,
     /// Actions raised by server messages, drained by [`App::take_actions`].
     queued: Vec<Action>,
     /// When each pane last raised a notification.
     notified: HashMap<PaneId, Instant>,
     cwd: Option<String>,
+    /// A divider being dragged: its split index and the split's area.
+    drag: Option<(usize, Rect)>,
     /// Mouse capture is on for the whole session.
     pub mouse: bool,
 }
 
 impl App {
-    pub fn new(
-        welcome: Welcome,
-        cwd: Option<String>,
-        prefix: Prefix,
-        layout: LayoutOpts,
-        mouse: bool,
-    ) -> Self {
+    pub fn new(welcome: Welcome, cwd: Option<String>, prefix: Prefix, mouse: bool) -> Self {
         let panes: Vec<PaneEntry> = welcome
             .panes
             .into_iter()
@@ -282,11 +294,13 @@ impl App {
         let mut workspaces = welcome.workspaces;
         workspaces.sort_by_key(|w| w.id);
         let current = workspaces.first().map_or(WorkspaceId(1), |w| w.id);
+        let first = panes
+            .iter()
+            .find(|p| p.info.workspace == current)
+            .map(|p| p.info.id);
         App {
-            focused: panes
-                .iter()
-                .find(|p| p.info.workspace == current)
-                .map(|p| p.info.id),
+            focused: first,
+            splits: first.map(Splits::new),
             panes,
             input: String::new(),
             pending_workspace: None,
@@ -300,18 +314,24 @@ impl App {
             prefix,
             show_sidebar: true,
             sidebar_order: SidebarOrder::default(),
-            zoomed: layout.zoomed,
-            max_tiles: layout.max_tiles.max(1),
+            zoomed: false,
             frame: 0,
             flash: None,
             sent_sizes: HashMap::new(),
             sent_default: None,
             pending_focus: None,
+            pending_split: None,
             queued: Vec::new(),
             notified: HashMap::new(),
             cwd,
+            drag: None,
             mouse,
         }
+    }
+
+    /// The pane that gets the keys.
+    pub fn focused(&self) -> Option<PaneId> {
+        self.focused
     }
 
     pub fn focused_entry(&self) -> Option<&PaneEntry> {
@@ -379,26 +399,83 @@ impl App {
         if self.reviewed_pane().is_some() {
             self.leave_review();
         }
-        self.views.insert(self.current, (self.focused, self.zoomed));
+        let view = View {
+            focused: self.focused,
+            zoomed: self.zoomed,
+            splits: self.splits.take(),
+        };
+        self.views.insert(self.current, view);
         self.load_view(id);
     }
 
-    /// Makes `id` the current workspace with its remembered focus and zoom.
+    /// Makes `id` the current workspace with its remembered focus, zoom and
+    /// splits; a workspace seen for the first time shows its first pane.
     fn load_view(&mut self, id: WorkspaceId) {
         self.current = id;
-        let (focus, zoomed) = self.views.get(&id).copied().unwrap_or((None, false));
-        self.focused = focus
-            .filter(|f| self.workspace_of(*f) == Some(id))
-            .or_else(|| self.current_panes().next().map(|p| p.info.id));
-        self.zoomed = zoomed;
+        let view = self.views.remove(&id).unwrap_or_default();
+        self.zoomed = view.zoomed;
+        let saved = view
+            .splits
+            .filter(|t| t.leaves().iter().all(|&p| self.workspace_of(p) == Some(id)));
+        self.splits = saved.or_else(|| self.current_panes().next().map(|p| Splits::new(p.info.id)));
+        self.focused = self.splits.as_ref().and_then(|t| {
+            view.focused
+                .filter(|&f| t.contains(f))
+                .or_else(|| t.leaves().first().copied())
+        });
     }
 
-    /// Focuses `id`, switching to its workspace first when it is elsewhere.
-    fn focus_pane(&mut self, id: PaneId) {
+    /// Puts `id` on screen and focuses it, switching to its workspace first
+    /// when it is elsewhere. A pane that is already in a split is just
+    /// focused; any other replaces the focused one, which keeps running.
+    pub fn show(&mut self, id: PaneId) {
         if let Some(ws) = self.workspace_of(id) {
             self.switch_workspace(ws);
         }
+        if self.reviewed_pane().is_some_and(|pane| pane != id) {
+            self.leave_review();
+        }
+        if self.mode == Mode::Scroll && self.focused != Some(id) {
+            let leave = self.leave_scroll();
+            self.queued.extend(leave);
+        }
+        let placed = match (self.splits.as_mut(), self.focused) {
+            (Some(tree), _) if tree.contains(id) => true,
+            (Some(tree), Some(at)) => tree.replace(at, id),
+            _ => false,
+        };
+        if !placed {
+            self.splits = Some(Splits::new(id));
+        }
         self.focused = Some(id);
+    }
+
+    /// Like [`App::show`], but a pane that isn't on screen gets a new split of
+    /// `at` instead of replacing the focused leaf. Falls back to `show` when
+    /// `at` is no longer on screen.
+    fn show_split(&mut self, id: PaneId, at: PaneId, dir: Dir) {
+        if self.workspace_of(id).is_some_and(|ws| ws == self.current)
+            && let Some(tree) = self.splits.as_mut()
+            && !tree.contains(id)
+            && tree.split(at, dir, id)
+        {
+            self.zoomed = false;
+        }
+        self.show(id);
+    }
+
+    /// The rows of the split picker: this workspace's agents that are not on
+    /// screen, then one new agent per profile.
+    pub fn split_choices(&self) -> Vec<SplitChoice> {
+        let shown = self.splits.as_ref().map(Splits::leaves).unwrap_or_default();
+        let hidden = self
+            .panes
+            .iter()
+            .filter(|p| p.info.workspace == self.current && !shown.contains(&p.info.id))
+            .map(|p| SplitChoice::Pane(p.info.id));
+        hidden
+            .chain((0..self.profiles.len()).map(SplitChoice::New))
+            .collect()
     }
 
     pub fn flash(&self) -> Option<&str> {
@@ -443,24 +520,6 @@ impl App {
         {
             self.flash = None;
         }
-    }
-
-    /// The panes to draw when `fits` tiles fit on screen: only the focused one
-    /// when zoomed, else a window of consecutive panes containing it.
-    pub fn visible(&self, fits: usize) -> Vec<PaneId> {
-        let Some(focus) = self.focused_index() else {
-            return Vec::new();
-        };
-        if self.zoomed {
-            return self
-                .current_panes()
-                .nth(focus)
-                .map_or(Vec::new(), |p| vec![p.info.id]);
-        }
-        let n = self.max_tiles.min(fits).max(1);
-        let ids: Vec<PaneId> = self.current_panes().map(|p| p.info.id).collect();
-        let start = (focus / n * n).min(ids.len().saturating_sub(n));
-        ids.into_iter().skip(start).take(n).collect()
     }
 
     /// Records the sizes wanted for new panes (`default`) and for the visible
@@ -566,12 +625,16 @@ impl App {
             }
             ServerMsg::Spawned { pane } => {
                 if self.panes.iter().any(|p| p.info.id == pane) {
-                    self.focus_new(pane);
+                    self.show_new(pane);
                 } else {
                     self.pending_focus = Some(pane);
                 }
             }
-            ServerMsg::Error { message } | ServerMsg::Notice { message } => self.set_flash(message),
+            ServerMsg::Error { message } => {
+                self.pending_split = None;
+                self.set_flash(message);
+            }
+            ServerMsg::Notice { message } => self.set_flash(message),
             ServerMsg::Diff {
                 pane,
                 text,
@@ -641,6 +704,14 @@ impl App {
         self.mode = Mode::Diff;
     }
 
+    /// Shows an agent we spawned, in the split the picker asked for if any.
+    fn show_new(&mut self, id: PaneId) {
+        match self.pending_split.take() {
+            Some((at, dir)) => self.show_split(id, at, dir),
+            None => self.show(id),
+        }
+    }
+
     /// The pane the diff view or the confirmation prompt is about.
     fn reviewed_pane(&self) -> Option<PaneId> {
         match self.mode {
@@ -671,26 +742,12 @@ impl App {
             );
         }
         let here = self.workspace_of(id) == Some(self.current);
-        if (self.focused.is_none() && here) || self.pending_focus == Some(id) {
-            self.focus_new(id);
+        if self.pending_focus == Some(id) {
             self.pending_focus = None;
+            self.show_new(id);
+        } else if self.focused.is_none() && here {
+            self.show(id);
         }
-    }
-
-    /// Moves focus because the server said so, which ends scroll mode and any
-    /// review of another pane.
-    fn focus_new(&mut self, id: PaneId) {
-        if let Some(ws) = self.workspace_of(id) {
-            self.switch_workspace(ws);
-        }
-        if self.reviewed_pane().is_some_and(|pane| pane != id) {
-            self.leave_review();
-        }
-        if self.mode == Mode::Scroll && self.focused != Some(id) {
-            let leave = self.leave_scroll();
-            self.queued.extend(leave);
-        }
-        self.focused = Some(id);
     }
 
     fn remove(&mut self, id: PaneId) {
@@ -708,15 +765,58 @@ impl App {
         self.panes.remove(pos);
         self.notified.remove(&id);
         self.sent_sizes.remove(&id);
-        if let Some(at) = here {
+        self.prune_views(id);
+        if self.splits.as_ref().is_some_and(|t| t.contains(id))
+            && let Some(tree) = self.splits.take()
+        {
+            let (rest, sibling) = tree.remove(id);
+            self.splits = rest;
+            if self.focused == Some(id) {
+                self.focused = sibling;
+            }
+        }
+        if let Some(at) = here
+            && self.splits.is_none()
+        {
+            // The only split: fall back to the sidebar neighbour.
             let ids: Vec<PaneId> = self.current_panes().map(|p| p.info.id).collect();
             self.focused = ids.get(at.min(ids.len().saturating_sub(1))).copied();
+            self.splits = self.focused.map(Splits::new);
         }
         if let Mode::Overview { selected } = self.mode {
             let last = self.panes.len().saturating_sub(1);
             self.mode = Mode::Overview {
                 selected: selected.min(last),
             };
+        }
+    }
+
+    /// Drops pane `id` from the trees saved for workspaces that are not on
+    /// screen, so none keeps a dead leaf.
+    fn prune_views(&mut self, id: PaneId) {
+        let others: Vec<(WorkspaceId, Option<PaneId>)> = self
+            .views
+            .iter()
+            .filter(|(_, v)| v.splits.as_ref().is_some_and(|t| t.contains(id)))
+            .map(|(&w, _)| {
+                let first = self
+                    .panes
+                    .iter()
+                    .find(|p| p.info.workspace == w)
+                    .map(|p| p.info.id);
+                (w, first)
+            })
+            .collect();
+        for (w, first) in others {
+            let Some(view) = self.views.get_mut(&w) else {
+                continue;
+            };
+            let (rest, sibling) = view.splits.take().map_or((None, None), |t| t.remove(id));
+            // Last leaf gone: fall back to another pane of that workspace.
+            view.splits = rest.or_else(|| first.map(Splits::new));
+            if view.focused == Some(id) {
+                view.focused = sibling.or(first);
+            }
         }
     }
 
@@ -750,7 +850,7 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(&id) = order.get(selected) {
-                    self.focus_pane(id);
+                    self.show(id);
                 }
                 self.mode = Mode::Normal;
             }
@@ -758,6 +858,44 @@ impl App {
             _ => {}
         }
         Vec::new()
+    }
+
+    fn split_count(&self) -> usize {
+        self.splits.as_ref().map_or(0, |t| t.leaves().len())
+    }
+
+    /// Focuses the split next to the focused one, if there is one.
+    fn focus_side(&mut self, side: Side) {
+        let next = self
+            .focused
+            .zip(self.splits.as_ref())
+            .and_then(|(f, tree)| tree.neighbour(f, side));
+        if let Some(id) = next {
+            self.show(id);
+        }
+    }
+
+    fn resize_focused(&mut self, side: Side) {
+        if let (Some(f), Some(tree)) = (self.focused, self.splits.as_mut()) {
+            tree.resize(f, side, RESIZE_STEP);
+        }
+    }
+
+    /// Removes the focused split; its agent keeps running.
+    fn unsplit(&mut self) {
+        if self.split_count() < 2 {
+            self.set_flash("no split to remove");
+            return;
+        }
+        let (Some(f), Some(tree)) = (self.focused, self.splits.take()) else {
+            return;
+        };
+        let (rest, sibling) = tree.remove(f);
+        self.splits = rest;
+        match sibling {
+            Some(id) => self.show(id),
+            None => self.focused = None,
+        }
     }
 
     fn focus_offset(&mut self, delta: isize) {
@@ -770,7 +908,7 @@ impl App {
             .and_then(|f| ids.iter().position(|&id| id == f))
             .unwrap_or(0);
         let next = (cur as isize + delta).rem_euclid(ids.len() as isize) as usize;
-        self.focused = Some(ids[next]);
+        self.show(ids[next]);
     }
 
     /// Panes that need attention: permission prompts first, then longest-waiting
@@ -804,7 +942,7 @@ impl App {
             .focused
             .and_then(|f| list.iter().position(|&id| id == f))
             .map_or(0, |i| (i + 1) % list.len());
-        self.focus_pane(list[next]);
+        self.show(list[next]);
     }
 
     pub fn on_paste(&mut self, text: String) -> Vec<Action> {
@@ -833,6 +971,11 @@ impl App {
                 self.on_key_prefix(key)
             }
             Mode::Spawn { selected, worktree } => self.on_key_spawn(key, selected, worktree),
+            Mode::SplitPick {
+                dir,
+                selected,
+                worktree,
+            } => self.on_key_split_pick(key, dir, selected, worktree),
             Mode::Scroll => self.on_key_scroll(key),
             Mode::Diff => self.on_key_diff(key),
             Mode::Confirm(pending) => self.on_key_confirm(key, pending),
@@ -990,6 +1133,30 @@ impl App {
     /// Handles a mouse event already resolved to a [`Target`] by `view::hit`.
     /// Left presses focus tiles, toggle zoom and pick overview rows.
     pub fn on_mouse(&mut self, ev: MouseEvent, target: Option<Target>) -> Vec<Action> {
+        // A drag in progress is ours: the program under the pointer must not
+        // see it.
+        if let Some((index, area)) = self.drag {
+            match ev.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    let width = u32::from(area.width.max(1));
+                    let x = u32::from(ev.column.saturating_sub(area.x)).min(width);
+                    let ratio = u16::try_from(x * 100 / width).unwrap_or(100);
+                    if let Some(tree) = self.splits.as_mut() {
+                        tree.set_ratio(index, ratio);
+                    }
+                }
+                MouseEventKind::Up(_) => self.drag = None,
+                _ => {}
+            }
+            return Vec::new();
+        }
+        if ev.kind == MouseEventKind::Down(MouseButton::Left)
+            && let Some(Target::Divider { index, area }) = target
+            && matches!(self.mode, Mode::Normal | Mode::Scroll | Mode::Diff)
+        {
+            self.drag = Some((index, area));
+            return Vec::new();
+        }
         if let Some(actions) = self.on_wheel_or_passthrough(&ev, target) {
             return actions;
         }
@@ -1000,7 +1167,7 @@ impl App {
             match target {
                 Some(Target::OverviewRow(i)) => {
                     if let Some(&id) = self.overview_order().get(i) {
-                        self.focus_pane(id);
+                        self.show(id);
                     }
                     self.mode = Mode::Normal;
                 }
@@ -1039,7 +1206,7 @@ impl App {
                 } else {
                     Vec::new()
                 };
-                self.focus_new(id);
+                self.show(id);
                 actions
             }
             _ => Vec::new(),
@@ -1116,7 +1283,7 @@ impl App {
             if self.mode == Mode::Scroll {
                 actions = self.leave_scroll();
             }
-            self.focus_new(pane);
+            self.show(pane);
         }
         if dir > 0 {
             if self.mode != Mode::Scroll {
@@ -1289,6 +1456,24 @@ impl App {
                     };
                 }
             }
+            KeyCode::Char('|') => self.open_split_pick(Dir::Right),
+            KeyCode::Char('-') => self.open_split_pick(Dir::Down),
+            KeyCode::Char('0') => self.unsplit(),
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
+                if self.split_count() > 1 =>
+            {
+                let side = match key.code {
+                    KeyCode::Left => Side::Left,
+                    KeyCode::Right => Side::Right,
+                    KeyCode::Up => Side::Up,
+                    _ => Side::Down,
+                };
+                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    self.resize_focused(side);
+                } else {
+                    self.focus_side(side);
+                }
+            }
             KeyCode::Char('n') | KeyCode::Char('j') | KeyCode::Right | KeyCode::Down => {
                 self.focus_offset(1);
             }
@@ -1381,29 +1566,97 @@ impl App {
         Vec::new()
     }
 
+    /// The request to start an agent of the profile at index `profile` in the
+    /// current workspace.
+    fn spawn_request(&self, profile: usize, worktree: bool) -> Option<SpawnRequest> {
+        let profile = self.profiles.get(profile)?;
+        let ws_cwd = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == self.current)
+            .and_then(|w| w.cwd.as_ref());
+        Some(SpawnRequest {
+            cwd: if ws_cwd.is_some() {
+                None
+            } else {
+                self.cwd.clone()
+            },
+            workspace: Some(self.current),
+            worktree,
+            ..SpawnRequest::profile(profile.clone())
+        })
+    }
+
+    /// Opens the split picker for the focused pane.
+    pub(crate) fn open_split_pick(&mut self, dir: Dir) {
+        if self.focused.is_some() {
+            self.mode = Mode::SplitPick {
+                dir,
+                selected: 0,
+                worktree: false,
+            };
+        }
+    }
+
+    fn on_key_split_pick(
+        &mut self,
+        key: KeyEvent,
+        dir: Dir,
+        selected: usize,
+        worktree: bool,
+    ) -> Vec<Action> {
+        let len = self.split_choices().len();
+        let set = |app: &mut App, selected: usize, worktree: bool| {
+            app.mode = Mode::SplitPick {
+                dir,
+                selected,
+                worktree,
+            };
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                set(self, (selected + len - 1) % len.max(1), worktree)
+            }
+            KeyCode::Down | KeyCode::Char('j') => set(self, (selected + 1) % len.max(1), worktree),
+            KeyCode::Char('w') => set(self, selected, !worktree),
+            KeyCode::Enter => return self.choose_split(dir, selected, worktree),
+            KeyCode::Char(d @ '1'..='9') => {
+                return self.choose_split(dir, usize::from(d as u8 - b'1'), worktree);
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn choose_split(&mut self, dir: Dir, index: usize, worktree: bool) -> Vec<Action> {
+        self.mode = Mode::Normal;
+        let (Some(at), Some(choice)) = (self.focused, self.split_choices().get(index).copied())
+        else {
+            return Vec::new();
+        };
+        match choice {
+            SplitChoice::Pane(id) => {
+                self.show_split(id, at, dir);
+                Vec::new()
+            }
+            SplitChoice::New(profile) => {
+                let Some(req) = self.spawn_request(profile, worktree) else {
+                    return Vec::new();
+                };
+                self.pending_split = Some((at, dir));
+                vec![Action::Send(ClientMsg::Spawn(req))]
+            }
+        }
+    }
+
     fn on_key_spawn(&mut self, key: KeyEvent, selected: usize, worktree: bool) -> Vec<Action> {
         let len = self.profiles.len();
         let choose = |app: &mut App, i: usize| {
             app.mode = Mode::Normal;
-            let Some(profile) = app.profiles.get(i) else {
-                return Vec::new();
-            };
-            let ws_cwd = app
-                .workspaces
-                .iter()
-                .find(|w| w.id == app.current)
-                .and_then(|w| w.cwd.as_ref());
-            let req = SpawnRequest {
-                cwd: if ws_cwd.is_some() {
-                    None
-                } else {
-                    app.cwd.clone()
-                },
-                workspace: Some(app.current),
-                worktree,
-                ..SpawnRequest::profile(profile.clone())
-            };
-            vec![Action::Send(ClientMsg::Spawn(req))]
+            app.spawn_request(i, worktree)
+                .map(|req| vec![Action::Send(ClientMsg::Spawn(req))])
+                .unwrap_or_default()
         };
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
@@ -1438,6 +1691,7 @@ mod tests {
     use octo_protocol::AgentState;
 
     use super::*;
+    use crate::split::Dir;
 
     fn info(id: u32, state: AgentState) -> PaneInfo {
         PaneInfo {
@@ -1493,30 +1747,171 @@ mod tests {
             },
             Some("/repo".into()),
             Prefix::default(),
-            LayoutOpts::default(),
             false,
         )
     }
 
     #[test]
+    fn split_pick_lists_hidden_agents_then_profiles() {
+        let mut a = app(vec![
+            info(1, AgentState::Idle),
+            info(2, AgentState::Idle),
+            in_ws(3, 2, AgentState::Idle),
+        ]);
+        assert_eq!(
+            a.split_choices(),
+            vec![
+                SplitChoice::Pane(PaneId(2)),
+                SplitChoice::New(0),
+                SplitChoice::New(1)
+            ]
+        );
+        a.open_split_pick(Dir::Right);
+        a.on_key(press(KeyCode::Enter));
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(
+            a.splits.as_ref().unwrap().leaves(),
+            vec![PaneId(1), PaneId(2)]
+        );
+        assert_eq!(a.focused(), Some(PaneId(2)));
+    }
+
+    #[test]
+    fn split_pick_escape_leaves_the_layout() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.open_split_pick(Dir::Down);
+        a.on_key(press(KeyCode::Esc));
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.splits.as_ref().unwrap().leaves(), vec![PaneId(1)]);
+    }
+
+    #[test]
+    fn split_pick_new_agent_splits_when_it_arrives_in_either_order() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.open_split_pick(Dir::Right);
+        let out = a.on_key(press(KeyCode::Enter));
+        assert!(matches!(out[..], [Action::Send(ClientMsg::Spawn(_))]));
+        a.on_server(ServerMsg::Spawned { pane: PaneId(2) });
+        a.on_server(ServerMsg::PaneAdded(info(2, AgentState::Starting)));
+        assert_eq!(
+            a.splits.as_ref().unwrap().leaves(),
+            vec![PaneId(1), PaneId(2)]
+        );
+        assert_eq!(a.focused(), Some(PaneId(2)));
+
+        a.open_split_pick(Dir::Down);
+        a.on_key(press(KeyCode::Enter));
+        a.on_server(ServerMsg::PaneAdded(info(3, AgentState::Starting)));
+        a.on_server(ServerMsg::Spawned { pane: PaneId(3) });
+        assert_eq!(a.splits.as_ref().unwrap().leaves().len(), 3);
+        assert_eq!(a.focused(), Some(PaneId(3)));
+    }
+
+    #[test]
+    fn split_pick_error_clears_the_pending_split() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.open_split_pick(Dir::Right);
+        a.on_key(press(KeyCode::Enter));
+        a.on_server(ServerMsg::Error {
+            message: "no".into(),
+        });
+        a.on_server(ServerMsg::PaneAdded(info(2, AgentState::Idle)));
+        a.on_server(ServerMsg::Spawned { pane: PaneId(2) });
+        assert_eq!(a.splits.as_ref().unwrap().leaves(), vec![PaneId(2)]);
+    }
+
+    #[test]
+    fn split_pick_target_gone_falls_back_to_show() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.open_split_pick(Dir::Right);
+        a.on_key(press(KeyCode::Down));
+        a.on_key(press(KeyCode::Enter));
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
+        a.on_server(ServerMsg::PaneAdded(info(3, AgentState::Idle)));
+        a.on_server(ServerMsg::Spawned { pane: PaneId(3) });
+        assert_eq!(a.focused(), Some(PaneId(3)));
+        assert!(a.splits.as_ref().unwrap().contains(PaneId(3)));
+    }
+
+    #[test]
+    fn prefix_pipe_and_dash_open_the_picker() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('|')));
+        assert!(matches!(
+            a.mode,
+            Mode::SplitPick {
+                dir: Dir::Right,
+                ..
+            }
+        ));
+        a.on_key(press(KeyCode::Esc));
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('-')));
+        assert!(matches!(a.mode, Mode::SplitPick { dir: Dir::Down, .. }));
+    }
+
+    #[test]
+    fn prefix_arrows_move_between_splits_and_zero_removes() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.show_split(PaneId(2), PaneId(1), Dir::Right);
+        assert_eq!(a.focused(), Some(PaneId(2)));
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Left));
+        assert_eq!(a.focused(), Some(PaneId(1)));
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Right));
+        assert_eq!(a.focused(), Some(PaneId(2)));
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('0')));
+        assert_eq!(a.splits.as_ref().unwrap().leaves(), vec![PaneId(1)]);
+        assert_eq!(a.focused(), Some(PaneId(1)));
+        assert_eq!(a.panes.len(), 2);
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('0')));
+        assert!(a.flash().is_some());
+        assert_eq!(a.splits.as_ref().unwrap().leaves(), vec![PaneId(1)]);
+    }
+
+    #[test]
+    fn prefix_arrows_with_one_split_keep_next_and_previous() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Down));
+        assert_eq!(a.focused(), Some(PaneId(2)));
+    }
+
+    #[test]
+    fn prefix_shift_arrows_resize() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.show_split(PaneId(2), PaneId(1), Dir::Right);
+        let area = ratatui::layout::Rect::new(0, 0, 101, 40);
+        let before = a.splits.as_ref().unwrap().areas(area)[0].1.width;
+        a.on_key(prefix());
+        a.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        let after = a.splits.as_ref().unwrap().areas(area)[0].1.width;
+        assert_ne!(before, after);
+    }
+
+    #[test]
     fn switch_keeps_focus_per_workspace() {
         let mut a = two_workspaces();
-        a.focused = Some(PaneId(2));
+        a.show(PaneId(2));
         a.zoomed = true;
         a.switch_workspace(WorkspaceId(2));
-        assert_eq!(a.focused, Some(PaneId(3)));
+        assert_eq!(a.focused(), Some(PaneId(3)));
         assert!(!a.zoomed);
-        a.focused = Some(PaneId(4));
+        a.show(PaneId(4));
         a.switch_workspace(WorkspaceId(1));
-        assert_eq!(a.focused, Some(PaneId(2)));
+        assert_eq!(a.focused(), Some(PaneId(2)));
         assert!(a.zoomed);
         a.switch_workspace(WorkspaceId(2));
-        assert_eq!(a.focused, Some(PaneId(4)));
+        assert_eq!(a.focused(), Some(PaneId(4)));
         a.on_server(ServerMsg::WorkspaceRemoved {
             workspace: WorkspaceId(2),
         });
         assert_eq!(a.current, WorkspaceId(1));
-        assert_eq!(a.focused, Some(PaneId(2)));
+        assert_eq!(a.focused(), Some(PaneId(2)));
     }
 
     #[test]
@@ -1525,26 +1920,111 @@ mod tests {
         a.on_server(ServerMsg::PaneUpdated(in_ws(4, 2, AgentState::Waiting)));
         a.focus_next_waiting();
         assert_eq!(a.current, WorkspaceId(2));
-        assert_eq!(a.focused, Some(PaneId(4)));
+        assert_eq!(a.focused(), Some(PaneId(4)));
         a.switch_workspace(WorkspaceId(1));
         a.mode = Mode::Overview { selected: 0 };
         a.on_key(press(KeyCode::Enter));
         assert_eq!(a.current, WorkspaceId(2));
-        assert_eq!(a.focused, Some(PaneId(4)));
+        assert_eq!(a.focused(), Some(PaneId(4)));
     }
 
     #[test]
-    fn visible_only_current() {
+    fn only_current_workspace_is_on_screen() {
         let mut a = two_workspaces();
-        assert_eq!(a.visible(4), vec![PaneId(1), PaneId(2)]);
-        a.focus_offset(1);
-        a.focus_offset(1);
-        assert_eq!(a.focused, Some(PaneId(1)));
+        assert_eq!(a.splits.as_ref().unwrap().leaves(), vec![PaneId(1)]);
         a.switch_workspace(WorkspaceId(2));
-        assert_eq!(a.visible(4), vec![PaneId(3), PaneId(4)]);
+        assert_eq!(a.splits.as_ref().unwrap().leaves(), vec![PaneId(3)]);
         // A pane that appears elsewhere doesn't steal focus.
         a.on_server(ServerMsg::PaneAdded(info(5, AgentState::Idle)));
-        assert_eq!(a.focused, Some(PaneId(3)));
+        assert_eq!(a.focused(), Some(PaneId(3)));
+        assert_eq!(a.splits.as_ref().unwrap().leaves(), vec![PaneId(3)]);
+    }
+
+    #[test]
+    fn show_replaces_the_focused_leaf_or_focuses_a_visible_one() {
+        let mut a = app(vec![
+            info(1, AgentState::Idle),
+            info(2, AgentState::Idle),
+            info(3, AgentState::Idle),
+        ]);
+        a.splits
+            .as_mut()
+            .unwrap()
+            .split(PaneId(1), Dir::Right, PaneId(2));
+        a.show(PaneId(2));
+        assert_eq!(a.focused(), Some(PaneId(2)));
+        a.show(PaneId(3));
+        assert_eq!(a.focused(), Some(PaneId(3)));
+        assert_eq!(
+            a.splits.as_ref().unwrap().leaves(),
+            vec![PaneId(1), PaneId(3)]
+        );
+        a.show(PaneId(1));
+        assert_eq!(
+            a.splits.as_ref().unwrap().leaves(),
+            vec![PaneId(1), PaneId(3)]
+        );
+        assert_eq!(a.focused(), Some(PaneId(1)));
+    }
+
+    #[test]
+    fn new_agent_replaces_the_focused_leaf() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.pending_focus = Some(PaneId(3));
+        a.on_server(ServerMsg::PaneAdded(info(3, AgentState::Idle)));
+        assert_eq!(a.focused(), Some(PaneId(3)));
+        assert_eq!(a.splits.as_ref().unwrap().leaves(), vec![PaneId(3)]);
+    }
+
+    #[test]
+    fn removing_a_split_focuses_its_sibling() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.splits
+            .as_mut()
+            .unwrap()
+            .split(PaneId(1), Dir::Right, PaneId(2));
+        a.show(PaneId(2));
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(2) });
+        assert_eq!(a.focused(), Some(PaneId(1)));
+        assert_eq!(a.splits.as_ref().unwrap().leaves(), vec![PaneId(1)]);
+        // Lone leaf: the sidebar neighbour takes over.
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
+        assert_eq!(a.focused(), None);
+        assert!(a.splits.is_none());
+    }
+
+    #[test]
+    fn removing_the_lone_leaf_falls_back_to_the_neighbour() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
+        assert_eq!(a.focused(), Some(PaneId(2)));
+        assert_eq!(a.splits.as_ref().unwrap().leaves(), vec![PaneId(2)]);
+    }
+
+    #[test]
+    fn background_removal_prunes_saved_trees() {
+        let mut a = two_workspaces();
+        a.switch_workspace(WorkspaceId(2));
+        a.splits
+            .as_mut()
+            .unwrap()
+            .split(PaneId(3), Dir::Down, PaneId(4));
+        a.switch_workspace(WorkspaceId(1));
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(4) });
+        a.switch_workspace(WorkspaceId(2));
+        assert_eq!(a.splits.as_ref().unwrap().leaves(), vec![PaneId(3)]);
+        assert_eq!(a.focused(), Some(PaneId(3)));
+        // A focused leaf removed in the background hands focus to its sibling.
+        a.splits
+            .as_mut()
+            .unwrap()
+            .split(PaneId(3), Dir::Down, PaneId(4));
+        a.on_server(ServerMsg::PaneAdded(in_ws(4, 2, AgentState::Idle)));
+        a.show(PaneId(4));
+        a.switch_workspace(WorkspaceId(1));
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(4) });
+        a.switch_workspace(WorkspaceId(2));
+        assert_eq!(a.focused(), Some(PaneId(3)));
     }
 
     fn press(code: KeyCode) -> KeyEvent {
@@ -1600,7 +2080,7 @@ mod tests {
     #[test]
     fn typing_goes_to_focused_pane() {
         let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
-        assert_eq!(a.focused, Some(PaneId(1)));
+        assert_eq!(a.focused(), Some(PaneId(1)));
         let actions = a.on_key(press(KeyCode::Char('x')));
         assert_eq!(
             actions,
@@ -1617,7 +2097,7 @@ mod tests {
         a.on_key(prefix());
         assert_eq!(a.mode, Mode::Prefix);
         a.on_key(press(KeyCode::Char('n')));
-        assert_eq!(a.focused, Some(PaneId(2)));
+        assert_eq!(a.focused(), Some(PaneId(2)));
         assert_eq!(a.mode, Mode::Normal);
 
         a.on_key(prefix());
@@ -1736,13 +2216,13 @@ mod tests {
         a.on_key(prefix());
         a.on_key(press(KeyCode::Char('S')));
         assert_eq!(a.sidebar_order, SidebarOrder::Attention);
-        a.focused = Some(PaneId(2));
+        a.show(PaneId(2));
         a.on_key(prefix());
         a.on_key(press(KeyCode::Char('n')));
-        assert_eq!(a.focused, Some(PaneId(3)));
+        assert_eq!(a.focused(), Some(PaneId(3)));
         a.on_key(prefix());
         a.on_key(press(KeyCode::Char('n')));
-        assert_eq!(a.focused, Some(PaneId(1)));
+        assert_eq!(a.focused(), Some(PaneId(1)));
         a.on_key(prefix());
         a.on_key(press(KeyCode::Char('S')));
         assert_eq!(a.sidebar_order, SidebarOrder::Created);
@@ -1901,7 +2381,7 @@ mod tests {
         ]);
         a.on_key(prefix());
         a.on_key(press(KeyCode::Char('a')));
-        assert_eq!(a.focused, Some(PaneId(3)));
+        assert_eq!(a.focused(), Some(PaneId(3)));
         assert_eq!(a.waiting_count(), 1);
     }
 
@@ -1922,7 +2402,7 @@ mod tests {
         for _ in 0..4 {
             a.on_key(prefix());
             a.on_key(press(KeyCode::Char('a')));
-            seen.push(a.focused);
+            seen.push(a.focused());
         }
         let ids = [3, 4, 2, 3].map(|n| Some(PaneId(n)));
         assert_eq!(seen, ids);
@@ -1950,7 +2430,7 @@ mod tests {
         assert_eq!(a.overview_order(), ids([3, 2, 1, 4]));
         a.on_key(prefix());
         a.on_key(press(KeyCode::Char('a')));
-        assert_eq!(a.focused, Some(PaneId(3)));
+        assert_eq!(a.focused(), Some(PaneId(3)));
     }
 
     #[test]
@@ -1960,7 +2440,7 @@ mod tests {
             info(2, AgentState::Waiting),
             info(3, AgentState::Idle),
         ]);
-        assert_eq!(a.focused, Some(PaneId(1)));
+        assert_eq!(a.focused(), Some(PaneId(1)));
         a.on_key(prefix());
         a.on_key(press(KeyCode::Char('o')));
         // order: 2 (waiting), 1, 3; pane 1 is focused -> index 1
@@ -1970,7 +2450,7 @@ mod tests {
         assert_eq!(a.mode, Mode::Overview { selected: 2 });
         a.on_key(press(KeyCode::Enter));
         assert_eq!(a.mode, Mode::Normal);
-        assert_eq!(a.focused, Some(PaneId(3)));
+        assert_eq!(a.focused(), Some(PaneId(3)));
     }
 
     #[test]
@@ -1983,27 +2463,27 @@ mod tests {
         assert_eq!(a.mode, Mode::Overview { selected: 0 });
         a.on_key(press(KeyCode::Esc));
         assert_eq!(a.mode, Mode::Normal);
-        assert_eq!(a.focused, Some(PaneId(1)));
+        assert_eq!(a.focused(), Some(PaneId(1)));
     }
 
     #[test]
     fn spawned_pane_gets_focus_even_if_reply_comes_first() {
         let mut a = app(vec![info(1, AgentState::Idle)]);
         a.on_server(ServerMsg::Spawned { pane: PaneId(2) });
-        assert_eq!(a.focused, Some(PaneId(1)));
+        assert_eq!(a.focused(), Some(PaneId(1)));
         a.on_server(ServerMsg::PaneAdded(info(2, AgentState::Starting)));
-        assert_eq!(a.focused, Some(PaneId(2)));
+        assert_eq!(a.focused(), Some(PaneId(2)));
     }
 
     #[test]
     fn removal_moves_focus_and_resync_replaces_panes() {
         let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
         a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
-        assert_eq!(a.focused, Some(PaneId(2)));
+        assert_eq!(a.focused(), Some(PaneId(2)));
         a.on_server(ServerMsg::Panes(vec![info(3, AgentState::Idle)]));
         let ids: Vec<u32> = a.panes.iter().map(|p| p.info.id.0).collect();
         assert_eq!(ids, vec![3]);
-        assert_eq!(a.focused, Some(PaneId(3)));
+        assert_eq!(a.focused(), Some(PaneId(3)));
     }
 
     fn waiting_notification(id: u32) -> Action {
@@ -2114,34 +2594,45 @@ mod tests {
     }
 
     #[test]
-    fn zoom_toggles_visible_set() {
+    fn zoom_shows_only_the_focused_tile() {
         let mut a = app(vec![
             info(1, AgentState::Idle),
             info(2, AgentState::Idle),
             info(3, AgentState::Idle),
         ]);
-        a.focused = Some(PaneId(2));
-        assert_eq!(a.visible(4), vec![PaneId(1), PaneId(2), PaneId(3)]);
+        a.splits
+            .as_mut()
+            .unwrap()
+            .split(PaneId(1), Dir::Right, PaneId(2));
+        a.show(PaneId(2));
+        let main = ratatui::layout::Rect::new(0, 0, 100, 30);
+        let ids = |a: &App| {
+            crate::view::tile_areas(a, main)
+                .iter()
+                .map(|t| t.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&a), vec![PaneId(1), PaneId(2)]);
         command(&mut a, 'z');
         assert!(a.zoomed);
-        assert_eq!(a.visible(4), vec![PaneId(2)]);
+        assert_eq!(ids(&a), vec![PaneId(2)]);
         command(&mut a, 'z');
-        assert_eq!(a.visible(4).len(), 3);
+        assert_eq!(ids(&a).len(), 2);
     }
 
     #[test]
-    fn visible_window_follows_focus() {
-        let panes = (1..=6).map(|i| info(i, AgentState::Idle)).collect();
-        let mut a = app(panes);
-        a.max_tiles = 4;
-        assert_eq!(a.visible(4), (1..=4).map(PaneId).collect::<Vec<_>>());
-        a.focused = Some(PaneId(6));
-        let v = a.visible(4);
-        assert_eq!(v.len(), 4);
-        assert!(v.contains(&PaneId(6)));
-        // fewer fit than the cap
-        a.focused = Some(PaneId(1));
-        assert_eq!(a.visible(2), vec![PaneId(1), PaneId(2)]);
+    fn small_screens_show_only_the_focused_tile() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.splits
+            .as_mut()
+            .unwrap()
+            .split(PaneId(1), Dir::Right, PaneId(2));
+        a.show(PaneId(2));
+        let tiles = crate::view::tile_areas(&a, ratatui::layout::Rect::new(0, 0, 30, 10));
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].0, PaneId(2));
+        // The tree is kept for when there is room.
+        assert_eq!(a.splits.as_ref().unwrap().leaves().len(), 2);
     }
 
     /// An app in scroll mode on pane 1, which has 3 rows and 7 of history.
@@ -2226,7 +2717,7 @@ mod tests {
 
     fn two() -> App {
         let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
-        a.focused = Some(PaneId(1));
+        a.show(PaneId(1));
         a
     }
 
@@ -2234,9 +2725,9 @@ mod tests {
     fn mouse_click_focuses_other_pane_and_header_toggles_zoom() {
         let mut a = two();
         a.on_mouse(click(), Some(Target::Sidebar(PaneId(2))));
-        assert_eq!(a.focused, Some(PaneId(2)));
+        assert_eq!(a.focused(), Some(PaneId(2)));
         a.on_mouse(click(), Some(Target::Header(PaneId(1))));
-        assert_eq!(a.focused, Some(PaneId(1)));
+        assert_eq!(a.focused(), Some(PaneId(1)));
         assert!(!a.zoomed);
         a.on_mouse(click(), Some(Target::Header(PaneId(1))));
         assert!(a.zoomed);
@@ -2261,7 +2752,7 @@ mod tests {
             }),
         );
         assert_eq!(a.mode, Mode::Normal);
-        assert_eq!(a.focused, Some(other));
+        assert_eq!(a.focused(), Some(other));
         assert_eq!(actions, vec![Action::SetMouseCapture(false)]);
     }
 
@@ -2271,11 +2762,11 @@ mod tests {
         a.mode = Mode::Overview { selected: 0 };
         a.on_mouse(click(), Some(Target::OverviewRow(1)));
         assert_eq!(a.mode, Mode::Normal);
-        assert_eq!(a.focused, Some(PaneId(2)));
+        assert_eq!(a.focused(), Some(PaneId(2)));
         a.mode = Mode::Overview { selected: 0 };
         a.on_mouse(click(), Some(Target::OverviewOutside));
         assert_eq!(a.mode, Mode::Normal);
-        assert_eq!(a.focused, Some(PaneId(2)));
+        assert_eq!(a.focused(), Some(PaneId(2)));
     }
 
     #[test]
@@ -2377,7 +2868,7 @@ mod tests {
         let mut a = two();
         a.mode = Mode::Prefix;
         a.on_mouse(click(), Some(Target::Sidebar(PaneId(2))));
-        assert_eq!(a.focused, Some(PaneId(1)));
+        assert_eq!(a.focused(), Some(PaneId(1)));
         assert_eq!(a.mode, Mode::Prefix);
     }
 
@@ -2436,7 +2927,7 @@ mod tests {
         );
         // A click on another pane only focuses it.
         assert!(a.on_mouse(click(), term(2)).is_empty());
-        assert_eq!(a.focused, Some(PaneId(2)));
+        assert_eq!(a.focused(), Some(PaneId(2)));
     }
 
     #[test]

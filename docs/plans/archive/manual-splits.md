@@ -1,3 +1,5 @@
+Status: done 2026-12-11
+
 # Manual splits
 **Goal:** Show one agent full-size by default, with every agent of the workspace in the sidebar. The screen divides only when the user splits it.   **ADR:** `docs/decisions/0018-manual-splits.md` (written last; supersedes the grid in [0011](../../decisions/0011-tiled-layouts.md), keeps its per-pane sizing)
 

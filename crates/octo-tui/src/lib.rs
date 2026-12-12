@@ -3,15 +3,15 @@
 
 mod age;
 mod app;
-mod grid;
 mod keys;
 mod mirror;
 mod notify;
+mod split;
 mod view;
 mod widget;
 
 pub use age::age_label;
-pub use app::{LayoutOpts, Prefix, SidebarOrder};
+pub use app::{Prefix, SidebarOrder};
 pub use notify::NotifyStyle;
 
 use std::io::{self, Write};
@@ -42,8 +42,6 @@ pub struct TuiOptions {
     pub notify: NotifyStyle,
     /// The key that starts an octo command.
     pub prefix: Prefix,
-    /// How panes are arranged.
-    pub layout: LayoutOpts,
     /// Capture the mouse for the whole session.
     pub mouse: bool,
     /// How the sidebar orders the agents at startup.
@@ -112,7 +110,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
         }
     });
 
-    let mut app = App::new(welcome, opts.cwd, opts.prefix, opts.layout, opts.mouse);
+    let mut app = App::new(welcome, opts.cwd, opts.prefix, opts.mouse);
     app.sidebar_order = opts.sidebar_order;
     let mut tick = tokio::time::interval(TICK);
     let exit = 'main: loop {

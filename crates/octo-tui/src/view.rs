@@ -8,8 +8,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
 use crate::age::age_label;
-use crate::app::{App, DiffView, Mode, Pending, PromptFor, SidebarOrder, WORKSPACE_MENU};
-use crate::grid;
+use crate::app::{
+    App, DiffView, Mode, Pending, PromptFor, SidebarOrder, SplitChoice, WORKSPACE_MENU,
+};
+use crate::split::{Dir, Divider, MIN_TILE};
 use crate::widget::TermView;
 
 const SIDEBAR_WIDTH: u16 = 30;
@@ -57,13 +59,35 @@ pub fn layout(area: Rect, show_sidebar: bool, show_bar: bool) -> Areas {
     }
 }
 
+/// The split layout in `main`, or `None` when only the focused pane is drawn:
+/// zoomed, no tree, or too small to split (the tree comes back with room).
+fn split_tiles(app: &App, main: Rect) -> Option<Vec<(PaneId, Rect)>> {
+    if app.zoomed {
+        return None;
+    }
+    let all = app.splits.as_ref()?.areas(main);
+    all.iter()
+        .all(|(_, r)| r.width >= MIN_TILE.0 && r.height >= MIN_TILE.1)
+        .then_some(all)
+}
+
+/// The draggable dividers on screen in `main`.
+pub fn divider_areas(app: &App, main: Rect) -> Vec<Divider> {
+    match (split_tiles(app, main), &app.splits) {
+        (Some(_), Some(tree)) => tree.dividers(main),
+        _ => Vec::new(),
+    }
+}
+
 /// The panes to draw in `main`, each with its header row and terminal area.
 pub fn tile_areas(app: &App, main: Rect) -> Vec<(PaneId, Rect, Rect)> {
-    let ids = app.visible(grid::fit(main, app.max_tiles));
-    grid::tiles(main, ids.len())
+    let Some(focus) = app.focused() else {
+        return Vec::new();
+    };
+    let tiles = split_tiles(app, main).unwrap_or_else(|| vec![(focus, main)]);
+    tiles
         .into_iter()
-        .zip(ids)
-        .map(|(tile, id)| {
+        .map(|(id, tile)| {
             let header = Rect::new(tile.x, tile.y, tile.width, tile.height.min(1));
             let term = Rect::new(
                 tile.x,
@@ -88,6 +112,12 @@ pub enum Target {
         pane: PaneId,
         col: u16,
         row: u16,
+    },
+    /// The divider between two side-by-side splits; `index` and `area` as in
+    /// [`Divider`].
+    Divider {
+        index: usize,
+        area: Rect,
     },
     /// The diff view drawn over the focused pane.
     Diff,
@@ -144,12 +174,21 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
             return Some(Target::Sidebar(id));
         }
     }
+    if let Some(d) = divider_areas(app, areas.main)
+        .into_iter()
+        .find(|d| d.rect.contains(pos))
+    {
+        return Some(Target::Divider {
+            index: d.index,
+            area: d.area,
+        });
+    }
     for (id, header, term) in tile_areas(app, areas.main) {
         if header.contains(pos) {
             return Some(Target::Header(id));
         }
         if term.contains(pos) {
-            if app.focused == Some(id) && app.diff.is_some() {
+            if app.focused() == Some(id) && app.diff.is_some() {
                 return Some(Target::Diff);
             }
             return Some(Target::Term {
@@ -197,9 +236,22 @@ pub fn draw(f: &mut Frame, app: &App) {
     for (id, header, term) in tile_areas(app, areas.main) {
         draw_pane(f, app, id, header, term);
     }
+    for d in divider_areas(app, areas.main) {
+        let style = Style::default().fg(Color::DarkGray);
+        let col = vec![Line::from("│"); usize::from(d.rect.height)];
+        f.render_widget(Paragraph::new(col).style(style), d.rect);
+    }
     draw_status(f, app, areas.status);
     if let Mode::Spawn { selected, worktree } = app.mode {
         draw_spawn_menu(f, app, selected, worktree);
+    }
+    if let Mode::SplitPick {
+        dir,
+        selected,
+        worktree,
+    } = app.mode
+    {
+        draw_split_menu(f, app, dir, selected, worktree);
     }
     if let Mode::Overview { selected } = app.mode {
         draw_overview(f, app, selected);
@@ -322,7 +374,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
 
     let order = app.sidebar_order();
     let width = usize::from(inner.width);
-    let focused = app.focused;
+    let focused = app.focused();
     for (id, rect) in sidebar_rows(app, inner) {
         let Some(i) = app.panes.iter().position(|p| p.info.id == id) else {
             continue;
@@ -360,7 +412,7 @@ fn sidebar_rows(app: &App, inner: Rect) -> Vec<(PaneId, Rect)> {
     let heights: Vec<u16> = idx.iter().map(|&i| sidebar_entry_height(app, i)).collect();
     let mut start = 0;
     if let Some(sel) = app
-        .focused
+        .focused()
         .and_then(|f| order.iter().position(|&id| id == f))
     {
         // Drop entries from the top until the focused one fits.
@@ -402,8 +454,17 @@ fn sidebar_entry(app: &App, i: usize, n: usize, width: usize) -> Vec<Line<'stati
         .filter(|s| s.chars().count() <= pad)
         .unwrap_or_default();
     pad -= stats.chars().count();
+    // A bar marks agents that are on screen in a split but not focused.
+    let marked = app.focused() != Some(p.info.id)
+        && app.splits.as_ref().is_some_and(|t| t.contains(p.info.id));
+    let mark = if marked {
+        Span::styled("▎", Style::default().fg(Color::Cyan))
+    } else {
+        Span::raw(" ")
+    };
     let mut lines = vec![Line::from(vec![
-        Span::raw(format!(" {n} ")).dark_gray(),
+        mark,
+        Span::raw(format!("{n} ")).dark_gray(),
         Span::styled(format!("{glyph} "), Style::default().fg(color)),
         Span::raw(name),
         Span::raw(stats).dark_gray(),
@@ -437,7 +498,7 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
     let Some(entry) = app.panes.iter().find(|p| p.info.id == id) else {
         return;
     };
-    let focused = app.focused == Some(id);
+    let focused = app.focused() == Some(id);
 
     let (glyph, color) = state_glyph(entry.info.state, app.frame);
     let mut spans = vec![
@@ -586,6 +647,12 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 ]);
             }
             spans.extend([
+                key("|"),
+                Span::raw(" split right  "),
+                key("-"),
+                Span::raw(" split down  "),
+                key("0"),
+                Span::raw(" unsplit  "),
                 key("n/p"),
                 Span::raw(" next/prev  "),
                 key("1-9"),
@@ -613,7 +680,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             ]);
             spans
         }
-        Mode::Spawn { .. } => vec![
+        Mode::Spawn { .. } | Mode::SplitPick { .. } => vec![
             Span::raw(" "),
             key("↑/↓"),
             Span::raw(" choose  "),
@@ -769,6 +836,63 @@ fn draw_spawn_menu(f: &mut Frame, app: &App, selected: usize, worktree: bool) {
     f.render_stateful_widget(list, area, &mut state);
 }
 
+fn draw_split_menu(f: &mut Frame, app: &App, dir: Dir, selected: usize, worktree: bool) {
+    let choices = app.split_choices();
+    let height = u16::try_from(choices.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(2);
+    let width = 36;
+    let screen = f.area();
+    let area = Rect::new(
+        screen.x + screen.width.saturating_sub(width) / 2,
+        screen.y + screen.height.saturating_sub(height) / 2,
+        width,
+        height,
+    )
+    .intersection(screen);
+    let items: Vec<ListItem> = choices
+        .iter()
+        .enumerate()
+        .map(|(i, choice)| {
+            let label = match *choice {
+                SplitChoice::Pane(id) => app
+                    .panes
+                    .iter()
+                    .find(|p| p.info.id == id)
+                    .map_or_else(String::new, |p| display_name(&p.info)),
+                SplitChoice::New(profile) => {
+                    format!(
+                        "new {}",
+                        app.profiles.get(profile).map_or("", String::as_str)
+                    )
+                }
+            };
+            ListItem::new(Line::from(vec![
+                Span::raw(format!(" {} ", i + 1)).dark_gray(),
+                Span::raw(label),
+            ]))
+        })
+        .collect();
+    let title = match dir {
+        Dir::Right => " split right ",
+        Dir::Down => " split down ",
+    };
+    let list = List::new(items)
+        .block(
+            Block::bordered()
+                .title(title)
+                .title_bottom(format!(
+                    " [w] worktree: {} ",
+                    if worktree { "on" } else { "off" }
+                ))
+                .border_style(Style::default().fg(Color::Cyan)),
+        )
+        .highlight_style(Style::default().bg(Color::Cyan).fg(Color::Black).bold());
+    let mut state = ListState::default().with_selected(Some(selected));
+    f.render_widget(Clear, area);
+    f.render_stateful_widget(list, area, &mut state);
+}
+
 /// The overview overlay for `n` rows, centered on `screen`.
 fn overview_area(screen: Rect, n: usize) -> Rect {
     let width = (screen.width * 4 / 5).max(40).min(screen.width);
@@ -884,7 +1008,6 @@ mod tests {
             },
             None,
             Prefix::default(),
-            crate::app::LayoutOpts::default(),
             true,
         );
         let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
@@ -933,7 +1056,6 @@ mod tests {
             },
             None,
             Prefix::default(),
-            crate::app::LayoutOpts::default(),
             true,
         )
     }
@@ -952,6 +1074,78 @@ mod tests {
     fn command(app: &mut App, c: char) {
         app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
         app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
+    fn two_agent_app() -> App {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        let mut second = app.panes[0].info.clone();
+        second.id = PaneId(2);
+        second.name = "shell".into();
+        app.on_server(ServerMsg::PaneAdded(second));
+        app
+    }
+
+    #[test]
+    fn draws_the_split_picker() {
+        let mut app = two_agent_app();
+        app.open_split_pick(Dir::Right);
+        let text = render(&app);
+        assert!(text.contains("split right"));
+        assert!(text.contains("new claude"));
+    }
+
+    #[test]
+    fn split_draws_a_divider_and_marks_the_visible_agent() {
+        let mut app = two_agent_app();
+        assert!(divider_areas(&app, Rect::new(0, 0, 90, 8)).is_empty());
+        assert!(!render(&app).contains('▎'));
+        app.open_split_pick(Dir::Right);
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(divider_areas(&app, Rect::new(0, 0, 90, 8)).len(), 1);
+        let text = render(&app);
+        assert!(text.contains('│'));
+        assert!(text.contains('▎'));
+    }
+
+    #[test]
+    fn prefix_hints_include_split_keys() {
+        let mut app = two_agent_app();
+        app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        let text = render(&app);
+        assert!(text.contains("split right"));
+        assert!(text.contains("unsplit"));
+    }
+
+    #[test]
+    fn divider_hit_and_drag_resize_the_split() {
+        let mut app = two_agent_app();
+        app.open_split_pick(Dir::Right);
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let screen = Rect::new(0, 0, 120, 20);
+        let main = layout(screen, app.show_sidebar, app.show_bar()).main;
+        let d = divider_areas(&app, main)[0];
+        let ev = |kind, column| ratatui::crossterm::event::MouseEvent {
+            kind,
+            column,
+            row: d.rect.y + 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        let down = ev(MouseEventKind::Down(MouseButton::Left), d.rect.x);
+        let target = hit(&app, screen, down.column, down.row);
+        assert!(matches!(target, Some(Target::Divider { .. })));
+        app.on_mouse(down, target);
+        let to = d.area.x + d.area.width * 3 / 4;
+        app.on_mouse(ev(MouseEventKind::Drag(MouseButton::Left), to), None);
+        let left = app.splits.as_ref().unwrap().areas(main)[0].1.width;
+        assert!(left > d.area.width / 2 + 10, "left tile is {left} wide");
+        app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), to), None);
+        let after = app.splits.as_ref().unwrap().areas(main)[0].1.width;
+        app.on_mouse(
+            ev(MouseEventKind::Drag(MouseButton::Left), d.area.x + 5),
+            None,
+        );
+        assert_eq!(app.splits.as_ref().unwrap().areas(main)[0].1.width, after);
     }
 
     #[test]
@@ -1104,7 +1298,6 @@ mod tests {
             },
             None,
             Prefix::default(),
-            crate::app::LayoutOpts::default(),
             true,
         )
     }
@@ -1221,7 +1414,11 @@ mod tests {
 
     #[test]
     fn hit_finds_sidebar_headers_and_terminals() {
-        let app = many(2);
+        let mut app = many(2);
+        app.splits
+            .as_mut()
+            .unwrap()
+            .split(PaneId(1), crate::split::Dir::Right, PaneId(2));
         let screen = Rect::new(0, 0, 120, 20);
         // Sidebar: 30 wide, first entry on row 0 (no title), second on row 1.
         assert_eq!(hit(&app, screen, 3, 0), Some(Target::Sidebar(PaneId(1))));
@@ -1282,12 +1479,17 @@ mod tests {
 
     #[test]
     fn draws_two_tiles_side_by_side() {
-        let app = many(2);
+        let mut app = many(2);
+        app.splits
+            .as_mut()
+            .unwrap()
+            .split(PaneId(1), crate::split::Dir::Right, PaneId(2));
         let main = Rect::new(0, 0, 80, 20);
         let tiles = tile_areas(&app, main);
         assert_eq!(tiles.len(), 2);
-        assert_eq!(tiles[0].1, Rect::new(0, 0, 40, 1));
-        assert_eq!(tiles[0].2, Rect::new(0, 1, 40, 19));
+        // One column between the tiles is the divider.
+        assert_eq!(tiles[0].1, Rect::new(0, 0, 39, 1));
+        assert_eq!(tiles[0].2, Rect::new(0, 1, 39, 19));
         assert_eq!(tiles[1].1, Rect::new(40, 0, 40, 1));
         let text = render(&app);
         assert!(text.contains("agent-1"));

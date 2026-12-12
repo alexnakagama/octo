@@ -216,8 +216,6 @@ octo reads `$XDG_CONFIG_HOME/octo/config.toml` (fallback
 prefix = "C-a"              # C-<char> or C-Space (default: C-b)
 notify_cmd = "notify-send"  # same values as OCTO_NOTIFY_CMD
 agent_hooks = true          # false is the same as OCTO_AGENT_HOOKS=off
-layout = "tiled"            # "tiled" (default) or "zoomed": start with one pane
-max_tiles = 4               # 1..=9: most panes shown at once
 sidebar_order = "created"   # "created" (default) or "attention": waiting agents first
 
 [[profile]]
@@ -232,6 +230,8 @@ name = "aider"              # new name: added to the end of the menu
 command = ["aider"]
 ```
 
+- `layout` and `max_tiles` are still accepted but ignored; split with prefix `|` or `-`
+  ([ADR 0018](decisions/0018-manual-splits.md)).
 - Rename an agent with prefix `r` (the prompt starts with its current name) or
   `octo rename <pane> <name>`. The name is saved with the pane and survives a restart.
 - Prefix `S` toggles the sidebar between creation order and attention order

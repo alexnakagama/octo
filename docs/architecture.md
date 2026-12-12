@@ -10,11 +10,12 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0008](decisions/0008-session-restore.md) (session restore),
 [0009](decisions/0009-config-file.md) (config file),
 [0010](decisions/0010-initial-prompt.md) (initial prompt and `send`),
-[0011](decisions/0011-tiled-layouts.md) (tiled layouts),
+[0011](decisions/0011-tiled-layouts.md) (per-pane sizing),
 [0012](decisions/0012-scripting.md) (scripting: `wait`, `capture`),
 [0013](decisions/0013-attention-queue.md) (attention queue),
 [0015](decisions/0015-workspaces.md) (workspaces),
-[0016](decisions/0016-activity-detail.md) (activity detail).
+[0016](decisions/0016-activity-detail.md) (activity detail),
+[0018](decisions/0018-manual-splits.md) (manual splits).
 
 ## Processes
 
@@ -138,8 +139,9 @@ running until the state matches or the pane goes away
 - Scrollback is capped at 2000 rows per pane and isn't replayed by a snapshot taken
   while the pane is on the alternate screen
   ([ADR 0002](decisions/0002-screen-sync.md#scrollback)).
-- Layouts are an automatic grid (no manual splits, no drag-to-resize); scroll and diff
-  apply to the focused tile only. Mouse: click/wheel/passthrough
+- Layouts are manual splits that reset on detach
+  ([ADR 0018](decisions/0018-manual-splits.md)); scroll and diff apply to the focused
+  tile only. Mouse: click/wheel/passthrough/divider drag
   ([ADR 0014](decisions/0014-mouse-support.md)).
 - A restored pane starts with an empty screen, and only Claude resumes its
   conversation ([ADR 0008](decisions/0008-session-restore.md)).
