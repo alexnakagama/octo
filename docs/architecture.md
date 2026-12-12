@@ -24,7 +24,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0026](decisions/0026-overview-cards.md) (overview cards),
 [0027](decisions/0027-open-pr.md) (pull requests),
 [0028](decisions/0028-pr-tracking.md) (pull request tracking),
-[0029](decisions/0029-overview-reply.md) (reply from the overview).
+[0029](decisions/0029-overview-reply.md) (reply from the overview),
+[0031](decisions/0031-command-palette.md) (command palette).
 
 ## Processes
 
@@ -111,7 +112,8 @@ clears it, and permission prompts sort first in the attention order
 **Workspaces.** The engine keeps named workspaces next to the panes; each pane belongs
 to one, and a session always has at least one. Clients show one at a time but get
 events for all, so attention and notifications cover every workspace. `Ctrl-B g`
-lists every workspace with its panes and goes to the one you pick. Workspaces are saved
+lists every workspace with its panes and goes to the one you pick; `Ctrl-B :` filters
+agents, workspaces and commands by name ([ADR 0031](decisions/0031-command-palette.md)). Workspaces are saved
 with the panes (manifest v2)
 ([ADR 0015](decisions/0015-workspaces.md)).
 

@@ -15,8 +15,10 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 
+use crate::commands::Command;
 use crate::keys;
 use crate::mirror::PaneMirror;
+use crate::palette::{self, PaletteLine, PaletteRow};
 use crate::review::{self, Comment, Parsed, RowKind};
 use crate::select::Selection;
 use crate::split::{Dir, Side, Splits};
@@ -172,6 +174,11 @@ pub enum Mode {
     /// Reading what would be sent about a pull request, held in
     /// [`App::pr_preview`].
     PrPreview,
+    /// Typing into [`App::input`] to pick among [`App::palette_lines`];
+    /// `selected` is `None` when nothing matches.
+    Palette {
+        selected: Option<PaletteRow>,
+    },
 }
 
 /// A pull request's feedback, as it would be pasted into the pane's agent.
@@ -432,7 +439,8 @@ pub struct App {
     /// The panes on screen, laid out as split tiles.
     pub splits: Option<Splits>,
     pub mode: Mode,
-    /// The text being typed in [`Mode::Prompt`] or in a [`Reply`].
+    /// The text being typed in [`Mode::Prompt`], [`Mode::Palette`] or a
+    /// [`Reply`].
     pub input: String,
     /// Open on top of [`Mode::Overview`]; it then takes every key.
     pub reply: Option<Reply>,
@@ -1655,6 +1663,145 @@ impl App {
         Vec::new()
     }
 
+    /// What the palette lists for [`App::input`]: agents, the one needing
+    /// attention first and the focused one last, then workspaces and commands.
+    /// A query reorders them by how well they match.
+    pub fn palette_lines(&self) -> Vec<PaletteLine> {
+        let query = self.input.as_str();
+        let workspace_name = |id: WorkspaceId| {
+            let ws = self.workspaces.iter().find(|w| w.id == id);
+            ws.map_or("", |w| w.name.as_str())
+        };
+        let mut order = self.overview_order();
+        order.sort_by_key(|&id| Some(id) == self.focused);
+        let agents = order
+            .into_iter()
+            .filter_map(|id| {
+                let info = &self.panes.iter().find(|p| p.info.id == id)?.info;
+                let fields = [
+                    info.name.as_str(),
+                    workspace_name(info.workspace),
+                    info.branch.as_deref().unwrap_or_default(),
+                ];
+                Some((palette::score(query, &fields)?, PaletteRow::Pane(id)))
+            })
+            .collect();
+        let workspaces = self
+            .workspaces
+            .iter()
+            .filter_map(|w| {
+                let score = palette::score(query, &[&w.name])?;
+                Some((score, PaletteRow::Workspace(w.id)))
+            })
+            .collect();
+        let review = self
+            .focused_entry()
+            .is_some_and(|e| e.info.branch.is_some());
+        let commands = Command::all(review)
+            .filter_map(|c| {
+                let score = palette::score(query, &[c.title()])?;
+                Some((score, PaletteRow::Command(c)))
+            })
+            .collect();
+        palette::arrange(vec![
+            ("Agents", agents),
+            ("Workspaces", workspaces),
+            ("Commands", commands),
+        ])
+    }
+
+    /// The palette's lines without the headings.
+    fn palette_rows(&self) -> Vec<PaletteRow> {
+        self.palette_lines()
+            .into_iter()
+            .filter_map(|line| match line {
+                PaletteLine::Row(row) => Some(row),
+                PaletteLine::Heading(_) => None,
+            })
+            .collect()
+    }
+
+    fn open_palette(&mut self) {
+        self.input.clear();
+        self.palette_select_first();
+    }
+
+    fn close_palette(&mut self) {
+        self.mode = Mode::Normal;
+        self.input.clear();
+    }
+
+    fn palette_select_first(&mut self) {
+        self.mode = Mode::Palette {
+            selected: self.palette_rows().first().copied(),
+        };
+    }
+
+    /// Moves the palette's selection by `delta` rows, stopping at the ends. A
+    /// selection that is gone goes back to the first row.
+    fn palette_move(&mut self, selected: Option<PaletteRow>, delta: isize) {
+        let rows = self.palette_rows();
+        let next = rows
+            .iter()
+            .position(|&r| Some(r) == selected)
+            .map_or(0, |at| at.saturating_add_signed(delta))
+            .min(rows.len().saturating_sub(1));
+        self.mode = Mode::Palette {
+            selected: rows.get(next).copied(),
+        };
+    }
+
+    /// Closes the palette and goes to `row`, or runs it.
+    fn palette_pick(&mut self, row: PaletteRow) -> Vec<Action> {
+        self.mode = Mode::Normal;
+        // Commands that prompt start from their own text, not the query.
+        self.input.clear();
+        match row {
+            PaletteRow::Pane(id) => self.show(id),
+            PaletteRow::Workspace(id) => self.switch_workspace(id),
+            // Unlike the key, a row is easy to pick by mistake: ask first.
+            PaletteRow::Command(Command::Close) => {
+                if let Some(pane) = self.focused {
+                    self.mode = Mode::Confirm(Pending::ClosePane(pane));
+                }
+            }
+            PaletteRow::Command(command) => return self.run_command(command),
+        }
+        Vec::new()
+    }
+
+    fn on_key_palette(&mut self, key: KeyEvent, selected: Option<PaletteRow>) -> Vec<Action> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Down => self.palette_move(selected, 1),
+            KeyCode::Up => self.palette_move(selected, -1),
+            KeyCode::Char('n') if ctrl => self.palette_move(selected, 1),
+            KeyCode::Char('p') if ctrl => self.palette_move(selected, -1),
+            KeyCode::Enter => {
+                // Never act on a row the user didn't see selected.
+                match selected.filter(|row| self.palette_rows().contains(row)) {
+                    Some(row) => return self.palette_pick(row),
+                    None => self.palette_select_first(),
+                }
+            }
+            KeyCode::Esc => self.close_palette(),
+            KeyCode::Backspace => {
+                self.input.pop();
+                self.palette_select_first();
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.input.push(c);
+                self.palette_select_first();
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
     fn split_count(&self) -> usize {
         self.splits.as_ref().map_or(0, |t| t.leaves().len())
     }
@@ -1748,10 +1895,14 @@ impl App {
     pub fn on_paste(&mut self, text: String) -> Vec<Action> {
         self.selection = None;
         let replying = self.reply.as_ref().map(|r| r.kind);
-        if matches!(self.mode, Mode::Prompt(_)) || replying == Some(ReplyKind::Text) {
+        let palette = matches!(self.mode, Mode::Palette { .. });
+        if palette || matches!(self.mode, Mode::Prompt(_)) || replying == Some(ReplyKind::Text) {
             // The box is one line, and pasting must not submit it.
             let text = text.replace("\r\n", "\n").replace(['\r', '\n'], " ");
             self.input.extend(text.chars().filter(|c| !c.is_control()));
+            if palette {
+                self.palette_select_first();
+            }
             return Vec::new();
         }
         if self.mode != Mode::Normal {
@@ -1798,6 +1949,7 @@ impl App {
             Mode::Menu { on, selected } => self.on_key_menu(key, on, selected),
             Mode::ThemePick { selected } => self.on_key_theme_pick(key, selected),
             Mode::PrPreview => self.on_key_pr_preview(key),
+            Mode::Palette { selected } => self.on_key_palette(key, selected),
         }
     }
 
@@ -2125,6 +2277,14 @@ impl App {
             }
             return Vec::new();
         }
+        if let Mode::Palette { .. } = self.mode {
+            match target {
+                Some(Target::PaletteRow(row)) => return self.palette_pick(row),
+                Some(Target::PaletteOutside) => self.close_palette(),
+                _ => {}
+            }
+            return Vec::new();
+        }
         if !matches!(self.mode, Mode::Normal | Mode::Scroll | Mode::Diff) {
             return Vec::new();
         }
@@ -2269,6 +2429,13 @@ impl App {
         if let Mode::ThemePick { selected } = self.mode {
             if dir != 0 {
                 self.theme_move(selected, -dir);
+            }
+            return (dir != 0).then(Vec::new);
+        }
+        // Palette: likewise.
+        if let Mode::Palette { selected } = self.mode {
+            if dir != 0 {
+                self.palette_move(selected, -dir);
             }
             return (dir != 0).then(Vec::new);
         }
@@ -2557,10 +2724,6 @@ impl App {
                 .unwrap_or_default();
         }
         match key.code {
-            KeyCode::Char('c') => self.open_spawn(),
-            KeyCode::Char('|') => self.open_split_pick(Dir::Right),
-            KeyCode::Char('-') => self.open_split_pick(Dir::Down),
-            KeyCode::Char('0') => self.unsplit(),
             KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
                 if self.split_count() > 1 =>
             {
@@ -2576,68 +2739,83 @@ impl App {
                     self.focus_side(side);
                 }
             }
-            KeyCode::Char('n') | KeyCode::Char('j') | KeyCode::Right | KeyCode::Down => {
-                self.focus_offset(1);
-            }
-            KeyCode::Char('p') | KeyCode::Char('k') | KeyCode::Left | KeyCode::Up => {
-                self.focus_offset(-1);
-            }
-            KeyCode::Char('C') => {
-                self.awaiting_workspace = true;
-                return vec![Action::Send(ClientMsg::CreateWorkspace {
-                    name: None,
-                    cwd: None,
-                })];
-            }
-            KeyCode::Char('S') => {
-                self.sidebar_order = match self.sidebar_order {
-                    SidebarOrder::Created => SidebarOrder::Attention,
-                    SidebarOrder::Attention => SidebarOrder::Created,
-                };
-            }
-            KeyCode::Char('r') => {
-                if let Some(pane) = self.focused {
-                    self.prompt_rename_pane(pane);
-                }
-            }
-            KeyCode::Char(',') => {
-                self.input.clear();
-                self.mode = Mode::Prompt(PromptFor::Rename(self.current));
-            }
-            KeyCode::Char('&') => {
-                if self.workspaces.len() < 2 {
-                    self.set_flash("can't close the last workspace");
-                } else {
-                    self.mode = Mode::Confirm(Pending::CloseWorkspace(self.current));
-                }
-            }
-            KeyCode::Char('(') => self.workspace_offset(-1),
-            KeyCode::Char(')') => self.workspace_offset(1),
+            KeyCode::Right | KeyCode::Down => self.focus_offset(1),
+            KeyCode::Left | KeyCode::Up => self.focus_offset(-1),
             KeyCode::Char(d @ '1'..='9') => {
                 let idx = usize::from(d as u8 - b'1');
                 if let Some(id) = self.workspaces.get(idx).map(|w| w.id) {
                     self.switch_workspace(id);
                 }
             }
-            KeyCode::Char('a') => self.focus_next_waiting(),
-            KeyCode::Char('o') => {
+            KeyCode::Char(':') => self.open_palette(),
+            KeyCode::Char(c) => {
+                if let Some(command) = Command::from_key(c) {
+                    return self.run_command(command);
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn run_command(&mut self, command: Command) -> Vec<Action> {
+        match command {
+            Command::Spawn => self.open_spawn(),
+            Command::SplitRight => self.open_split_pick(Dir::Right),
+            Command::SplitDown => self.open_split_pick(Dir::Down),
+            Command::Unsplit => self.unsplit(),
+            Command::Next => self.focus_offset(1),
+            Command::Prev => self.focus_offset(-1),
+            Command::NewWorkspace => {
+                self.awaiting_workspace = true;
+                return vec![Action::Send(ClientMsg::CreateWorkspace {
+                    name: None,
+                    cwd: None,
+                })];
+            }
+            Command::SortSidebar => {
+                self.sidebar_order = match self.sidebar_order {
+                    SidebarOrder::Created => SidebarOrder::Attention,
+                    SidebarOrder::Attention => SidebarOrder::Created,
+                };
+            }
+            Command::Rename => {
+                if let Some(pane) = self.focused {
+                    self.prompt_rename_pane(pane);
+                }
+            }
+            Command::RenameWorkspace => {
+                self.input.clear();
+                self.mode = Mode::Prompt(PromptFor::Rename(self.current));
+            }
+            Command::CloseWorkspace => {
+                if self.workspaces.len() < 2 {
+                    self.set_flash("can't close the last workspace");
+                } else {
+                    self.mode = Mode::Confirm(Pending::CloseWorkspace(self.current));
+                }
+            }
+            Command::PrevWorkspace => self.workspace_offset(-1),
+            Command::NextWorkspace => self.workspace_offset(1),
+            Command::OldestWaiting => self.focus_next_waiting(),
+            Command::Overview => {
                 let selected = self
                     .focused
                     .and_then(|f| self.overview_order().iter().position(|&id| id == f))
                     .unwrap_or(0);
                 self.mode = Mode::Overview { selected };
             }
-            KeyCode::Char('g') => {
+            Command::GoTo => {
                 self.mode = Mode::Navigator {
                     selected: self
                         .focused
                         .map_or(NavRow::Workspace(self.current), NavRow::Pane),
                 };
             }
-            KeyCode::Char('s') => self.show_sidebar = !self.show_sidebar,
-            KeyCode::Char('t') => self.open_theme_pick(),
-            KeyCode::Char('z') => self.zoomed = !self.zoomed,
-            KeyCode::Char('[') => {
+            Command::Sidebar => self.show_sidebar = !self.show_sidebar,
+            Command::Theme => self.open_theme_pick(),
+            Command::Zoom => self.zoomed = !self.zoomed,
+            Command::Scroll => {
                 if self.focused.is_some() {
                     self.mode = Mode::Scroll;
                     return if self.mouse {
@@ -2647,22 +2825,22 @@ impl App {
                     };
                 }
             }
-            KeyCode::Char('x') => {
+            Command::Close => {
                 if let Some(pane) = self.focused {
                     return vec![Action::Send(ClientMsg::Close { pane })];
                 }
             }
-            KeyCode::Char('v') => {
+            Command::Diff => {
                 if let Some(pane) = self.focused_worktree() {
                     return vec![Action::Send(ClientMsg::Diff { pane })];
                 }
             }
-            KeyCode::Char('m') => {
+            Command::Merge => {
                 if let Some(pane) = self.focused_worktree() {
                     self.mode = Mode::Confirm(Pending::Merge(pane));
                 }
             }
-            KeyCode::Char('u') => {
+            Command::Update => {
                 if let Some(pane) = self.focused_worktree() {
                     let conflicts = self
                         .focused_entry()
@@ -2675,7 +2853,7 @@ impl App {
                     self.offer(Pending::Resolve(pane), pane, &conflicts, "update");
                 }
             }
-            KeyCode::Char('P') => {
+            Command::PullRequest => {
                 if let Some(pane) = self.focused_worktree()
                     && let Some(entry) = self.focused_entry()
                 {
@@ -2686,15 +2864,14 @@ impl App {
                     self.mode = Mode::Prompt(PromptFor::PullRequest(pane));
                 }
             }
-            KeyCode::Char('f') => return self.follow_up_pr(),
-            KeyCode::Char('X') => {
+            Command::FollowUp => return self.follow_up_pr(),
+            Command::Discard => {
                 if let Some(pane) = self.focused_worktree() {
                     self.mode = Mode::Confirm(Pending::Discard(pane));
                 }
             }
-            KeyCode::Char('q') => self.mode = Mode::Confirm(Pending::Quit),
-            KeyCode::Char('d') => return vec![Action::Detach],
-            _ => {}
+            Command::Quit => self.mode = Mode::Confirm(Pending::Quit),
+            Command::Detach => return vec![Action::Detach],
         }
         Vec::new()
     }
@@ -5579,5 +5756,145 @@ mod tests {
         });
         assert_eq!(a.mode, Mode::Prompt(PromptFor::Rename(WorkspaceId(2))));
         assert_eq!(a.theme(), Theme::default());
+    }
+
+    fn open_palette_with(a: &mut App, query: &str) {
+        a.on_key(a.prefix.key());
+        a.on_key(press(KeyCode::Char(':')));
+        for c in query.chars() {
+            a.on_key(press(KeyCode::Char(c)));
+        }
+    }
+
+    fn palette_selection(a: &App) -> Option<PaletteRow> {
+        match a.mode {
+            Mode::Palette { selected } => selected,
+            mode => panic!("palette is closed: {mode:?}"),
+        }
+    }
+
+    #[test]
+    fn palette_starts_on_the_most_urgent_other_agent() {
+        let mut a = app(vec![
+            info(1, AgentState::Waiting),
+            info(2, AgentState::Idle),
+            info(3, AgentState::Waiting),
+        ]);
+        open_palette_with(&mut a, "");
+        let pane = |id| PaletteLine::Row(PaletteRow::Pane(PaneId(id)));
+        // The focused one is last although it is waiting too.
+        assert_eq!(
+            a.palette_lines()[..4],
+            [PaletteLine::Heading("Agents"), pane(3), pane(2), pane(1)]
+        );
+        a.on_key(press(KeyCode::Enter));
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.focused(), Some(PaneId(3)));
+    }
+
+    #[test]
+    fn palette_goes_to_a_pane_in_another_workspace() {
+        let mut a = two_workspaces();
+        open_palette_with(&mut a, "p4 two");
+        a.on_key(press(KeyCode::Enter));
+        assert_eq!(a.current, WorkspaceId(2));
+        assert_eq!(a.focused(), Some(PaneId(4)));
+        assert_eq!(a.input, "");
+    }
+
+    #[test]
+    fn palette_puts_the_best_group_first() {
+        let mut pane = info(1, AgentState::Idle);
+        pane.name = "azxoxoxm".into();
+        let mut a = app(vec![pane]);
+        open_palette_with(&mut a, "zoom");
+        assert_eq!(
+            palette_selection(&a),
+            Some(PaletteRow::Command(Command::Zoom))
+        );
+        a.on_key(press(KeyCode::Enter));
+        assert!(a.zoomed);
+    }
+
+    #[test]
+    fn palette_asks_before_closing_and_discarding() {
+        let mut pane = info(1, AgentState::Idle);
+        pane.branch = Some("octo/p1".into());
+        for (query, pending) in [
+            ("close agent", Pending::ClosePane(PaneId(1))),
+            ("discard", Pending::Discard(PaneId(1))),
+        ] {
+            let mut a = app(vec![pane.clone()]);
+            open_palette_with(&mut a, query);
+            assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+            assert_eq!(a.mode, Mode::Confirm(pending));
+        }
+    }
+
+    #[test]
+    fn palette_runs_nothing_when_the_selected_row_is_gone() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        open_palette_with(&mut a, "");
+        assert_eq!(palette_selection(&a), Some(PaletteRow::Pane(PaneId(2))));
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(2) });
+        assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+        assert_eq!(palette_selection(&a), Some(PaletteRow::Pane(PaneId(1))));
+    }
+
+    #[test]
+    fn palette_keys_move_edit_and_close() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        open_palette_with(&mut a, "");
+        let first = palette_selection(&a);
+        a.on_key(press(KeyCode::Down));
+        assert_ne!(palette_selection(&a), first);
+        a.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(palette_selection(&a), first);
+        a.on_key(press(KeyCode::Char('q')));
+        a.on_key(press(KeyCode::Char('q')));
+        assert_eq!(palette_selection(&a), None);
+        assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+        a.on_key(press(KeyCode::Backspace));
+        a.on_key(press(KeyCode::Esc));
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.input, "");
+    }
+
+    #[test]
+    fn palette_paste_filters() {
+        let mut a = two_workspaces();
+        open_palette_with(&mut a, "");
+        assert!(a.on_paste("p3\n".into()).is_empty());
+        assert_eq!(palette_selection(&a), Some(PaletteRow::Pane(PaneId(3))));
+    }
+
+    #[test]
+    fn palette_mouse_picks_moves_and_closes() {
+        let mouse = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let click = || mouse(MouseEventKind::Down(MouseButton::Left), 0, 0);
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        open_palette_with(&mut a, "");
+        let first = palette_selection(&a);
+        a.on_mouse(mouse(MouseEventKind::ScrollDown, 0, 0), None);
+        assert_ne!(palette_selection(&a), first);
+        a.on_mouse(mouse(MouseEventKind::ScrollUp, 0, 0), None);
+        assert_eq!(palette_selection(&a), first);
+        // A heading does nothing.
+        a.on_mouse(click(), None);
+        assert_eq!(palette_selection(&a), first);
+        a.on_mouse(click(), Some(Target::PaletteOutside));
+        assert_eq!(a.mode, Mode::Normal);
+        open_palette_with(&mut a, "");
+        a.on_mouse(
+            click(),
+            Some(Target::PaletteRow(PaletteRow::Pane(PaneId(2)))),
+        );
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.focused(), Some(PaneId(2)));
     }
 }

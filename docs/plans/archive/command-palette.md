@@ -1,3 +1,4 @@
+Status: done 2026-12-12
 # Command palette
 **Goal:** Prefix `:` opens a centered box; typing filters agents, workspaces and commands, and Enter goes to or runs the selected one.   **ADR:** 0031 (written in task 7)
 

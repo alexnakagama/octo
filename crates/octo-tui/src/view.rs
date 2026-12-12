@@ -18,6 +18,8 @@ use crate::app::{
     SidebarOrder, SplitChoice,
 };
 use crate::cards::{self, Grid};
+use crate::commands::{Command, Entry, GROUPS, Group};
+use crate::palette::{PaletteLine, PaletteRow};
 use crate::review::{self, Comment, RowKind};
 use crate::split::{Dir, Divider, MIN_TILE};
 use crate::theme::Theme;
@@ -173,6 +175,9 @@ pub enum Target {
     ThemeRow(usize),
     /// Outside the theme picker, while it is open.
     ThemeOutside,
+    PaletteRow(PaletteRow),
+    /// Outside the palette, while it is open.
+    PaletteOutside,
 }
 
 /// What `draw` put at (`col`, `row`) on a `screen`-sized frame, from the same
@@ -229,6 +234,22 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
         return inner.contains(pos).then(|| {
             Target::ThemeRow(theme_offset(selected, inner.height) + usize::from(row - inner.y))
         });
+    }
+    if let Mode::Palette { selected } = app.mode {
+        let area = palette_area(screen);
+        if !area.contains(pos) {
+            return Some(Target::PaletteOutside);
+        }
+        let (_, list) = palette_parts(area);
+        if !list.contains(pos) {
+            return None;
+        }
+        let lines = app.palette_lines();
+        let (_, offset) = palette_scroll(&lines, selected, list.height);
+        return match lines.get(offset + usize::from(row - list.y)) {
+            Some(&PaletteLine::Row(r)) => Some(Target::PaletteRow(r)),
+            _ => None,
+        };
     }
     let areas = layout(screen, app.show_sidebar, app.show_bar());
     if let Some(bar) = areas.bar
@@ -464,6 +485,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Mode::ThemePick { selected } = app.mode {
         draw_theme_menu(f, app, selected);
     }
+    if let Mode::Palette { selected } = app.mode {
+        draw_palette(f, app, selected);
+    }
     if let Mode::Confirm(pending) = app.mode {
         draw_confirm(f, app, pending);
     }
@@ -563,7 +587,8 @@ fn fades_background(app: &App, screen: Rect) -> bool {
         | Mode::SplitPick { .. }
         | Mode::Overview { .. }
         | Mode::Navigator { .. }
-        | Mode::PrPreview => true,
+        | Mode::PrPreview
+        | Mode::Palette { .. } => true,
         _ => false,
     }
 }
@@ -1548,6 +1573,15 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 badge(theme.accent),
             )]
         }
+        Mode::Palette { .. } => vec![
+            Span::raw(" "),
+            key("↑/↓"),
+            Span::raw(" select  "),
+            key("enter"),
+            Span::raw(" run  "),
+            key("esc"),
+            Span::raw(" close"),
+        ],
         Mode::ThemePick { .. } => vec![
             Span::raw(" "),
             key("↑/↓"),
@@ -1692,82 +1726,23 @@ fn diff_status(app: &App, columns: u16) -> Vec<Span<'static>> {
     spans
 }
 
-/// A titled column of the prefix menu: each command's key and what it does.
-type KeyGroup = (&'static str, &'static [(&'static str, &'static str)]);
-
-/// The prefix commands by topic. Review commands need a worktree.
-fn key_groups(review: bool) -> Vec<KeyGroup> {
-    let mut groups: Vec<KeyGroup> = vec![(
-        "Agents",
-        &[
-            ("c", "new"),
-            ("r", "rename"),
-            ("x", "close"),
-            ("n/p", "next/prev"),
-            ("a", "oldest waiting"),
-            ("g", "go to"),
-            ("o", "overview"),
-        ],
-    )];
-    if review {
-        groups.push((
-            "Review",
-            &[
-                ("v", "diff"),
-                ("m", "merge"),
-                ("u", "update"),
-                ("P", "pull request"),
-                ("f", "PR follow-up"),
-                ("X", "discard"),
-            ],
-        ));
-    }
-    groups.extend::<[KeyGroup; 3]>([
-        (
-            "Splits",
-            &[
-                ("|", "split right"),
-                ("-", "split down"),
-                ("0", "unsplit"),
-                ("z", "zoom"),
-                ("←↑↓→", "move"),
-                ("⇧←↑↓→", "resize"),
-            ],
-        ),
-        (
-            "Workspaces",
-            &[
-                ("C", "new"),
-                (",", "rename"),
-                ("&", "close"),
-                ("1-9", "switch"),
-                ("(/)", "prev/next"),
-            ],
-        ),
-        (
-            "View & session",
-            &[
-                ("s", "sidebar"),
-                ("S", "sort sidebar"),
-                ("[", "scroll"),
-                ("t", "theme"),
-                ("d", "detach"),
-                ("q", "quit"),
-            ],
-        ),
-    ]);
-    groups
-}
-
 /// One group as lines (title first), and the width they need.
-fn key_column((title, keys): KeyGroup, theme: &Theme) -> (Vec<Line<'static>>, u16) {
-    let key_width = keys
+fn key_column(group: &Group, theme: &Theme) -> (Vec<Line<'static>>, u16) {
+    let rows: Vec<(String, &str)> = group
+        .entries
+        .iter()
+        .map(|entry| match *entry {
+            Entry::One(command) => (command.key().to_string(), command.label()),
+            Entry::Keys { keys, label, .. } => (keys.to_string(), label),
+        })
+        .collect();
+    let key_width = rows
         .iter()
         .map(|(k, _)| k.chars().count())
         .max()
         .unwrap_or(0);
-    let mut lines = vec![Line::from(title).bold()];
-    lines.extend(keys.iter().map(|&(k, what)| {
+    let mut lines = vec![Line::from(group.title).bold()];
+    lines.extend(rows.into_iter().map(|(k, what)| {
         Line::from(vec![
             Span::styled(
                 format!("{k:<key_width$}"),
@@ -1791,7 +1766,7 @@ fn draw_prefix_menu(f: &mut Frame, app: &App, status: Rect) {
 
     let (mut x, mut y, mut row_height, mut width) = (0u16, 0u16, 0u16, 0u16);
     let mut columns = Vec::new();
-    for group in key_groups(review) {
+    for group in GROUPS.iter().filter(|g| review || !g.review) {
         let (lines, w) = key_column(group, &app.theme());
         if x > 0 && x.saturating_add(w) > room {
             y = y.saturating_add(row_height + 1);
@@ -2275,6 +2250,115 @@ fn navigator_pane(app: &App, id: PaneId, width: usize) -> Line<'static> {
         Span::raw(name),
         Span::styled(state, Style::default().fg(color)),
         Span::raw(truncate(&detail, width.saturating_sub(used))).fg(app.theme().muted),
+    ])
+}
+
+/// Where the palette goes: centered above the status line. Its size depends
+/// only on the screen's, so it doesn't jump while typing.
+fn palette_area(screen: Rect) -> Rect {
+    let above = screen.height.saturating_sub(1);
+    let width = screen.width.min(64);
+    let height = above.min(20);
+    Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (above - height) / 2,
+        width,
+        height,
+    )
+}
+
+/// The palette's input line and the list below it, inside its border.
+fn palette_parts(area: Rect) -> (Rect, Rect) {
+    let inner = Block::bordered().inner(area);
+    let [input, list] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+    (input, list)
+}
+
+/// The line of `selected` and the first line shown when only `height` fit.
+/// Scrolling only as far as the selection needs keeps the heading above a
+/// group's first row in view. Used for both drawing and hit-testing.
+fn palette_scroll(
+    lines: &[PaletteLine],
+    selected: Option<PaletteRow>,
+    height: u16,
+) -> (Option<usize>, usize) {
+    let at = selected.and_then(|row| lines.iter().position(|&l| l == PaletteLine::Row(row)));
+    let offset = at.map_or(0, |at| (at + 1).saturating_sub(usize::from(height)));
+    (at, offset)
+}
+
+fn draw_palette(f: &mut Frame, app: &App, selected: Option<PaletteRow>) {
+    let theme = app.theme();
+    let area = palette_area(f.area());
+    let (input, list) = palette_parts(area);
+    f.render_widget(Clear, area);
+    f.render_widget(overlay_block(&theme).title(" palette "), area);
+    let room = usize::from(input.width).saturating_sub(2);
+    let typed = format!(" {}▏", truncate_start(&app.input, room));
+    f.render_widget(Paragraph::new(typed), input);
+
+    let lines = app.palette_lines();
+    if lines.is_empty() {
+        f.render_widget(Paragraph::new(" no matches").fg(theme.muted), list);
+        return;
+    }
+    let width = usize::from(list.width);
+    let items: Vec<ListItem> = lines
+        .iter()
+        .map(|&line| {
+            ListItem::new(match line {
+                PaletteLine::Heading(title) => {
+                    Line::from(format!(" {title}")).fg(theme.muted).bold()
+                }
+                PaletteLine::Row(PaletteRow::Pane(id)) => palette_pane(app, id, width),
+                PaletteLine::Row(PaletteRow::Workspace(id)) => {
+                    let mut line = navigator_workspace(app, id);
+                    line.spans.insert(0, Span::raw("  "));
+                    line
+                }
+                PaletteLine::Row(PaletteRow::Command(c)) => palette_command(c, &theme, width),
+            })
+        })
+        .collect();
+    let (at, offset) = palette_scroll(&lines, selected, list.height);
+    let mut state = ListState::default().with_offset(offset).with_selected(at);
+    let widget = List::new(items).highlight_style(Style::default().bg(theme.selection).bold());
+    f.render_stateful_widget(widget, list, &mut state);
+}
+
+fn palette_pane(app: &App, id: PaneId, width: usize) -> Line<'static> {
+    let Some(p) = app.panes.iter().find(|p| p.info.id == id) else {
+        return Line::default();
+    };
+    let theme = app.theme();
+    let (glyph, color) = state_glyph(p.info.state, app.frame, &theme);
+    let name = truncate(&display_name(&p.info), 20);
+    let pad = " ".repeat(20usize.saturating_sub(self::width(&name)));
+    let state = format!(" {:<9} ", p.info.state.label());
+    let used = 4 + 20 + self::width(&state);
+    let workspace = app
+        .workspaces
+        .iter()
+        .find(|w| w.id == p.info.workspace)
+        .map_or("", |w| w.name.as_str());
+    Line::from(vec![
+        Span::styled(format!("  {glyph} "), Style::default().fg(color)),
+        Span::raw(format!("{name}{pad}")),
+        Span::styled(state, Style::default().fg(color)),
+        Span::raw(truncate(workspace, width.saturating_sub(used))).fg(theme.muted),
+    ])
+}
+
+/// A command's title, with its prefix key at the right edge.
+fn palette_command(command: Command, theme: &Theme, width: usize) -> Line<'static> {
+    let title = truncate(command.title(), width.saturating_sub(5));
+    let gap = width.saturating_sub(4 + self::width(&title));
+    Line::from(vec![
+        Span::raw(format!("  {title}{}", " ".repeat(gap))),
+        Span::styled(
+            command.key().to_string(),
+            Style::default().fg(theme.accent).bold(),
+        ),
     ])
 }
 
@@ -3867,5 +3951,75 @@ mod tests {
         let text = render(&app);
         assert_eq!(text.matches("agent-1").count(), 2);
         assert_eq!(text.matches("agent-2").count(), 1);
+    }
+
+    fn palette_screen(app: &App, cols: u16, rows: u16) -> Vec<String> {
+        let mut term = Terminal::new(TestBackend::new(cols, rows)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        (0..rows).map(|y| row_text(&term, y)).collect()
+    }
+
+    #[test]
+    fn draws_the_palette_in_groups() {
+        let mut app = two_agent_app();
+        command(&mut app, ':');
+        let rows = palette_screen(&app, 110, 24);
+        let top = rows.iter().position(|r| r.contains(" palette ")).unwrap();
+        let text = rows[top..].join("\n");
+        let mut from = 0;
+        // The focused agent comes after the other one.
+        for want in [
+            "Agents",
+            "shell",
+            "claude",
+            "Workspaces",
+            "1:main",
+            "Commands",
+            "New agent",
+        ] {
+            from += text[from..]
+                .find(want)
+                .unwrap_or_else(|| panic!("{want} not in order in {text}"));
+        }
+        let new_agent = rows.iter().find(|r| r.contains("New agent")).unwrap();
+        assert!(new_agent.trim_end().ends_with("c │"), "{new_agent}");
+
+        for c in "qqq".chars() {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let text = palette_screen(&app, 110, 24).join("\n");
+        assert!(
+            text.contains("qqq▏") && text.contains("no matches"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn hit_in_palette_follows_the_scroll() {
+        let mut app = many(9);
+        command(&mut app, ':');
+        // Box rows 0..9: border, input, six list lines, border.
+        let screen = Rect::new(0, 0, 80, 10);
+        let pane = |id| Some(Target::PaletteRow(PaletteRow::Pane(PaneId(id))));
+        // The "Agents" heading.
+        assert_eq!(hit(&app, screen, 40, 2), None);
+        assert_eq!(hit(&app, screen, 40, 3), pane(2));
+        for _ in 0..8 {
+            app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert_eq!(hit(&app, screen, 40, 7), pane(1));
+        let shown = palette_screen(&app, 80, 10);
+        assert!(shown[7].contains("agent-1"), "{shown:?}");
+        assert_eq!(hit(&app, screen, 0, 0), Some(Target::PaletteOutside));
+    }
+
+    #[test]
+    fn palette_fits_tiny_screens() {
+        let mut app = two_agent_app();
+        command(&mut app, ':');
+        for (cols, rows) in [(20, 6), (5, 3), (1, 1)] {
+            palette_screen(&app, cols, rows);
+            hit(&app, Rect::new(0, 0, cols, rows), 0, 0);
+        }
     }
 }

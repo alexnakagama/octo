@@ -374,6 +374,10 @@ command = ["aider"]
   asks instead when the entry isn't on screen.
 - Prefix `g` lists every workspace with its agents and shells; Enter (or a click)
   goes to the selected one.
+- Prefix `:` opens the command palette: type to filter agents, workspaces and
+  commands, move with ↑/↓ (or Ctrl-N/Ctrl-P, or the wheel) and press Enter, or
+  click. With nothing typed, Enter goes to the agent that most needs you. "Close
+  agent" asks for a `y` first ([ADR 0031](decisions/0031-command-palette.md)).
 - Prefix `S` toggles the sidebar between creation order and attention order
   (waiting agents first). `sidebar_order` sets the starting order.
 - Prefix `t` lists the themes and previews the selected one. Enter (or a click)
