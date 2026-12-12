@@ -260,6 +260,9 @@ pub fn draw(f: &mut Frame, app: &App) {
         f.render_widget(Paragraph::new(col).style(style), d.rect);
     }
     draw_status(f, app, areas.status);
+    if app.mode == Mode::Prefix {
+        draw_prefix_menu(f, app, areas.status);
+    }
     if let Mode::Spawn { selected, worktree } = app.mode {
         draw_spawn_menu(f, app, selected, worktree);
     }
@@ -642,67 +645,15 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let key_style = Style::default().fg(Color::Cyan).bold();
     let key = |k: &'static str| Span::styled(k, key_style);
     let mut spans: Vec<Span> = match app.mode {
-        Mode::Prefix => {
-            let mut spans = vec![
-                Span::styled(
-                    " PREFIX ",
-                    Style::default().bg(Color::Cyan).fg(Color::Black).bold(),
-                ),
-                Span::raw(" "),
-                key("c"),
-                Span::raw(" new  "),
-                key("r"),
-                Span::raw(" rename  "),
-                key("C"),
-                Span::raw(" workspace  "),
-            ];
-            // First among the hints, so a narrow terminal doesn't cut them off.
-            if app.focused_entry().is_some_and(|e| e.info.branch.is_some()) {
-                spans.extend([
-                    key("v"),
-                    Span::raw(" diff  "),
-                    key("m"),
-                    Span::raw(" merge  "),
-                    key("X"),
-                    Span::raw(" discard  "),
-                ]);
-            }
-            spans.extend([
-                key("|"),
-                Span::raw(" split right  "),
-                key("-"),
-                Span::raw(" split down  "),
-                key("0"),
-                Span::raw(" unsplit  "),
-                key("n/p"),
-                Span::raw(" next/prev  "),
-                key("g"),
-                Span::raw(" go to  "),
-                key("1-9"),
-                Span::raw(" workspace  "),
-                key("(/)"),
-                Span::raw(" prev/next ws  "),
-                key("&"),
-                Span::raw(" close ws  "),
-                key("a"),
-                Span::raw(" oldest waiting  "),
-                key("o"),
-                Span::raw(" overview  "),
-                key("x"),
-                Span::raw(" close  "),
-                key("s"),
-                Span::raw(" sidebar  "),
-                key("z"),
-                Span::raw(" zoom  "),
-                key("["),
-                Span::raw(" scroll  "),
-                key("d"),
-                Span::raw(" detach  "),
-                key("q"),
-                Span::raw(" quit"),
-            ]);
-            spans
-        }
+        Mode::Prefix => vec![
+            Span::styled(
+                " PREFIX ",
+                Style::default().bg(Color::Cyan).fg(Color::Black).bold(),
+            ),
+            Span::raw(" press a key  "),
+            key("esc"),
+            Span::raw(" cancel"),
+        ],
         Mode::Spawn { .. } | Mode::SplitPick { .. } => vec![
             Span::raw(" "),
             key("↑/↓"),
@@ -816,6 +767,138 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Indexed(234))),
         area,
     );
+}
+
+/// A titled column of the prefix menu: each command's key and what it does.
+type KeyGroup = (&'static str, &'static [(&'static str, &'static str)]);
+
+/// The prefix commands by topic. Review commands need a worktree.
+fn key_groups(review: bool) -> Vec<KeyGroup> {
+    let mut groups: Vec<KeyGroup> = vec![(
+        "Agents",
+        &[
+            ("c", "new"),
+            ("r", "rename"),
+            ("x", "close"),
+            ("n/p", "next/prev"),
+            ("a", "oldest waiting"),
+            ("g", "go to"),
+            ("o", "overview"),
+        ],
+    )];
+    if review {
+        groups.push(("Review", &[("v", "diff"), ("m", "merge"), ("X", "discard")]));
+    }
+    groups.extend::<[KeyGroup; 3]>([
+        (
+            "Splits",
+            &[
+                ("|", "split right"),
+                ("-", "split down"),
+                ("0", "unsplit"),
+                ("z", "zoom"),
+                ("←↑↓→", "move"),
+                ("⇧←↑↓→", "resize"),
+            ],
+        ),
+        (
+            "Workspaces",
+            &[
+                ("C", "new"),
+                (",", "rename"),
+                ("&", "close"),
+                ("1-9", "switch"),
+                ("(/)", "prev/next"),
+            ],
+        ),
+        (
+            "View & session",
+            &[
+                ("s", "sidebar"),
+                ("S", "sort sidebar"),
+                ("[", "scroll"),
+                ("d", "detach"),
+                ("q", "quit"),
+            ],
+        ),
+    ]);
+    groups
+}
+
+/// One group as lines (title first), and the width they need.
+fn key_column((title, keys): KeyGroup) -> (Vec<Line<'static>>, u16) {
+    let key_width = keys
+        .iter()
+        .map(|(k, _)| k.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut lines = vec![Line::from(title).bold()];
+    lines.extend(keys.iter().map(|&(k, what)| {
+        Line::from(vec![
+            Span::styled(
+                format!("{k:<key_width$}"),
+                Style::default().fg(Color::Cyan).bold(),
+            ),
+            Span::raw(format!(" {what}")),
+        ])
+    }));
+    let width = lines.iter().map(Line::width).max().unwrap_or(0);
+    (lines, u16::try_from(width).unwrap_or(u16::MAX))
+}
+
+/// The menu of prefix commands, sitting on the status line. Columns that don't
+/// fit side by side wrap onto a further row.
+fn draw_prefix_menu(f: &mut Frame, app: &App, status: Rect) {
+    const GAP: u16 = 3;
+    let screen = f.area();
+    // Borders and one column of padding on each side.
+    let room = screen.width.saturating_sub(4);
+    let review = app.focused_entry().is_some_and(|e| e.info.branch.is_some());
+
+    let (mut x, mut y, mut row_height, mut width) = (0u16, 0u16, 0u16, 0u16);
+    let mut columns = Vec::new();
+    for group in key_groups(review) {
+        let (lines, w) = key_column(group);
+        if x > 0 && x.saturating_add(w) > room {
+            y = y.saturating_add(row_height + 1);
+            (x, row_height) = (0, 0);
+        }
+        let h = lines.len() as u16;
+        columns.push((Rect::new(x, y, w, h), lines));
+        row_height = row_height.max(h);
+        width = width.max(x.saturating_add(w));
+        x = x.saturating_add(w + GAP);
+    }
+
+    let height = y.saturating_add(row_height + 2);
+    let area = Rect::new(
+        screen.x,
+        status.y.saturating_sub(height),
+        width.saturating_add(4),
+        height,
+    )
+    .intersection(Rect::new(
+        screen.x,
+        screen.y,
+        screen.width,
+        status.y - screen.y,
+    ));
+    let block = Block::bordered()
+        .title(" commands ")
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    for (rect, lines) in columns {
+        let rect = Rect::new(
+            inner.x + 1 + rect.x,
+            inner.y + rect.y,
+            rect.width,
+            rect.height,
+        )
+        .intersection(inner);
+        f.render_widget(Paragraph::new(lines), rect);
+    }
 }
 
 fn draw_spawn_menu(f: &mut Frame, app: &App, selected: usize, worktree: bool) {
@@ -1364,7 +1447,22 @@ mod tests {
     fn prefix_hints_include_review_keys() {
         let mut app = worktree_app(AgentState::Idle, 1);
         app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
-        assert!(render(&app).contains("v diff  m merge  X discard"));
+        let text = render(&app);
+        for hint in ["Review", "v diff", "m merge", "X discard"] {
+            assert!(text.contains(hint), "missing {hint}");
+        }
+    }
+
+    #[test]
+    fn prefix_menu_wraps_on_a_narrow_terminal() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        let mut term = Terminal::new(TestBackend::new(60, 30)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let text: String = (0..30).map(|y| row_text(&term, y)).collect();
+        for hint in ["Agents", "Review", "Splits", "Workspaces", "q quit"] {
+            assert!(text.contains(hint), "missing {hint}");
+        }
     }
 
     /// An app with `n` idle panes named agent-1…
