@@ -149,10 +149,10 @@ pub enum Mode {
     Confirm(Pending),
     /// Typing a line of text into [`App::input`].
     Prompt(PromptFor),
-    /// The menu opened by clicking the current workspace in the bar; `selected`
-    /// indexes [`WORKSPACE_MENU`].
-    WorkspaceMenu {
-        workspace: WorkspaceId,
+    /// The menu opened by right-clicking a workspace or an agent, or clicking the
+    /// current workspace; `selected` indexes [`MENU`].
+    Menu {
+        on: MenuFor,
         selected: usize,
     },
     /// Choosing a theme; `selected` indexes [`Theme::presets`].
@@ -178,8 +178,17 @@ pub enum SplitChoice {
     New(usize),
 }
 
-/// The entries of [`Mode::WorkspaceMenu`], in order.
-pub const WORKSPACE_MENU: [&str; 2] = ["Rename", "Close"];
+/// What a [`Mode::Menu`] acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuFor {
+    /// Hangs below the workspace's bar entry.
+    Workspace(WorkspaceId),
+    /// Opens below the pointer, which was at (`col`, `row`) of the screen.
+    Pane { pane: PaneId, col: u16, row: u16 },
+}
+
+/// The entries of [`Mode::Menu`], in order.
+pub const MENU: [&str; 2] = ["Rename", "Close"];
 
 /// What the text typed in [`Mode::Prompt`] is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +204,7 @@ pub enum PromptFor {
 pub enum Pending {
     Merge(PaneId),
     Discard(PaneId),
+    ClosePane(PaneId),
     CloseWorkspace(WorkspaceId),
     /// Stop the daemon and every agent in it.
     Quit,
@@ -203,7 +213,7 @@ pub enum Pending {
 impl Pending {
     pub fn pane(self) -> Option<PaneId> {
         match self {
-            Pending::Merge(pane) | Pending::Discard(pane) => Some(pane),
+            Pending::Merge(pane) | Pending::Discard(pane) | Pending::ClosePane(pane) => Some(pane),
             Pending::CloseWorkspace(_) | Pending::Quit => None,
         }
     }
@@ -690,7 +700,10 @@ impl App {
                 self.workspaces.retain(|w| w.id != workspace);
                 self.views.remove(&workspace);
                 // The menu hangs off the bar entry: close it when either goes.
-                if let Mode::WorkspaceMenu { workspace: ws, .. } = self.mode
+                if let Mode::Menu {
+                    on: MenuFor::Workspace(ws),
+                    ..
+                } = self.mode
                     && (ws == workspace || !self.show_bar())
                 {
                     self.mode = Mode::Normal;
@@ -801,6 +814,9 @@ impl App {
         }
         if self.reviewed_pane() == Some(id) {
             self.leave_review();
+        }
+        if matches!(self.mode, Mode::Menu { on: MenuFor::Pane { pane, .. }, .. } if pane == id) {
+            self.mode = Mode::Normal;
         }
         let here = self.focused_index().filter(|_| self.focused == Some(id));
         let removed = self.panes.remove(pos);
@@ -1123,32 +1139,24 @@ impl App {
             Mode::Overview { selected } => self.on_key_overview(key, selected),
             Mode::Navigator { selected } => self.on_key_navigator(key, selected),
             Mode::Prompt(what) => self.on_key_prompt(key, what),
-            Mode::WorkspaceMenu {
-                workspace,
-                selected,
-            } => self.on_key_workspace_menu(key, workspace, selected),
+            Mode::Menu { on, selected } => self.on_key_menu(key, on, selected),
             Mode::ThemePick { selected } => self.on_key_theme_pick(key, selected),
         }
     }
 
-    fn on_key_workspace_menu(
-        &mut self,
-        key: KeyEvent,
-        workspace: WorkspaceId,
-        selected: usize,
-    ) -> Vec<Action> {
-        let last = WORKSPACE_MENU.len() - 1;
+    fn on_key_menu(&mut self, key: KeyEvent, on: MenuFor, selected: usize) -> Vec<Action> {
+        let last = MENU.len() - 1;
         let pick = match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
-                self.mode = Mode::WorkspaceMenu {
-                    workspace,
+                self.mode = Mode::Menu {
+                    on,
                     selected: selected.saturating_sub(1),
                 };
                 return Vec::new();
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.mode = Mode::WorkspaceMenu {
-                    workspace,
+                self.mode = Mode::Menu {
+                    on,
                     selected: (selected + 1).min(last),
                 };
                 return Vec::new();
@@ -1162,12 +1170,12 @@ impl App {
             }
             _ => return Vec::new(),
         };
-        self.workspace_menu_pick(workspace, pick);
+        self.menu_pick(on, pick);
         Vec::new()
     }
 
-    /// Opens the menu for `workspace`, leaving scroll mode or the diff view first.
-    fn open_workspace_menu(&mut self, workspace: WorkspaceId) -> Vec<Action> {
+    /// Opens the menu for `on`, leaving scroll mode or the diff view first.
+    fn open_menu(&mut self, on: MenuFor) -> Vec<Action> {
         let actions = if self.mode == Mode::Scroll {
             self.leave_scroll()
         } else {
@@ -1176,18 +1184,17 @@ impl App {
         if self.reviewed_pane().is_some() {
             self.leave_review();
         }
-        self.mode = Mode::WorkspaceMenu {
-            workspace,
-            selected: 0,
-        };
+        self.mode = Mode::Menu { on, selected: 0 };
         actions
     }
 
-    /// Runs entry `i` of [`WORKSPACE_MENU`] for `workspace`.
-    fn workspace_menu_pick(&mut self, workspace: WorkspaceId, i: usize) {
+    /// Runs entry `i` of [`MENU`] for `on`.
+    fn menu_pick(&mut self, on: MenuFor, i: usize) {
         self.mode = Mode::Normal;
-        match i {
-            0 => {
+        match (i, on) {
+            (0, MenuFor::Pane { pane, .. }) => self.prompt_rename_pane(pane),
+            (1, MenuFor::Pane { pane, .. }) => self.mode = Mode::Confirm(Pending::ClosePane(pane)),
+            (0, MenuFor::Workspace(workspace)) => {
                 // Start from the current name, so a small fix is a small edit.
                 self.input = self
                     .workspaces
@@ -1197,7 +1204,7 @@ impl App {
                     .unwrap_or_default();
                 self.mode = Mode::Prompt(PromptFor::Rename(workspace));
             }
-            1 => {
+            (1, MenuFor::Workspace(workspace)) => {
                 if self.workspaces.len() < 2 {
                     self.set_flash("can't close the last workspace");
                 } else {
@@ -1205,6 +1212,14 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Asks for a new name for `pane`, starting from the current one.
+    fn prompt_rename_pane(&mut self, pane: PaneId) {
+        if let Some(entry) = self.panes.iter().find(|p| p.info.id == pane) {
+            self.input = entry.info.name.clone();
+            self.mode = Mode::Prompt(PromptFor::RenamePane(pane));
         }
     }
 
@@ -1274,7 +1289,8 @@ impl App {
     }
 
     /// Handles a mouse event already resolved to a [`Target`] by `view::hit`.
-    /// Left presses focus tiles, toggle zoom and pick overview rows.
+    /// Left presses focus tiles, toggle zoom and pick overview rows; right
+    /// presses open the menu of a workspace or agent, whose selection follows the pointer.
     pub fn on_mouse(&mut self, ev: MouseEvent, target: Option<Target>) -> Vec<Action> {
         // A drag in progress is ours: the program under the pointer must not
         // see it.
@@ -1303,8 +1319,18 @@ impl App {
         if let Some(actions) = self.on_wheel_or_passthrough(&ev, target) {
             return actions;
         }
-        if ev.kind != MouseEventKind::Down(MouseButton::Left) {
-            return Vec::new();
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {}
+            MouseEventKind::Down(MouseButton::Right) => return self.on_right_press(&ev, target),
+            MouseEventKind::Moved | MouseEventKind::Drag(_) => {
+                if let Mode::Menu { selected, .. } = &mut self.mode
+                    && let Some(Target::MenuItem(i)) = target
+                {
+                    *selected = i;
+                }
+                return Vec::new();
+            }
+            _ => return Vec::new(),
         }
         if matches!(self.mode, Mode::Overview { .. }) {
             match target {
@@ -1327,9 +1353,9 @@ impl App {
             }
             return Vec::new();
         }
-        if let Mode::WorkspaceMenu { workspace, .. } = self.mode {
+        if let Mode::Menu { on, .. } = self.mode {
             match target {
-                Some(Target::MenuItem(i)) => self.workspace_menu_pick(workspace, i),
+                Some(Target::MenuItem(i)) => self.menu_pick(on, i),
                 Some(Target::MenuOutside) => self.mode = Mode::Normal,
                 _ => {}
             }
@@ -1347,7 +1373,9 @@ impl App {
             return Vec::new();
         }
         match target {
-            Some(Target::Workspace(id)) if id == self.current => self.open_workspace_menu(id),
+            Some(Target::Workspace(id)) if id == self.current => {
+                self.open_menu(MenuFor::Workspace(id))
+            }
             Some(Target::Workspace(id)) => {
                 // Leaving scroll mode is queued by `switch_workspace`.
                 self.switch_workspace(id);
@@ -1370,6 +1398,29 @@ impl App {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Opens the menu of the workspace or agent under the pointer, without
+    /// switching to it; with the menu open, a press outside closes it.
+    fn on_right_press(&mut self, ev: &MouseEvent, target: Option<Target>) -> Vec<Action> {
+        match (self.mode, target) {
+            (Mode::Normal | Mode::Scroll | Mode::Diff, Some(Target::Workspace(id))) => {
+                return self.open_menu(MenuFor::Workspace(id));
+            }
+            (
+                Mode::Normal | Mode::Scroll | Mode::Diff,
+                Some(Target::Sidebar(pane) | Target::Header(pane)),
+            ) => {
+                return self.open_menu(MenuFor::Pane {
+                    pane,
+                    col: ev.column,
+                    row: ev.row,
+                });
+            }
+            (Mode::Menu { .. }, Some(Target::MenuOutside)) => self.mode = Mode::Normal,
+            _ => {}
+        }
+        Vec::new()
     }
 
     /// Wheel events and events for a program that asked for the mouse.
@@ -1571,6 +1622,7 @@ impl App {
         let msg = match pending {
             Pending::Merge(pane) => ClientMsg::Merge { pane },
             Pending::Discard(pane) => ClientMsg::Discard { pane },
+            Pending::ClosePane(pane) => ClientMsg::Close { pane },
             Pending::CloseWorkspace(workspace) => ClientMsg::CloseWorkspace { workspace },
             Pending::Quit => ClientMsg::Shutdown,
         };
@@ -1667,10 +1719,8 @@ impl App {
                 };
             }
             KeyCode::Char('r') => {
-                if let Some(entry) = self.focused_entry() {
-                    let (id, name) = (entry.info.id, entry.info.name.clone());
-                    self.input = name;
-                    self.mode = Mode::Prompt(PromptFor::RenamePane(id));
+                if let Some(pane) = self.focused {
+                    self.prompt_rename_pane(pane);
                 }
             }
             KeyCode::Char(',') => {
@@ -3054,14 +3104,118 @@ mod tests {
         a.on_mouse(click(), Some(Target::Workspace(WorkspaceId(2))));
         assert_eq!(
             a.mode,
-            Mode::WorkspaceMenu {
-                workspace: WorkspaceId(2),
+            Mode::Menu {
+                on: MenuFor::Workspace(WorkspaceId(2)),
                 selected: 0
             }
         );
         // A click outside closes it.
         a.on_mouse(click(), Some(Target::MenuOutside));
         assert_eq!(a.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn right_click_opens_the_menu_of_any_workspace() {
+        let right = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            ..click()
+        };
+        let mut a = two_workspaces();
+        a.on_mouse(right, Some(Target::Workspace(WorkspaceId(2))));
+        assert_eq!(
+            a.mode,
+            Mode::Menu {
+                on: MenuFor::Workspace(WorkspaceId(2)),
+                selected: 0
+            }
+        );
+        // It doesn't switch, and the menu acts on the clicked workspace.
+        assert_eq!(a.current, WorkspaceId(1));
+        a.on_mouse(click(), Some(Target::MenuItem(0)));
+        assert_eq!(a.mode, Mode::Prompt(PromptFor::Rename(WorkspaceId(2))));
+        assert_eq!(a.input, "two");
+        // Other modes ignore it.
+        a.on_mouse(right, Some(Target::Workspace(WorkspaceId(1))));
+        assert_eq!(a.mode, Mode::Prompt(PromptFor::Rename(WorkspaceId(2))));
+        a.on_key(press(KeyCode::Esc));
+        // Outside the menu it closes it.
+        a.on_mouse(right, Some(Target::Workspace(WorkspaceId(1))));
+        a.on_mouse(right, Some(Target::MenuOutside));
+        assert_eq!(a.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn right_click_opens_the_menu_of_an_agent() {
+        let right = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: 5,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        };
+        for target in [Target::Sidebar(PaneId(2)), Target::Header(PaneId(2))] {
+            let mut a = two();
+            a.on_mouse(right, Some(target));
+            let on = MenuFor::Pane {
+                pane: PaneId(2),
+                col: 5,
+                row: 3,
+            };
+            assert_eq!(a.mode, Mode::Menu { on, selected: 0 });
+            // The focus stays; the menu acts on the clicked agent.
+            assert_eq!(a.focused(), Some(PaneId(1)));
+            a.on_mouse(click(), Some(Target::MenuItem(0)));
+            assert_eq!(a.mode, Mode::Prompt(PromptFor::RenamePane(PaneId(2))));
+            assert_eq!(a.input, "p2");
+            a.on_key(press(KeyCode::Esc));
+
+            // Closing asks first.
+            a.on_mouse(right, Some(target));
+            a.on_mouse(click(), Some(Target::MenuItem(1)));
+            assert_eq!(a.mode, Mode::Confirm(Pending::ClosePane(PaneId(2))));
+            assert_eq!(
+                a.on_key(press(KeyCode::Char('y'))),
+                vec![Action::Send(ClientMsg::Close { pane: PaneId(2) })]
+            );
+            a.on_mouse(right, Some(target));
+            a.on_mouse(click(), Some(Target::MenuItem(1)));
+            assert!(a.on_key(press(KeyCode::Char('n'))).is_empty());
+            assert_eq!(a.mode, Mode::Normal);
+        }
+    }
+
+    #[test]
+    fn agent_menu_closes_when_its_agent_goes() {
+        let right = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            ..click()
+        };
+        let mut a = two();
+        a.on_mouse(right, Some(Target::Sidebar(PaneId(1))));
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(2) });
+        assert!(matches!(a.mode, Mode::Menu { .. }));
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
+        assert_eq!(a.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn workspace_menu_selection_follows_the_pointer() {
+        let moved = MouseEvent {
+            kind: MouseEventKind::Moved,
+            ..click()
+        };
+        let at = |selected| Mode::Menu {
+            on: MenuFor::Workspace(WorkspaceId(1)),
+            selected,
+        };
+        let mut a = two_workspaces();
+        a.on_mouse(click(), Some(Target::Workspace(WorkspaceId(1))));
+        a.on_mouse(moved, Some(Target::MenuItem(1)));
+        assert_eq!(a.mode, at(1));
+        // Leaving the menu keeps the last selection.
+        a.on_mouse(moved, Some(Target::MenuOutside));
+        assert_eq!(a.mode, at(1));
+        a.on_mouse(moved, Some(Target::MenuItem(0)));
+        assert_eq!(a.mode, at(0));
     }
 
     #[test]
@@ -3106,8 +3260,8 @@ mod tests {
         a.on_key(press(KeyCode::Down));
         assert_eq!(
             a.mode,
-            Mode::WorkspaceMenu {
-                workspace: WorkspaceId(1),
+            Mode::Menu {
+                on: MenuFor::Workspace(WorkspaceId(1)),
                 selected: 1
             }
         );

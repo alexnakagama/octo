@@ -239,6 +239,8 @@ command = ["aider"]
 
 - `layout` and `max_tiles` are still accepted but ignored; split with prefix `|` or `-`
   ([ADR 0018](decisions/0018-manual-splits.md)).
+- Right-click an agent in the sidebar or on its title bar, or a workspace in the bar,
+  for a Rename/Close menu. Close asks for a `y` first (prefix `x` doesn't).
 - Rename an agent with prefix `r` (the prompt starts with its current name) or
   `octo rename <pane> <name>`. The name is saved with the pane and survives a restart.
 - Prefix `g` lists every workspace with its agents and shells; Enter (or a click)

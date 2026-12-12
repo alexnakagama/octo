@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListSt
 
 use crate::age::age_label;
 use crate::app::{
-    App, DiffView, Mode, NavRow, Pending, PromptFor, SidebarOrder, SplitChoice, WORKSPACE_MENU,
+    App, DiffView, MENU, MenuFor, Mode, NavRow, Pending, PromptFor, SidebarOrder, SplitChoice,
 };
 use crate::split::{Dir, Divider, MIN_TILE};
 use crate::theme::Theme;
@@ -128,9 +128,9 @@ pub enum Target {
     NavigatorRow(NavRow),
     /// Outside the navigator, while it is open.
     NavigatorOutside,
-    /// An entry of the workspace menu, indexing [`WORKSPACE_MENU`].
+    /// An entry of the open menu, indexing [`MENU`].
     MenuItem(usize),
-    /// Outside the workspace menu, while it is open.
+    /// Outside the menu, while it is open.
     MenuOutside,
     /// A row of the theme picker, indexing [`Theme::presets`].
     ThemeRow(usize),
@@ -167,8 +167,8 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
             .get(offset + usize::from(row - inner.y))
             .map(|&r| Target::NavigatorRow(r));
     }
-    if let Mode::WorkspaceMenu { workspace, .. } = app.mode {
-        let Some(area) = menu_area(app, screen, workspace) else {
+    if let Mode::Menu { on, .. } = app.mode {
+        let Some(area) = menu_area(app, screen, on) else {
             return Some(Target::MenuOutside);
         };
         if !area.contains(pos) {
@@ -295,34 +295,32 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Mode::Navigator { selected } = app.mode {
         draw_navigator(f, app, selected);
     }
-    if let Mode::WorkspaceMenu {
-        workspace,
-        selected,
-    } = app.mode
-    {
-        draw_workspace_menu(f, app, workspace, selected);
+    if let Mode::Menu { on, selected } = app.mode {
+        draw_menu(f, app, on, selected);
     }
     if let Mode::ThemePick { selected } = app.mode {
         draw_theme_menu(f, app, selected);
     }
 }
 
-/// The workspace menu, hanging below `workspace`'s bar entry. `None` when the
-/// entry isn't on screen.
-fn menu_area(app: &App, screen: Rect, workspace: WorkspaceId) -> Option<Rect> {
-    let bar = layout(screen, app.show_sidebar, app.show_bar()).bar?;
-    let (_, entry) = bar_entries(app, bar)
-        .into_iter()
-        .find(|(id, _)| *id == workspace)?;
-    let width = WORKSPACE_MENU
-        .iter()
-        .map(|s| s.chars().count())
-        .max()
-        .unwrap_or(0) as u16
-        + 4;
-    let height = WORKSPACE_MENU.len() as u16 + 2;
-    let x = entry.x.min(screen.right().saturating_sub(width));
-    Some(Rect::new(x, bar.y + 1, width, height).intersection(screen))
+/// Where the menu for `on` goes: below a workspace's bar entry or the pointer,
+/// moved as needed to fit the screen. `None` when the bar entry isn't on screen.
+fn menu_area(app: &App, screen: Rect, on: MenuFor) -> Option<Rect> {
+    let (x, y) = match on {
+        MenuFor::Workspace(workspace) => {
+            let bar = layout(screen, app.show_sidebar, app.show_bar()).bar?;
+            let (_, entry) = bar_entries(app, bar)
+                .into_iter()
+                .find(|(id, _)| *id == workspace)?;
+            (entry.x, bar.y + 1)
+        }
+        MenuFor::Pane { col, row, .. } => (col, row.saturating_add(1)),
+    };
+    let width = MENU.iter().map(|s| s.chars().count()).max().unwrap_or(0) as u16 + 4;
+    let height = MENU.len() as u16 + 2;
+    let x = x.min(screen.right().saturating_sub(width));
+    let y = y.min(screen.bottom().saturating_sub(height));
+    Some(Rect::new(x, y, width, height).intersection(screen))
 }
 
 /// The frame every overlay is drawn in.
@@ -338,11 +336,11 @@ fn menu_highlight(theme: &Theme) -> Style {
     Style::default().bg(theme.accent).fg(theme.on_accent).bold()
 }
 
-fn draw_workspace_menu(f: &mut Frame, app: &App, workspace: WorkspaceId, selected: usize) {
-    let Some(area) = menu_area(app, f.area(), workspace) else {
+fn draw_menu(f: &mut Frame, app: &App, on: MenuFor, selected: usize) {
+    let Some(area) = menu_area(app, f.area(), on) else {
         return;
     };
-    let items: Vec<ListItem> = WORKSPACE_MENU
+    let items: Vec<ListItem> = MENU
         .iter()
         .map(|s| ListItem::new(format!(" {s}")))
         .collect();
@@ -693,6 +691,10 @@ fn confirm_prompt(app: &App, pending: Pending) -> String {
         Pending::Discard(_) => {
             format!("{warning}discard {branch} (deletes uncommitted work)? y/n")
         }
+        Pending::ClosePane(_) => {
+            let name = info.map_or("this agent", |i| i.name.as_str());
+            format!("{warning}close {name}? y/n")
+        }
         Pending::CloseWorkspace(id) => {
             let name = app
                 .workspaces
@@ -780,7 +782,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             format!(" {} ", confirm_prompt(app, pending)),
             badge(theme.warn),
         )],
-        Mode::WorkspaceMenu { .. } => vec![
+        Mode::Menu { .. } => vec![
             Span::raw(" "),
             key("↑/↓"),
             Span::raw(" choose  "),
@@ -1872,6 +1874,35 @@ mod tests {
     }
 
     #[test]
+    fn agent_menu_opens_below_the_pointer_and_fits_the_screen() {
+        let mut app = with_bar();
+        let screen = Rect::new(0, 0, 120, 20);
+        let mut open = |col, row| {
+            app.mode = Mode::Menu {
+                on: MenuFor::Pane {
+                    pane: PaneId(1),
+                    col,
+                    row,
+                },
+                selected: 0,
+            };
+            let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
+            term.draw(|f| draw(f, &app)).unwrap();
+            (term, hit(&app, screen, col, row + 2))
+        };
+        let (term, target) = open(5, 2);
+        assert!(row_text(&term, 4).contains("Rename"));
+        assert!(row_text(&term, 5).contains("Close"));
+        assert_eq!(target, None, "the left border");
+        // In the corner it moves up and left: rows 16 to 19, the last 10 columns.
+        let (term, _) = open(119, 18);
+        assert!(row_text(&term, 17).contains("Rename"));
+        assert!(row_text(&term, 18).contains("Close"));
+        assert_eq!(hit(&app, screen, 112, 17), Some(Target::MenuItem(0)));
+        assert_eq!(hit(&app, screen, 112, 18), Some(Target::MenuItem(1)));
+    }
+
+    #[test]
     fn workspace_menu_hangs_below_its_entry() {
         let mut app = with_bar();
         let screen = Rect::new(0, 0, 120, 20);
@@ -1885,7 +1916,7 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         app.on_mouse(ev, target);
-        assert!(matches!(app.mode, Mode::WorkspaceMenu { .. }));
+        assert!(matches!(app.mode, Mode::Menu { .. }));
         // Border on row 1, entries on rows 2 and 3.
         assert_eq!(hit(&app, screen, 2, 2), Some(Target::MenuItem(0)));
         assert_eq!(hit(&app, screen, 2, 3), Some(Target::MenuItem(1)));

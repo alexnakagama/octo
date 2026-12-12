@@ -30,10 +30,12 @@ been lost on detach and invisible to scripts.
 - TUI: sidebar, tiles, `n`/`p` and `x` targets cover the current workspace; focus and
   zoom are remembered per workspace. `a` and the overview reach every workspace and
   switch to the target's. A one-row bar (`N:name`, `●k` waiting) shows only with 2+
-  workspaces; clicking an entry switches. Clicking the current one opens a small
-  menu below it (Rename, prefilled with the name; Close, which asks `y` first),
-  `Mode::WorkspaceMenu`; keys `↑/↓`, `Enter`, `r`, `c`, `Esc`, and a click outside
-  closes it.
+  workspaces; clicking an entry switches. Right-clicking any entry (without switching
+  to it), or clicking the current one, opens a small menu below it (Rename,
+  prefilled with the name; Close, which asks `y` first), `Mode::Menu`;
+  keys `↑/↓`, `Enter`, `r`, `c`, `Esc`, and a click outside closes it. The selection
+  follows the pointer. Right-clicking an agent's sidebar entry or title bar opens the
+  same menu for that agent, below the pointer and without focusing it.
 - Prefix keys (tmux-like): `C` new then name prompt, `1`–`9` jump, `(`/`)` previous/
   next, `,` rename, `&` close. The prompt is `Mode::Prompt`, editing `App::input`.
 - CLI: `octo workspace {new [name] [--cwd], ls, rename, close}`,
