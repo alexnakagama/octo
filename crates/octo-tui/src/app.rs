@@ -20,6 +20,7 @@ use crate::keys;
 use crate::mirror::PaneMirror;
 use crate::palette::{self, PaletteLine, PaletteRow};
 use crate::review::{self, Comment, Parsed, RowKind};
+use crate::search::{Hit, Query, Search};
 use crate::select::Selection;
 use crate::spawn::{Field, SpawnForm};
 use crate::split::{Dir, Side, Splits};
@@ -399,6 +400,25 @@ impl DiffView {
     }
 }
 
+/// Makes `hits[found]` the current match of `search`. A visible match doesn't
+/// move the view; otherwise it is centered.
+fn show_match(mirror: &mut PaneMirror, search: &mut Search, hits: &[Hit], found: Option<usize>) {
+    search.current = None;
+    search.count = Some(found.map_or((0, 0), |i| (hits.len() - i, hits.len())));
+    let Some(hit) = found.map(|i| hits[i]) else {
+        return;
+    };
+    let history = mirror.scrollback_len();
+    let rows = mirror.screen().size().0.get();
+    let top = history - mirror.scroll_offset();
+    if !(top..top + usize::from(rows)).contains(&hit.line) {
+        let top = hit.line.saturating_sub(usize::from(rows / 2));
+        mirror.scroll_to(history.saturating_sub(top));
+    }
+    let row = hit.line - (history - mirror.scroll_offset());
+    search.current = u16::try_from(row).ok().map(|row| (row, hit.col));
+}
+
 /// How the sidebar (and `n`/`p`) order the panes of a workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidebarOrder {
@@ -493,6 +513,8 @@ pub struct App {
     /// The panes on screen, laid out as split tiles.
     pub splits: Option<Splits>,
     pub mode: Mode,
+    /// Only in [`Mode::Scroll`].
+    pub search: Option<Search>,
     /// The text being typed in [`Mode::Prompt`], [`Mode::Palette`] or a
     /// [`Reply`].
     pub input: String,
@@ -604,6 +626,7 @@ impl App {
             cwd,
             drag: None,
             selection: None,
+            search: None,
             mouse,
             saved_theme: Theme::default(),
         };
@@ -1049,6 +1072,9 @@ impl App {
             } => {
                 if let Some(e) = self.entry_mut(pane) {
                     e.mirror.reset(size, seq, &data);
+                }
+                if self.focused == Some(pane) {
+                    self.forget_match();
                 }
             }
             ServerMsg::Output { pane, seq, data } => {
@@ -2006,6 +2032,13 @@ impl App {
             }
             return Vec::new();
         }
+        if let Some(search) = self.search.as_mut().filter(|s| s.typing) {
+            // As above: one line, and it doesn't end the typing.
+            let text = text.replace("\r\n", "\n").replace(['\r', '\n'], " ");
+            search.text.extend(text.chars().filter(|c| !c.is_control()));
+            self.search_again();
+            return Vec::new();
+        }
         if self.mode != Mode::Normal {
             return Vec::new();
         }
@@ -2592,10 +2625,12 @@ impl App {
                     actions.push(Action::SetMouseCapture(true));
                 }
             }
+            self.forget_match();
             if let Some(mirror) = self.focused_mirror_mut() {
                 mirror.scroll_by(WHEEL_LINES);
             }
         } else if self.mode == Mode::Scroll {
+            self.forget_match();
             if let Some(mirror) = self.focused_mirror_mut() {
                 mirror.scroll_by(-WHEEL_LINES);
             }
@@ -2612,10 +2647,11 @@ impl App {
     /// Scrolls the focused pane by `lines` (positive is older). Does nothing
     /// outside scroll mode.
     pub fn on_scroll(&mut self, lines: isize) -> Vec<Action> {
-        if self.mode == Mode::Scroll
-            && let Some(mirror) = self.focused_mirror_mut()
-        {
-            mirror.scroll_by(lines);
+        if self.mode == Mode::Scroll {
+            self.forget_match();
+            if let Some(mirror) = self.focused_mirror_mut() {
+                mirror.scroll_by(lines);
+            }
         }
         Vec::new()
     }
@@ -2628,6 +2664,7 @@ impl App {
     /// Returns to the live screen and releases the mouse.
     fn leave_scroll(&mut self) -> Vec<Action> {
         self.mode = Mode::Normal;
+        self.search = None;
         if let Some(mirror) = self.focused_mirror_mut() {
             mirror.scroll_to(0);
         }
@@ -2638,7 +2675,112 @@ impl App {
         }
     }
 
+    /// A key while the search text is being typed.
+    fn on_key_search(&mut self, key: KeyEvent) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Enter if search.text.is_empty() => self.search = None,
+            KeyCode::Enter => search.typing = false,
+            KeyCode::Esc => {
+                let origin = search.origin;
+                self.search = None;
+                if let Some(mirror) = self.focused_mirror_mut() {
+                    mirror.scroll_to(origin);
+                }
+            }
+            KeyCode::Backspace => {
+                if search.text.pop().is_some() {
+                    self.search_again();
+                }
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                search.text.push(c);
+                self.search_again();
+            }
+            _ => {}
+        }
+    }
+
+    /// Jumps to the nearest match at or above the bottom of the view the search
+    /// started from, wrapping around. Without one, goes back to that view.
+    fn search_again(&mut self) {
+        let Some(mut search) = self.search.take() else {
+            return;
+        };
+        search.query = Query::new(&search.text);
+        search.current = None;
+        search.count = None;
+        if let Some(mirror) = self.focused_mirror_mut() {
+            mirror.scroll_to(search.origin);
+            if let Some(query) = &search.query {
+                let hits = mirror.find(query);
+                let history = mirror.scrollback_len();
+                let rows = mirror.screen().size().0.get();
+                let bottom = history - mirror.scroll_offset() + usize::from(rows) - 1;
+                let found = hits
+                    .iter()
+                    .rposition(|hit| hit.line <= bottom)
+                    .or_else(|| hits.len().checked_sub(1));
+                show_match(mirror, &mut search, &hits, found);
+            }
+        }
+        self.search = Some(search);
+    }
+
+    /// Moves to the next older match, or the next newer one, wrapping around.
+    /// Without a current match it goes on from the view.
+    fn search_next(&mut self, older: bool) {
+        let Some(mut search) = self.search.take() else {
+            return;
+        };
+        if let Some(mirror) = self.focused_mirror_mut()
+            && let Some(query) = &search.query
+        {
+            let hits = mirror.find(query);
+            let top = mirror.scrollback_len() - mirror.scroll_offset();
+            let bottom = top + usize::from(mirror.screen().size().0.get()) - 1;
+            let current = search
+                .current
+                .map(|(row, col)| (top + usize::from(row), col));
+            let found = if older {
+                hits.iter()
+                    .rposition(|hit| match current {
+                        Some(current) => (hit.line, hit.col) < current,
+                        None => hit.line <= bottom,
+                    })
+                    .or_else(|| hits.len().checked_sub(1))
+            } else {
+                hits.iter()
+                    .position(|hit| match current {
+                        Some(current) => (hit.line, hit.col) > current,
+                        None => hit.line >= top,
+                    })
+                    .or_else(|| (!hits.is_empty()).then_some(0))
+            };
+            show_match(mirror, &mut search, &hits, found);
+        }
+        self.search = Some(search);
+    }
+
+    /// The view moved under the current match; the query stays.
+    fn forget_match(&mut self) {
+        if let Some(search) = self.search.as_mut() {
+            search.current = None;
+            search.count = None;
+        }
+    }
+
     fn on_key_scroll(&mut self, key: KeyEvent) -> Vec<Action> {
+        if self.search.as_ref().is_some_and(|s| s.typing) {
+            self.on_key_search(key);
+            return Vec::new();
+        }
         let page = self
             .focused_entry()
             .map_or(1, |e| e.mirror.screen().size().0.get() as isize);
@@ -2648,15 +2790,28 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => return self.on_scroll(1),
             KeyCode::Down | KeyCode::Char('j') => return self.on_scroll(-1),
             KeyCode::Char('g') => {
+                self.forget_match();
                 if let Some(mirror) = self.focused_mirror_mut() {
                     mirror.scroll_to(mirror.scrollback_len());
                 }
             }
             KeyCode::Char('G') => {
+                self.forget_match();
                 if let Some(mirror) = self.focused_mirror_mut() {
                     mirror.scroll_to(0);
                 }
             }
+            KeyCode::Char('/') => {
+                let origin = self.focused_mirror_mut().map_or(0, |m| m.scroll_offset());
+                self.search = Some(Search {
+                    typing: true,
+                    origin,
+                    ..Search::default()
+                });
+            }
+            KeyCode::Char('n') => self.search_next(true),
+            KeyCode::Char('N') => self.search_next(false),
+            KeyCode::Esc if self.search.is_some() => self.search = None,
             KeyCode::Esc | KeyCode::Char('q') => return self.leave_scroll(),
             _ => {}
         }
@@ -4865,6 +5020,138 @@ mod tests {
         assert!(a.on_paste("text".into()).is_empty());
         assert!(a.on_key(prefix()).is_empty());
         assert_eq!(a.mode, Mode::Scroll);
+    }
+
+    fn type_search(a: &mut App, text: &str) {
+        a.on_key(press(KeyCode::Char('/')));
+        for c in text.chars() {
+            assert!(a.on_key(press(KeyCode::Char(c))).is_empty());
+        }
+    }
+
+    /// The current match and the count.
+    type Found = (Option<(u16, u16)>, Option<(usize, usize)>);
+
+    fn found(a: &App) -> Found {
+        let search = a.search.as_ref().unwrap();
+        (search.current, search.count)
+    }
+
+    #[test]
+    fn search_jumps_to_the_nearest_match_as_you_type() {
+        let mut a = scrolling();
+        a.on_scroll(2);
+        type_search(&mut a, "");
+        assert_eq!(found(&a), (None, None));
+
+        // Above the view: centered.
+        a.on_key(press(KeyCode::Char('2')));
+        assert_eq!(offset(&a), 7);
+        assert_eq!(found(&a), (Some((1, 0)), Some((1, 1))));
+
+        // No match returns to where the search started.
+        a.on_key(press(KeyCode::Char('x')));
+        assert_eq!(offset(&a), 2);
+        assert_eq!(found(&a), (None, Some((0, 0))));
+
+        // A visible match doesn't move the view.
+        a.on_key(press(KeyCode::Backspace));
+        a.on_key(press(KeyCode::Backspace));
+        a.on_key(press(KeyCode::Char('7')));
+        assert_eq!(offset(&a), 2);
+        assert_eq!(found(&a), (Some((1, 0)), Some((1, 1))));
+    }
+
+    #[test]
+    fn search_wraps_around_to_the_newest_match() {
+        let mut a = scrolling();
+        a.on_scroll(7);
+        type_search(&mut a, "10");
+        assert_eq!(offset(&a), 0);
+        assert_eq!(found(&a), (Some((2, 0)), Some((1, 1))));
+    }
+
+    #[test]
+    fn search_enter_keeps_it_and_esc_drops_it() {
+        let mut a = scrolling();
+        type_search(&mut a, "");
+        a.on_key(press(KeyCode::Enter));
+        assert!(a.search.is_none());
+
+        type_search(&mut a, "q");
+        a.on_key(press(KeyCode::Enter));
+        assert!(!a.search.as_ref().unwrap().typing);
+        assert_eq!(a.mode, Mode::Scroll);
+
+        a.on_scroll(1);
+        type_search(&mut a, "2");
+        assert_eq!(offset(&a), 7);
+        a.on_key(press(KeyCode::Esc));
+        assert!(a.search.is_none());
+        assert_eq!(offset(&a), 1);
+        assert_eq!(a.mode, Mode::Scroll);
+    }
+
+    #[test]
+    fn search_takes_a_paste_as_one_line_and_ends_with_scroll_mode() {
+        let mut a = scrolling();
+        type_search(&mut a, "");
+        assert!(a.on_paste("a\r\nb\t".into()).is_empty());
+        assert_eq!(a.search.as_ref().unwrap().text, "a b");
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
+        assert_eq!(a.mode, Mode::Normal);
+        assert!(a.search.is_none());
+    }
+
+    #[test]
+    fn search_n_goes_older_and_shift_n_newer_wrapping() {
+        let mut a = scrolling();
+        // "1" is on the oldest line and on the newest, "10".
+        type_search(&mut a, "1");
+        a.on_key(press(KeyCode::Enter));
+        assert_eq!(found(&a), (Some((2, 0)), Some((1, 2))));
+        for (key, expected, current, count) in [
+            ('n', 7, (0, 0), (2, 2)),
+            ('n', 0, (2, 0), (1, 2)),
+            ('N', 7, (0, 0), (2, 2)),
+            ('N', 0, (2, 0), (1, 2)),
+        ] {
+            a.on_key(press(KeyCode::Char(key)));
+            assert_eq!(offset(&a), expected, "{key}");
+            assert_eq!(found(&a), (Some(current), Some(count)), "{key}");
+        }
+    }
+
+    #[test]
+    fn search_forgets_the_match_when_the_view_moves() {
+        let mut a = scrolling();
+        type_search(&mut a, "1");
+        a.on_key(press(KeyCode::Enter));
+        for code in [KeyCode::Up, KeyCode::PageUp, KeyCode::Char('g')] {
+            a.on_key(press(KeyCode::Char('n')));
+            a.on_key(press(code));
+            assert_eq!(found(&a), (None, None), "{code:?}");
+        }
+        // At the oldest line: `n` goes on from the view.
+        a.on_key(press(KeyCode::Char('n')));
+        assert_eq!(offset(&a), 7);
+        assert_eq!(found(&a), (Some((0, 0)), Some((2, 2))));
+
+        a.on_server(ServerMsg::Snapshot {
+            pane: PaneId(1),
+            seq: 2,
+            size: Size { rows: 3, cols: 10 },
+            data: b"1".to_vec(),
+        });
+        assert_eq!(found(&a), (None, None));
+        assert!(a.search.as_ref().unwrap().query.is_some());
+
+        // Esc drops the search first, then leaves scroll mode.
+        a.on_key(press(KeyCode::Esc));
+        assert!(a.search.is_none());
+        assert_eq!(a.mode, Mode::Scroll);
+        a.on_key(press(KeyCode::Esc));
+        assert_eq!(a.mode, Mode::Normal);
     }
 
     #[test]

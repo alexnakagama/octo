@@ -175,6 +175,9 @@ running until the state matches or the pane goes away
 - Scrollback is capped at 2000 rows per pane and isn't replayed by a snapshot taken
   while the pane is on the alternate screen
   ([ADR 0002](decisions/0002-screen-sync.md#scrollback)).
+- Scrollback search is plain text, done in the client. It finds nothing across a
+  wrapped row, and on the alternate screen it sees only what is shown
+  ([ADR 0036](decisions/0036-scrollback-search.md)).
 - Layouts are manual splits that reset on detach
   ([ADR 0018](decisions/0018-manual-splits.md)); scroll and diff apply to the focused
   tile only. Mouse: click/wheel/passthrough/divider drag

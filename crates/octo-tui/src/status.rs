@@ -9,6 +9,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::{App, Mode, PromptFor};
 use crate::review::Comment;
+use crate::search::Search;
 use crate::view::{
     confirm_keys, confirm_text, hints, overview_grid, printable, reply_keys, state_glyph, truncate,
     truncate_start, width,
@@ -41,11 +42,20 @@ fn mode_badge(app: &App) -> (String, Style) {
         Mode::PrPreview => ("PR FOLLOW-UP", typing),
         Mode::Palette { .. } => ("COMMANDS", typing),
         Mode::Confirm(_) => ("CONFIRM", filled(theme.error)),
+        Mode::Scroll if app.search.as_ref().is_some_and(|s| s.typing) => {
+            ("SEARCH", filled(theme.warn))
+        }
         Mode::Scroll => {
             let (offset, len) = app.focused_entry().map_or((0, 0), |e| {
                 (e.mirror.scroll_offset(), e.mirror.scrollback_len())
             });
-            return (format!(" SCROLL +{offset}/{len} "), filled(theme.warn));
+            let count = match app.search.as_ref().and_then(|s| s.count) {
+                Some((0, _)) => " · no matches".to_owned(),
+                Some((n, total)) => format!(" · {n}/{total}"),
+                None => String::new(),
+            };
+            let badge = format!(" SCROLL +{offset}/{len}{count} ");
+            return (badge, filled(theme.warn));
         }
         Mode::Diff => {
             let diff = app.diff.as_ref();
@@ -107,6 +117,21 @@ fn prompt(app: &App, what: PromptFor, room: usize) -> Vec<Span<'static>> {
         spans.push(Span::raw(NOTE).fg(theme.muted));
     }
     spans
+}
+
+/// The search being typed and how many matches it has.
+fn search_input(app: &App, search: &Search, room: usize) -> Vec<Span<'static>> {
+    let count = match search.count {
+        Some((0, _)) => "  no matches".to_owned(),
+        Some((n, total)) => format!("  {n}/{total}"),
+        None => String::new(),
+    };
+    // The slash and the cursor take a column each.
+    let room = room.saturating_sub(2 + width(&count));
+    vec![
+        Span::raw(format!("/{}▏", truncate_start(&search.text, room))),
+        Span::raw(count).fg(app.theme().muted),
+    ]
 }
 
 /// The agent counts and the menu hint, in the longest form that fits `room`
@@ -225,16 +250,22 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
             theme,
             &[("↑/↓", "scroll"), ("enter", "send"), ("esc", "cancel")],
         ),
-        Mode::Scroll => vec![
-            key("↑↓"),
-            Span::raw(" "),
-            key("PgUp/PgDn"),
-            Span::raw(" "),
-            key("g/G"),
-            Span::raw("  "),
-            key("q"),
-            Span::raw(" exit"),
-        ],
+        Mode::Scroll => match &app.search {
+            Some(search) if search.typing => search_input(app, search, room),
+            Some(_) => hints(theme, &[("n/N", "match"), ("esc", "clear"), ("q", "exit")]),
+            None => vec![
+                key("↑↓"),
+                Span::raw(" "),
+                key("PgUp/PgDn"),
+                Span::raw(" "),
+                key("g/G"),
+                Span::raw("  "),
+                key("/"),
+                Span::raw(" search  "),
+                key("q"),
+                Span::raw(" exit"),
+            ],
+        },
         Mode::Diff => diff_status(app, room),
         Mode::Confirm(pending) => confirm_keys(app, confirm_text(app, pending).verb),
         Mode::Menu { .. } => hints(
@@ -342,9 +373,12 @@ fn diff_status(app: &App, room: usize) -> Vec<Span<'static>> {
 #[cfg(test)]
 mod tests {
     use octo_client::Welcome;
-    use octo_protocol::{AgentState, PaneId, PaneInfo, ServerMsg, WorkspaceId, WorkspaceInfo};
+    use octo_protocol::{
+        AgentState, PaneId, PaneInfo, ServerMsg, Size, WorkspaceId, WorkspaceInfo,
+    };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::*;
     use crate::app::{Pending, Prefix};
@@ -389,6 +423,35 @@ mod tests {
             Prefix::default(),
             false,
         )
+    }
+
+    #[test]
+    fn search_shows_the_text_and_the_count() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.on_server(ServerMsg::Snapshot {
+            pane: PaneId(1),
+            seq: 1,
+            size: Size { rows: 3, cols: 10 },
+            data: b"ab ab".to_vec(),
+        });
+        a.mode = Mode::Scroll;
+        assert!(status(&a, 80).contains("/ search"));
+
+        let press = |a: &mut App, code| a.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        press(&mut a, KeyCode::Char('/'));
+        press(&mut a, KeyCode::Char('a'));
+        let line = status(&a, 80);
+        assert!(line.starts_with(" SEARCH  /a▏  1/2"), "{line}");
+
+        press(&mut a, KeyCode::Enter);
+        let line = status(&a, 80);
+        assert!(line.starts_with(" SCROLL +0/0 · 1/2 "), "{line}");
+        assert!(line.contains("n/N match  esc clear"), "{line}");
+
+        press(&mut a, KeyCode::Char('/'));
+        press(&mut a, KeyCode::Char('z'));
+        let line = status(&a, 80);
+        assert!(line.starts_with(" SEARCH  /z▏  no matches"), "{line}");
     }
 
     /// The status line of a screen `width` columns wide.

@@ -145,6 +145,23 @@ Anything that can run a command on an event can call `octo hook working|waiting|
 Without hooks, the heuristics apply: recent output means working; quiet after
 output, or a bell, means waiting (`shell` panes differ, see the top of this page).
 
+## Searching scrollback
+
+In scroll mode (prefix `[`), `/` searches the focused pane's history as you type.
+
+| Key     | Action                                                             |
+|---------|--------------------------------------------------------------------|
+| `/`     | start a search                                                     |
+| `Enter` | keep the search                                                    |
+| `n`/`N` | older / newer match, wrapping around                               |
+| `Esc`   | while typing, go back to where you were; after, clear, then leave  |
+| `q`     | leave scroll mode (while typing, it is part of the search)         |
+
+The first match is the nearest one at or above the bottom of the view. Case matters
+only if the query has an uppercase letter; there is no regex. A match split across a
+wrapped row isn't found. A full-screen program has no history, so only what it shows
+is searched.
+
 ## Copying text
 
 Drag with the left button inside a pane to select its text, and release to copy it.

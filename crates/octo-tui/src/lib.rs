@@ -12,6 +12,7 @@ mod mirror;
 mod notify;
 mod palette;
 mod review;
+mod search;
 mod select;
 mod spawn;
 mod split;

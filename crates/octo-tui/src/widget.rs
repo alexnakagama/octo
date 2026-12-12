@@ -6,12 +6,23 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Widget;
 
+use crate::search::Query;
 use crate::select::Selection;
+
+/// The search matches to highlight.
+pub struct Matches<'a> {
+    pub query: &'a Query,
+    /// The current match as (row, column) of the screen.
+    pub current: Option<(u16, u16)>,
+    pub style: Style,
+    pub current_style: Style,
+}
 
 pub struct TermView<'a> {
     screen: &'a vt100::Screen,
     selection: Option<&'a Selection>,
     rows: Option<&'a [u16]>,
+    matches: Option<Matches<'a>>,
 }
 
 impl<'a> TermView<'a> {
@@ -20,6 +31,7 @@ impl<'a> TermView<'a> {
             screen,
             selection: None,
             rows: None,
+            matches: None,
         }
     }
 
@@ -29,6 +41,11 @@ impl<'a> TermView<'a> {
             selection: sel,
             ..self
         }
+    }
+
+    /// Highlights what matches in the rows drawn.
+    pub fn matches(self, matches: Option<Matches<'a>>) -> Self {
+        TermView { matches, ..self }
     }
 
     /// Draws these screen rows, top down, instead of the screen from its top.
@@ -81,6 +98,10 @@ impl Widget for TermView<'_> {
             None => (line < rows.get()).then_some((line, line)),
         });
         for (line, row) in lines {
+            let found = match &self.matches {
+                Some(m) => m.query.row_matches(self.screen, row),
+                None => Vec::new(),
+            };
             for col in 0..cols {
                 let Some(cell) = self.screen.cell(row, col) else {
                     continue;
@@ -98,6 +119,15 @@ impl Widget for TermView<'_> {
                     out.set_symbol(cell.contents());
                 }
                 out.set_style(style(cell));
+                if let Some(m) = &self.matches
+                    && let Some(span) = found.iter().find(|span| span.contains(&col))
+                {
+                    out.set_style(if m.current == Some((row, span.start)) {
+                        m.current_style
+                    } else {
+                        m.style
+                    });
+                }
                 // Toggled, so text that is already inverse still stands out.
                 if self.selection.is_some_and(|s| s.contains(x, y)) {
                     out.modifier.toggle(Modifier::REVERSED);
@@ -193,5 +223,34 @@ mod tests {
 
         assert_eq!(buf[(0, 0)].symbol(), "a");
         assert_eq!(buf[(0, 1)].symbol(), "b");
+    }
+
+    #[test]
+    fn matches_are_styled_and_selection_toggles_on_top() {
+        let rows = NonZeroU16::new(2).unwrap();
+        let cols = NonZeroU16::new(6).unwrap();
+        let mut p = vt100::Parser::new(rows, cols, 0);
+        p.process(b"ab ab\r\nab");
+        let query = Query::new("ab").unwrap();
+        let area = Rect::new(0, 0, 6, 2);
+        let mut sel = Selection::new(PaneId(1), p.screen().clone(), (0, 0), 0, 0);
+        sel.drag_to(1, 0);
+        let mut buf = Buffer::empty(area);
+        TermView::new(sel.screen())
+            .selection(Some(&sel))
+            .matches(Some(Matches {
+                query: &query,
+                current: Some((0, 3)),
+                style: Style::new().bg(Color::Blue),
+                current_style: Style::new().bg(Color::Red),
+            }))
+            .render(area, &mut buf);
+
+        assert_eq!(buf[(0, 0)].bg, Color::Blue);
+        assert!(buf[(0, 0)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(buf[(2, 0)].bg, Color::Reset);
+        assert_eq!(buf[(3, 0)].bg, Color::Red);
+        assert_eq!(buf[(4, 0)].bg, Color::Red);
+        assert_eq!(buf[(1, 1)].bg, Color::Blue);
     }
 }

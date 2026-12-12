@@ -6,6 +6,8 @@ use std::num::NonZeroU16;
 
 use octo_protocol::Size;
 
+use crate::search::{Hit, Query};
+
 /// Scrollback kept per pane on the client.
 const SCROLLBACK: usize = 2000;
 
@@ -65,6 +67,30 @@ impl PaneMirror {
 
     pub fn scrollback_len(&self) -> usize {
         self.parser.screen().scrollback_len()
+    }
+
+    /// Every match in the history and on the screen, oldest first. The scroll
+    /// position is left as it was.
+    pub fn find(&mut self, query: &Query) -> Vec<Hit> {
+        let offset = self.scroll_offset();
+        let history = self.scrollback_len();
+        let rows = self.screen().size().0.get();
+        let mut hits = Vec::new();
+        // The first line not searched yet.
+        let mut next = 0;
+        while next < history + usize::from(rows) {
+            self.scroll_to(history.saturating_sub(next));
+            let top = history - self.scroll_offset();
+            // The last page overlaps the one before it.
+            for row in (0..rows).filter(|&row| top + usize::from(row) >= next) {
+                let line = top + usize::from(row);
+                let matches = query.row_matches(self.screen(), row);
+                hits.extend(matches.into_iter().map(|m| Hit { line, col: m.start }));
+            }
+            next = top + usize::from(rows);
+        }
+        self.scroll_to(offset);
+        hits
     }
 
     /// The screen at the bottom of the output, ignoring the scroll offset.
@@ -162,5 +188,20 @@ mod tests {
         // Less history than before: clamped.
         m.reset(Size { rows: 3, cols: 20 }, 3, b"1\r\n2\r\n3\r\n4");
         assert_eq!(m.scroll_offset(), 1);
+    }
+
+    #[test]
+    fn find_searches_the_whole_history_once() {
+        // 8 lines on 3 rows: the last page overlaps the one before it.
+        let (mut m, data) = numbered(8);
+        m.apply(1, &data);
+        m.apply(2, b" x\r\n1 x");
+        m.scroll_to(2);
+        let query = Query::new("x").unwrap();
+        let hit = |line, col| Hit { line, col };
+        assert_eq!(m.find(&query), [hit(7, 2), hit(8, 2)]);
+        assert_eq!(m.scroll_offset(), 2);
+        let query = Query::new("1").unwrap();
+        assert_eq!(m.find(&query), [hit(0, 0), hit(8, 0)]);
     }
 }

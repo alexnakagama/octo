@@ -1,3 +1,4 @@
+Status: done 2026-12-12
 # Search in scrollback
 **Goal:** In scroll mode, `/` searches the focused pane's history as you type. `n`/`N` move between matches, and every visible match is highlighted.   **ADR:** to be written as `docs/decisions/0036-scrollback-search.md`; extends [0002](../../decisions/0002-screen-sync.md)
 ## Decisions

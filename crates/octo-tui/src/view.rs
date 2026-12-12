@@ -26,7 +26,7 @@ use crate::spawn::{Field, SpawnForm, suggest_name};
 use crate::split::{Dir, Divider, MIN_TILE};
 use crate::status;
 use crate::theme::Theme;
-use crate::widget::TermView;
+use crate::widget::{Matches, TermView};
 
 const SIDEBAR_WIDTH: u16 = 30;
 /// Below this total width the sidebar shrinks to the rail to leave room for the
@@ -1434,7 +1434,16 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
     // A pane being selected in shows its frozen copy.
     let selection = app.selection.as_ref().filter(|s| s.pane() == entry.info.id);
     let screen = selection.map_or_else(|| entry.mirror.screen(), |s| s.screen());
-    f.render_widget(TermView::new(screen).selection(selection), term);
+    let matches = app.search.as_ref().filter(|_| focused).and_then(|search| {
+        Some(Matches {
+            query: search.query.as_ref()?,
+            current: search.current,
+            style: Style::default().bg(theme.selection),
+            current_style: Style::default().bg(theme.accent).fg(theme.on_accent),
+        })
+    });
+    let term_view = TermView::new(screen).selection(selection).matches(matches);
+    f.render_widget(term_view, term);
     if focused
         && selection.is_none()
         && app.mode == Mode::Normal
@@ -3617,6 +3626,36 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(110, 24)).unwrap();
         term.draw(|f| draw(f, app)).unwrap();
         term.backend().buffer().clone()
+    }
+
+    #[test]
+    fn search_highlights_the_focused_pane_only() {
+        let mut app = two_agent_app();
+        let id = app.focused().unwrap();
+        for pane in [1, 2] {
+            app.on_server(ServerMsg::Snapshot {
+                pane: PaneId(pane),
+                seq: 1,
+                size: Size { rows: 3, cols: 10 },
+                data: b"zq zq".to_vec(),
+            });
+        }
+        command(&mut app, '[');
+        for code in [KeyCode::Char('/'), KeyCode::Char('z'), KeyCode::Char('q')] {
+            press(&mut app, code);
+        }
+        let theme = app.theme();
+        let buf = buffer(&app);
+        let found: Vec<Color> = buf
+            .content()
+            .windows(2)
+            .filter(|w| w[0].symbol() == "z" && w[1].symbol() == "q")
+            .map(|w| w[0].bg)
+            .filter(|&bg| bg == theme.accent || bg == theme.selection)
+            .collect();
+        assert_eq!(app.focused(), Some(id));
+        // The older match is plain, the newest is the current one.
+        assert_eq!(found, [theme.selection, theme.accent]);
     }
 
     #[test]
