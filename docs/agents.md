@@ -125,6 +125,22 @@ Anything that can run a command on an event can call `octo hook working|waiting|
 Without hooks, the heuristics apply: recent output means working; quiet after
 output, or a bell, means waiting (`shell` panes differ, see the top of this page).
 
+## Copying text
+
+Drag with the left button inside a pane to select its text, and release to copy it.
+The selection stays inside that pane: the sidebar, headers and other splits are never
+included. Drag past the top or bottom edge, or turn the wheel, to select more than
+fits on screen. A key cancels (Esc does nothing else).
+
+If the program in the pane uses the mouse itself (`vim` with `:set mouse=a`), the drag
+goes to it. Enter scroll mode first (prefix `[`) to select there. With `mouse = false`,
+selecting works only in scroll mode.
+
+octo writes the text to the clipboard with OSC 52, which also works over SSH, and runs
+`pbcopy`, `wl-copy`, `xclip` or `xsel` if there is one. Neither reports failure. If
+nothing arrives over SSH or inside tmux, check that your terminal (or tmux's
+`set-clipboard`) allows OSC 52.
+
 ## Scripting
 
 Scripts can drive panes and block until an agent finishes:

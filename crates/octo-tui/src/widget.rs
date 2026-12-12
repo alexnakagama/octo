@@ -6,13 +6,27 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Widget;
 
+use crate::select::Selection;
+
 pub struct TermView<'a> {
     screen: &'a vt100::Screen,
+    selection: Option<&'a Selection>,
 }
 
 impl<'a> TermView<'a> {
     pub fn new(screen: &'a vt100::Screen) -> Self {
-        TermView { screen }
+        TermView {
+            screen,
+            selection: None,
+        }
+    }
+
+    /// Highlights the cells of `sel`; `screen` should be [`Selection::screen`].
+    pub fn selection(self, sel: Option<&'a Selection>) -> Self {
+        TermView {
+            selection: sel,
+            ..self
+        }
     }
 }
 
@@ -68,6 +82,13 @@ impl Widget for TermView<'_> {
                     out.set_symbol(cell.contents());
                 }
                 out.set_style(style(cell));
+                // Toggled, so text that is already inverse still stands out.
+                if self
+                    .selection
+                    .is_some_and(|s| s.contains(area.x + col, area.y + row))
+                {
+                    out.modifier.toggle(Modifier::REVERSED);
+                }
             }
         }
     }
@@ -76,6 +97,8 @@ impl Widget for TermView<'_> {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU16;
+
+    use octo_protocol::PaneId;
 
     use super::*;
 
@@ -95,6 +118,25 @@ mod tests {
         assert!(first.modifier.contains(Modifier::BOLD));
         assert_eq!(buf[(2, 0)].symbol(), "!");
         assert_eq!(buf[(2, 0)].fg, Color::Reset);
+    }
+
+    #[test]
+    fn selected_cells_toggle_reversed() {
+        let rows = NonZeroU16::new(1).unwrap();
+        let cols = NonZeroU16::new(6).unwrap();
+        let mut p = vt100::Parser::new(rows, cols, 0);
+        p.process(b"a\x1b[7mb\x1b[0mc");
+        let area = Rect::new(2, 3, 6, 1);
+        let mut sel = Selection::new(PaneId(1), p.screen().clone(), (2, 3), 2, 3);
+        sel.drag_to(3, 3);
+        let mut buf = Buffer::empty(area);
+        TermView::new(sel.screen())
+            .selection(Some(&sel))
+            .render(area, &mut buf);
+
+        assert!(buf[(2, 3)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(3, 3)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(4, 3)].modifier.contains(Modifier::REVERSED));
     }
 
     #[test]

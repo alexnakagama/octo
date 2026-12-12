@@ -3,9 +3,11 @@
 
 mod age;
 mod app;
+mod clipboard;
 mod keys;
 mod mirror;
 mod notify;
+mod select;
 mod split;
 mod theme;
 mod view;
@@ -190,6 +192,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
                         out.flush()?;
                     }
                 }
+                Action::Copy(text) => clipboard::copy(text)?,
                 Action::SaveTheme(name) => {
                     let result = (opts.save_theme)(name);
                     app.theme_saved(name, result);

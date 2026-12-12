@@ -777,9 +777,15 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
         return;
     }
 
-    let screen = entry.mirror.screen();
-    f.render_widget(TermView::new(screen), term);
-    if focused && app.mode == Mode::Normal && !screen.hide_cursor() && !entry.info.state.is_exited()
+    // A pane being selected in shows its frozen copy.
+    let selection = app.selection.as_ref().filter(|s| s.pane() == entry.info.id);
+    let screen = selection.map_or_else(|| entry.mirror.screen(), |s| s.screen());
+    f.render_widget(TermView::new(screen).selection(selection), term);
+    if focused
+        && selection.is_none()
+        && app.mode == Mode::Normal
+        && !screen.hide_cursor()
+        && !entry.info.state.is_exited()
     {
         let (row, col) = screen.cursor_position();
         if row < term.height && col < term.width {

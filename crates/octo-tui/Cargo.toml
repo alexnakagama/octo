@@ -9,6 +9,7 @@ publish.workspace = true
 # No dependency on octo-core: the UI reaches sessions only through the
 # protocol (ADR 0004).
 [dependencies]
+crossterm.workspace = true
 octo-client.workspace = true
 octo-protocol.workspace = true
 ratatui.workspace = true

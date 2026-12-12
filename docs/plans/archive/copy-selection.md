@@ -1,3 +1,4 @@
+Status: done 2026-12-11
 # Copy text from a pane
 **Goal:** Drag with the left button inside a pane to select its text, release to copy it to the system clipboard. The selection never includes the sidebar, headers or other splits.
 **ADR:** to be written as `docs/decisions/0022-copy-selection.md`; amends [ADR 0014](../../decisions/0014-mouse-support.md)

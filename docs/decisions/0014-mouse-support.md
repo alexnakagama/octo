@@ -34,7 +34,8 @@ Focusing a tile, picking a sidebar entry or a row of the waiting list needed key
   relative to the tile). A click that only focuses a tile isn't forwarded. Default
   encoding can't express columns/rows > 223; those events are dropped. No protocol change.
 - Shift+drag still gives the terminal's own text selection in most emulators; `mouse = false`
-  is the way out where it doesn't.
+  is the way out where it doesn't. A plain drag inside a pane now selects and copies that
+  pane's text only ([ADR 0022](0022-copy-selection.md)).
 
 ## Consequences
 

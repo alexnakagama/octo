@@ -16,6 +16,7 @@ use ratatui::layout::Rect;
 
 use crate::keys;
 use crate::mirror::PaneMirror;
+use crate::select::Selection;
 use crate::split::{Dir, Side, Splits};
 use crate::theme::Theme;
 use crate::view::Target;
@@ -109,6 +110,8 @@ pub enum Action {
         title: String,
         body: String,
     },
+    /// Put this text on the system clipboard.
+    Copy(String),
     /// Keep the theme of this name for future sessions.
     SaveTheme(&'static str),
     Detach,
@@ -298,6 +301,8 @@ pub struct App {
     cwd: Option<String>,
     /// A divider being dragged: its split index and the split's area.
     drag: Option<(usize, Rect)>,
+    /// Text being selected with the mouse.
+    pub selection: Option<Selection>,
     /// Mouse capture is on for the whole session.
     pub mouse: bool,
     /// The colors in use, not counting a preview; draw with [`App::theme`].
@@ -356,6 +361,7 @@ impl App {
             notified: HashMap::new(),
             cwd,
             drag: None,
+            selection: None,
             mouse,
             saved_theme: Theme::default(),
         }
@@ -555,6 +561,9 @@ impl App {
     /// Advances animations and expires the flash message.
     pub fn tick(&mut self) {
         self.frame = self.frame.wrapping_add(1);
+        if let Some(sel) = self.selection.as_mut() {
+            sel.autoscroll();
+        }
         if self
             .flash
             .as_ref()
@@ -575,6 +584,14 @@ impl App {
             return None;
         }
         self.sent_default = Some(default);
+        // The frozen screen no longer fits a resized pane.
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|sel| changed.iter().any(|s| s.pane == sel.pane()))
+        {
+            self.selection = None;
+        }
         for s in &changed {
             self.sent_sizes.insert(s.pane, s.size);
         }
@@ -631,6 +648,21 @@ impl App {
     }
 
     pub fn on_server(&mut self, msg: ServerMsg) {
+        self.apply(msg);
+        // A pane that lost the focus, was removed or got covered by the diff
+        // is no longer being selected in.
+        let covered = self.diff.is_some();
+        let focused = self.focused;
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|s| covered || focused != Some(s.pane()))
+        {
+            self.selection = None;
+        }
+    }
+
+    fn apply(&mut self, msg: ServerMsg) {
         match msg {
             ServerMsg::Snapshot {
                 pane,
@@ -1103,6 +1135,7 @@ impl App {
     }
 
     pub fn on_paste(&mut self, text: String) -> Vec<Action> {
+        self.selection = None;
         if self.mode != Mode::Normal {
             return Vec::new();
         }
@@ -1121,6 +1154,10 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        // Any key cancels a selection; Esc does only that.
+        if self.selection.take().is_some() && key.code == KeyCode::Esc {
+            return Vec::new();
+        }
         match self.mode {
             Mode::Normal => self.on_key_normal(key),
             Mode::Prefix => {
@@ -1294,6 +1331,9 @@ impl App {
     pub fn on_mouse(&mut self, ev: MouseEvent, target: Option<Target>) -> Vec<Action> {
         // A drag in progress is ours: the program under the pointer must not
         // see it.
+        if let Some(actions) = self.on_selecting(&ev) {
+            return actions;
+        }
         if let Some((index, area)) = self.drag {
             match ev.kind {
                 MouseEventKind::Drag(MouseButton::Left) => {
@@ -1372,7 +1412,7 @@ impl App {
         if !matches!(self.mode, Mode::Normal | Mode::Scroll | Mode::Diff) {
             return Vec::new();
         }
-        match target {
+        let actions = match target {
             Some(Target::Workspace(id)) if id == self.current => {
                 self.open_menu(MenuFor::Workspace(id))
             }
@@ -1397,7 +1437,67 @@ impl App {
                 actions
             }
             _ => Vec::new(),
+        };
+        self.start_selection(&ev, target);
+        actions
+    }
+
+    /// Starts selecting at a left press in the focused pane's terminal area,
+    /// unless its program gets the drags.
+    fn start_selection(&mut self, ev: &MouseEvent, target: Option<Target>) {
+        let Some(Target::Term { pane, col, row }) = target else {
+            return;
+        };
+        if !matches!(self.mode, Mode::Normal | Mode::Scroll) || self.focused != Some(pane) {
+            return;
         }
+        let Some(entry) = self.focused_entry() else {
+            return;
+        };
+        let screen = entry.mirror.screen();
+        if self.mode == Mode::Normal
+            && screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
+        {
+            return;
+        }
+        let origin = (ev.column.saturating_sub(col), ev.row.saturating_sub(row));
+        self.selection = Some(Selection::new(
+            pane,
+            screen.clone(),
+            origin,
+            ev.column,
+            ev.row,
+        ));
+    }
+
+    /// Drags, wheel turns and the release belong to the selection in progress.
+    /// `None` means the caller should go on.
+    fn on_selecting(&mut self, ev: &MouseEvent) -> Option<Vec<Action>> {
+        let sel = self.selection.as_mut()?;
+        match ev.kind {
+            MouseEventKind::Drag(MouseButton::Left) => {
+                sel.drag_to(ev.column, ev.row);
+                sel.autoscroll();
+            }
+            MouseEventKind::ScrollUp => sel.scroll_by(WHEEL_LINES),
+            MouseEventKind::ScrollDown => sel.scroll_by(-WHEEL_LINES),
+            MouseEventKind::Up(MouseButton::Left) => {
+                let text = self.selection.take().and_then(|s| s.text());
+                return Some(text.map_or_else(Vec::new, |text| {
+                    let lines = text.lines().count();
+                    let s = if lines == 1 { "" } else { "s" };
+                    self.set_flash(format!("copied {lines} line{s}"));
+                    vec![Action::Copy(text)]
+                }));
+            }
+            // Another press means the release got lost.
+            MouseEventKind::Down(_) => {
+                self.selection = None;
+                return None;
+            }
+            _ => {}
+        }
+        Some(Vec::new())
     }
 
     /// Opens the menu of the workspace or agent under the pointer, without
@@ -3356,6 +3456,150 @@ mod tests {
         // A click on another pane only focuses it.
         assert!(a.on_mouse(click(), term(2)).is_empty());
         assert_eq!(a.focused(), Some(PaneId(2)));
+    }
+
+    fn mouse_at(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            ..click()
+        }
+    }
+
+    /// Feeds `data` to pane 1 of [`two`].
+    fn two_showing(data: &[u8]) -> App {
+        let mut a = two();
+        a.on_server(ServerMsg::Snapshot {
+            pane: PaneId(1),
+            seq: 1,
+            size: Size { rows: 3, cols: 10 },
+            data: data.to_vec(),
+        });
+        a
+    }
+
+    /// Presses at the first cell of pane 1, whose terminal is at (30, 1),
+    /// drags to (`column`, `row`) on screen and releases.
+    fn select(a: &mut App, column: u16, row: u16) -> Vec<Action> {
+        let target = Some(Target::Term {
+            pane: PaneId(1),
+            col: 0,
+            row: 0,
+        });
+        let left = MouseButton::Left;
+        a.on_mouse(mouse_at(MouseEventKind::Down(left), 30, 1), target);
+        a.on_mouse(mouse_at(MouseEventKind::Drag(left), column, row), None);
+        a.on_mouse(mouse_at(MouseEventKind::Up(left), column, row), None)
+    }
+
+    #[test]
+    fn mouse_drag_copies() {
+        let mut a = two_showing(b"hello\r\nworld");
+        let actions = select(&mut a, 34, 2);
+        assert_eq!(actions, vec![Action::Copy("hello\nworld".into())]);
+        assert_eq!(a.flash(), Some("copied 2 lines"));
+        assert!(a.selection.is_none());
+    }
+
+    #[test]
+    fn mouse_plain_click_copies_nothing() {
+        let mut a = two_showing(b"hello");
+        a.on_mouse(
+            mouse_at(MouseEventKind::Down(MouseButton::Left), 30, 1),
+            term(1),
+        );
+        let actions = a.on_mouse(mouse_at(MouseEventKind::Up(MouseButton::Left), 30, 1), None);
+        assert!(actions.is_empty());
+        assert_eq!(a.flash(), None);
+        assert!(a.selection.is_none());
+    }
+
+    #[test]
+    fn mouse_drag_over_the_sidebar_stays_in_the_pane() {
+        let mut a = two_showing(b"hello\r\nworld");
+        let actions = select(&mut a, 0, 2);
+        assert_eq!(actions, vec![Action::Copy("hello\nw".into())]);
+    }
+
+    #[test]
+    fn mouse_drag_goes_to_a_mouse_program_except_in_scroll_mode() {
+        let mut a = two_showing(b"\x1b[?1002h\x1b[?1006hhello");
+        let actions = select(&mut a, 34, 1);
+        assert!(a.selection.is_none());
+        assert!(!actions.iter().any(|a| matches!(a, Action::Copy(_))));
+
+        a.mode = Mode::Scroll;
+        let actions = select(&mut a, 34, 1);
+        assert_eq!(actions, vec![Action::Copy("hello".into())]);
+    }
+
+    /// A selection in progress in pane 1 of [`two`].
+    fn selecting() -> App {
+        let mut a = two_showing(b"1\r\n2\r\n3\r\n4\r\n5");
+        let left = MouseButton::Left;
+        a.on_mouse(mouse_at(MouseEventKind::Down(left), 32, 1), term(1));
+        a.on_mouse(mouse_at(MouseEventKind::Drag(left), 30, 1), None);
+        assert!(a.selection.is_some());
+        a
+    }
+
+    #[test]
+    fn selection_scrolls_on_tick_while_past_the_edge() {
+        let mut a = two_showing(b"1\r\n2\r\n3\r\n4\r\n5");
+        let left = MouseButton::Left;
+        // The pane's top is at row 1, so row 0 is past it.
+        a.on_mouse(mouse_at(MouseEventKind::Down(left), 32, 2), term(1));
+        a.on_mouse(mouse_at(MouseEventKind::Drag(left), 30, 0), None);
+        let offset = |a: &App| a.selection.as_ref().map(|s| s.screen().scrollback());
+        assert_eq!(offset(&a), Some(1));
+        a.tick();
+        assert_eq!(offset(&a), Some(2));
+        assert_eq!(a.panes[0].mirror.scroll_offset(), 0);
+    }
+
+    #[test]
+    fn selection_is_cancelled_by_keys_and_paste() {
+        let mut a = selecting();
+        assert!(a.on_key(press(KeyCode::Esc)).is_empty());
+        assert!(a.selection.is_none());
+
+        let mut a = selecting();
+        assert!(!a.on_key(press(KeyCode::Char('x'))).is_empty());
+        assert!(a.selection.is_none());
+
+        let mut a = selecting();
+        assert!(!a.on_paste("x".into()).is_empty());
+        assert!(a.selection.is_none());
+    }
+
+    #[test]
+    fn selection_is_cleared_by_focus_change_removal_and_resize() {
+        let mut a = selecting();
+        a.on_server(ServerMsg::Output {
+            pane: PaneId(1),
+            seq: 2,
+            data: b"more".to_vec(),
+        });
+        assert!(a.selection.is_some());
+
+        a.pending_focus = Some(PaneId(3));
+        a.on_server(ServerMsg::PaneAdded(info(3, AgentState::Idle)));
+        assert!(a.selection.is_none());
+
+        let mut a = selecting();
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
+        assert!(a.selection.is_none());
+
+        let mut a = selecting();
+        a.set_sizes(
+            Size::DEFAULT,
+            vec![PaneSize {
+                pane: PaneId(1),
+                size: Size { rows: 9, cols: 9 },
+            }],
+        );
+        assert!(a.selection.is_none());
     }
 
     #[test]

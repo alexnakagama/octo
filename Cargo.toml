@@ -17,6 +17,7 @@ octo-tui = { path = "crates/octo-tui" }
 
 anyhow = "1.0.105"
 clap = { version = "4.6", features = ["derive", "env"] }
+crossterm = { version = "0.29", features = ["osc52"] }
 nix = { version = "0.32", features = ["user", "process", "signal"] }
 portable-pty = "0.9"
 postcard = { version = "1.2", features = ["use-std"] }

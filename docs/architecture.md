@@ -147,7 +147,9 @@ running until the state matches or the pane goes away
 - Layouts are manual splits that reset on detach
   ([ADR 0018](decisions/0018-manual-splits.md)); scroll and diff apply to the focused
   tile only. Mouse: click/wheel/passthrough/divider drag
-  ([ADR 0014](decisions/0014-mouse-support.md)).
+  ([ADR 0014](decisions/0014-mouse-support.md)), and drag to copy a pane's text, done
+  in the client from a frozen copy of its screen
+  ([ADR 0022](decisions/0022-copy-selection.md)).
 - A restored pane starts with an empty screen, and only Claude resumes its
   conversation ([ADR 0008](decisions/0008-session-restore.md)).
 - Diff, merge and discard run git synchronously, stalling the client that asked.
