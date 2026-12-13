@@ -625,6 +625,7 @@ impl Engine {
             id,
             workspace,
             name,
+            profile: req.profile.clone(),
             command: command.clone(),
             cwd,
             state: AgentState::Starting,

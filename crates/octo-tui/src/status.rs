@@ -515,6 +515,7 @@ mod tests {
             id: PaneId(id),
             workspace: WorkspaceId(1),
             name: format!("p{id}"),
+            profile: "shell".into(),
             command: vec!["sh".into()],
             cwd: None,
             state,

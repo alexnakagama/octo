@@ -17,6 +17,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 
 use crate::commands::Command;
+use crate::icons::IconSet;
 use crate::keys;
 use crate::mirror::PaneMirror;
 use crate::palette::{self, PaletteLine, PaletteRow};
@@ -656,6 +657,7 @@ pub struct App {
     pub mouse: bool,
     /// The terminal has a Nerd Font, so the status line can use its arrows.
     pub nerd_font: bool,
+    pub icons: IconSet,
     /// The colors in use, not counting a preview; draw with [`App::theme`].
     pub saved_theme: Theme,
 }
@@ -718,6 +720,7 @@ impl App {
             search: None,
             mouse,
             nerd_font: false,
+            icons: IconSet::default(),
             saved_theme: Theme::default(),
         };
         if empty {
@@ -3446,6 +3449,7 @@ mod tests {
             id: PaneId(id),
             workspace: WorkspaceId(1),
             name: format!("p{id}"),
+            profile: "shell".into(),
             command: vec!["sh".into()],
             cwd: None,
             state,

@@ -346,6 +346,15 @@ fn sidebar_glyph(app: &App, info: &PaneInfo) -> (&'static str, Color) {
     state_glyph(state, app.frame, &app.theme())
 }
 
+/// The icon of the pane's agent profile and the space after it.
+fn profile_icon(app: &App, info: &PaneInfo) -> Option<Span<'static>> {
+    let (glyph, color) = app.icons.for_profile(&info.profile, &app.theme())?;
+    Some(Span::styled(
+        format!("{glyph} "),
+        Style::default().fg(color),
+    ))
+}
+
 /// The pane's pull request as `#7` plus a mark for where it stands: `…` checks
 /// pending, `✓` passing, `✗` failing, `±` changes requested, `merged`, `closed`.
 pub fn pr_label(info: &PaneInfo) -> Option<String> {
@@ -1163,22 +1172,26 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
     let (glyph, color) = sidebar_glyph(app, &p.info);
     let (mark, bar) = sidebar_marks(app, p.info.id);
     let second = || sidebar_detail(app, &p.info, bar.clone(), total);
+    let icon = profile_icon(app, &p.info);
+    let icon_width = icon.as_ref().map_or(0, Span::width);
     if app.mode == Mode::Prompt(PromptFor::RenamePane(p.info.id)) {
         let number = format!("{n} ");
         // The mark, the number, the glyph and the cursor.
-        let room = total.saturating_sub(width(&number) + 4);
-        let mut lines = vec![Line::from(vec![
+        let room = total.saturating_sub(width(&number) + 4 + icon_width);
+        let mut spans = vec![
             mark,
             Span::raw(number).fg(muted),
             Span::styled(format!("{glyph} "), Style::default().fg(color)),
-            rename_field(app, room),
-        ])];
+        ];
+        spans.extend(icon);
+        spans.push(rename_field(app, room));
+        let mut lines = vec![Line::from(spans)];
         if height > 1 {
             lines.push(second());
         }
         return lines;
     }
-    let name_width = total.saturating_sub(5);
+    let name_width = total.saturating_sub(5 + icon_width);
     let name = truncate(&display_name(&p.info), name_width);
     let pad = name_width.saturating_sub(width(&name));
     let (badges, _) = sidebar_badges(app, &p.info, pad);
@@ -1186,8 +1199,9 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
         mark,
         Span::raw(format!("{n} ")).fg(muted),
         Span::styled(format!("{glyph} "), Style::default().fg(color)),
-        Span::raw(name),
     ];
+    spans.extend(icon);
+    spans.push(Span::raw(name));
     spans.extend(badges);
     let mut lines = vec![Line::from(spans)];
     if height > 1 {
@@ -1204,13 +1218,18 @@ fn grouped_entry(app: &App, p: &PaneEntry, total: usize, height: u16) -> Vec<Lin
     let (glyph, color) = sidebar_glyph(app, &p.info);
     let (mark, bar) = sidebar_marks(app, p.info.id);
     let glyph = Span::styled(format!("{glyph} "), Style::default().fg(color));
+    let icon = profile_icon(app, &p.info);
+    let icon_width = icon.as_ref().map_or(0, Span::width);
     let first = if app.mode == Mode::Prompt(PromptFor::RenamePane(p.info.id)) {
         // The mark, the glyph and the cursor.
-        let field = rename_field(app, total.saturating_sub(4));
-        Line::from(vec![mark, glyph, field])
+        let field = rename_field(app, total.saturating_sub(4 + icon_width));
+        let mut spans = vec![mark, glyph];
+        spans.extend(icon);
+        spans.push(field);
+        Line::from(spans)
     } else {
-        // The mark and the glyph are before the name.
-        let name_width = total.saturating_sub(3);
+        // The mark, the glyph and the icon are before the name.
+        let name_width = total.saturating_sub(3 + icon_width);
         let name = truncate(&display_name(&p.info), name_width);
         let pad = name_width.saturating_sub(width(&name));
         // With a line of their own, the badges stay off this one.
@@ -1223,7 +1242,9 @@ fn grouped_entry(app: &App, p: &PaneEntry, total: usize, height: u16) -> Vec<Lin
         if p.group == SidebarGroup::Quiet && app.focused() != Some(p.info.id) {
             name = name.fg(theme.muted);
         }
-        let mut spans = vec![mark, glyph, name];
+        let mut spans = vec![mark, glyph];
+        spans.extend(icon);
+        spans.push(name);
         spans.extend(badges);
         spans.push(Span::raw(" ".repeat(pad - used)));
         Line::from(spans)
@@ -1366,10 +1387,13 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
     let mut spans = vec![
         bar,
         Span::styled(format!("{glyph} "), Style::default().fg(color)),
+    ];
+    spans.extend(profile_icon(app, &entry.info));
+    spans.extend([
         name,
         Span::raw(" · ").fg(theme.muted),
         Span::styled(entry.info.state.label(), Style::default().fg(color)),
-    ];
+    ]);
     if let AgentState::Exited { code } = entry.info.state {
         let code = code.map_or("signal".to_owned(), |c| c.to_string());
         spans.push(Span::raw(format!(" ({code})")).fg(theme.muted));
@@ -2394,23 +2418,28 @@ fn draw_overview_list(f: &mut Frame, app: &App, order: &[PaneId], selected: usiz
                 .filter(|c| c.insertions > 0 || c.deletions > 0)
                 .map(|c| format!("+{}/-{}", c.insertions, c.deletions))
                 .unwrap_or_default();
+            let icon = profile_icon(app, &p.info);
+            let icon_width = icon.as_ref().map_or(0, Span::width);
+            let name_width = 14usize.saturating_sub(icon_width);
+            let lead = format!(" {:>2} {glyph} ", p.info.id.0);
             let head = format!(
-                " {:>2} {glyph} {:<14} {:<9} {:>4} {:>9}  ",
-                p.info.id.0,
-                truncate(&display_name(&p.info), 14),
+                "{:<name_width$} {:<9} {:>4} {:>9}  ",
+                truncate(&display_name(&p.info), name_width),
                 label,
                 age_label(p.info.state_since, now),
                 stats,
             );
-            let rest = inner_width.saturating_sub(head.chars().count());
+            let used = lead.chars().count() + icon_width + head.chars().count();
+            let rest = inner_width.saturating_sub(used);
             let last = match &p.info.activity {
                 Some(activity) => activity.text.clone(),
                 None => p.mirror.last_line().unwrap_or_default(),
             };
-            ListItem::new(Line::from(vec![
-                Span::styled(head, Style::default().fg(color)),
-                Span::raw(truncate(&last, rest)).fg(app.theme().muted),
-            ]))
+            let mut spans = vec![Span::styled(lead, Style::default().fg(color))];
+            spans.extend(icon);
+            spans.push(Span::styled(head, Style::default().fg(color)));
+            spans.push(Span::raw(truncate(&last, rest)).fg(app.theme().muted));
+            ListItem::new(Line::from(spans))
         })
         .collect();
     let list = List::new(items)
@@ -2478,12 +2507,16 @@ fn draw_card(f: &mut Frame, app: &App, entry: &PaneEntry, selected: bool, area: 
     // What a border line holds between its corners.
     let room = usize::from(area.width.saturating_sub(2));
 
-    let name = truncate(&display_name(info), room.saturating_sub(4));
-    let title = Line::from(vec![
-        Span::styled(format!(" {glyph} "), Style::default().fg(color)),
-        Span::raw(name).fg(theme.text).bold(),
-        Span::raw(" "),
-    ]);
+    let icon = profile_icon(app, info);
+    let icon_width = icon.as_ref().map_or(0, Span::width);
+    let name = truncate(&display_name(info), room.saturating_sub(4 + icon_width));
+    let mut title = Line::from(Span::styled(
+        format!(" {glyph} "),
+        Style::default().fg(color),
+    ));
+    title.spans.extend(icon);
+    title.push_span(Span::raw(name).fg(theme.text).bold());
+    title.push_span(Span::raw(" "));
     let age = state_age(info);
     let gap = if age.is_empty() { "" } else { " " };
     let state = format!(" {}{gap}{age} ", info.state.label());
@@ -2809,6 +2842,7 @@ mod tests {
                     id: PaneId(1),
                     workspace: octo_protocol::WorkspaceId(1),
                     name: "claude".into(),
+                    profile: "claude".into(),
                     command: vec!["claude".into()],
                     cwd: None,
                     state: AgentState::Waiting,
@@ -2858,6 +2892,7 @@ mod tests {
                     id: PaneId(1),
                     workspace: octo_protocol::WorkspaceId(1),
                     name: "claude".into(),
+                    profile: "claude".into(),
                     command: vec!["claude".into()],
                     cwd: None,
                     state,
@@ -3256,7 +3291,7 @@ mod tests {
         assert!(render(&app).contains("↓2 ⚠3 +12 −3"));
 
         // The stats and the base win over the count.
-        app.panes[0].info.name = "agent-name-lo".into();
+        app.panes[0].info.name = "agent-name-".into();
         let text = render(&app);
         assert!(!text.contains('⚠'), "{text}");
         assert!(text.contains("↓2 +12 −3"), "{text}");
@@ -3334,6 +3369,8 @@ mod tests {
     fn pr_status_is_marked_without_relying_on_color() {
         let mut app = worktree_app(AgentState::Idle, 12);
         app.panes[0].info.pr = pull_request(7);
+        // Short enough for the longest label to fit beside it.
+        app.panes[0].info.name = "cc".into();
         for (status, label) in [
             (None, "#7 "),
             (pr_status(PrState::Open, PrChecks::None, false), "#7 "),
@@ -3528,7 +3565,7 @@ mod tests {
         command(&mut app, 'r');
         let text = screen(&app, 80, 20);
         let status = text.lines().last().unwrap();
-        assert!(text.contains("1 ○ claude▏"), "{text}");
+        assert!(text.contains("1 ○ ✻ claude▏"), "{text}");
         assert!(status.contains("enter save  esc cancel"), "{text}");
         assert!(!text.contains("rename agent"), "{text}");
         // Too narrow for a sidebar.
@@ -3708,10 +3745,10 @@ mod tests {
         let (on, off) = (tiles[0].1.x, tiles[1].1.x);
         assert_eq!(cell(on).symbol(), "▌");
         assert_eq!(cell(on).fg, app.theme().accent);
-        assert!(cell(on + 3).modifier.contains(Modifier::BOLD));
+        assert!(cell(on + 5).modifier.contains(Modifier::BOLD));
         assert_eq!(cell(off).symbol(), " ");
-        assert_eq!(cell(off + 3).fg, app.theme().tab);
-        assert!(!cell(off + 3).modifier.contains(Modifier::BOLD));
+        assert_eq!(cell(off + 5).fg, app.theme().tab);
+        assert!(!cell(off + 5).modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -4346,16 +4383,38 @@ mod tests {
         };
         let header_bg = Color::Indexed(240);
         assert_eq!(style(31, 0), (Color::Magenta, header_bg)); // glyph
-        assert_eq!(style(33, 0), (Color::Reset, header_bg)); // name
+        let claude = Color::from_u32(0xD97757);
+        assert_eq!(style(33, 0), (claude, header_bg)); // icon
+        assert_eq!(style(35, 0), (Color::Reset, header_bg)); // name
         let row_bg = Color::Indexed(236);
         assert_eq!(style(1, 1), (Color::DarkGray, row_bg)); // number
         assert_eq!(style(3, 1), (Color::Magenta, row_bg)); // glyph
-        assert_eq!(style(5, 1), (Color::Reset, row_bg)); // name
+        assert_eq!(style(5, 1), (claude, row_bg)); // icon
+        assert_eq!(style(7, 1), (Color::Reset, row_bg)); // name
         let status_bg = Color::Indexed(234);
         let badge_bg = Color::Indexed(240);
         assert_eq!(style(1, 9), (Color::Reset, badge_bg)); // mode badge
         assert_eq!(style(50, 9), (Color::Reset, status_bg));
         assert_eq!(style(98, 9), (Color::Cyan, status_bg)); // prefix key
+    }
+
+    #[test]
+    fn sidebar_shows_the_profile_icon() {
+        let app = worktree_app(AgentState::Idle, 1);
+        let term = drawn(&app);
+        assert!(sidebar_line(&term, 1).contains("○ ✻ claude"));
+        let cell = term.backend().buffer().content().iter();
+        let icon = cell.filter(|c| c.symbol() == "✻").map(|c| c.fg).next();
+        assert_eq!(icon, Some(Color::from_u32(0xD97757)));
+    }
+
+    #[test]
+    fn icons_off_leaves_the_layout_alone() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.icons.style = crate::icons::IconStyle::Off;
+        let term = drawn(&app);
+        assert!(sidebar_line(&term, 1).contains("○ claude"));
+        assert!(!render(&app).contains('✻'));
     }
 
     #[test]
@@ -4440,22 +4499,22 @@ mod tests {
         let term = drawn(&app);
         let line = |y| sidebar_line(&term, y).trim_end().to_owned();
         assert!(line(1).starts_with(" NEEDS YOU"));
-        assert_eq!(line(2), " ● agent-2");
+        assert_eq!(line(2), " ● $ agent-2");
         assert_eq!(line(3), "   Run cargo publish");
         assert_eq!(line(4), "   ↓3");
         assert_eq!(line(5), "");
         assert!(line(6).starts_with(" WORKING"));
         assert_eq!(line(8), "");
         assert!(line(10).starts_with(" QUIET"));
-        assert_eq!(line(11), "▌○ agent-1");
-        assert_eq!(line(12), " ○ agent-4");
+        assert_eq!(line(11), "▌○ $ agent-1");
+        assert_eq!(line(12), " ○ $ agent-4");
         assert_eq!(line(13), "");
         let buf = term.backend().buffer();
         let theme = app.theme();
         assert_eq!(buf[(1, 1)].fg, theme.waiting);
         assert_eq!(buf[(3, 3)].fg, theme.muted);
-        assert_eq!(buf[(3, 12)].fg, theme.muted);
-        assert_ne!(buf[(3, 11)].fg, theme.muted);
+        assert_eq!(buf[(5, 12)].fg, theme.muted);
+        assert_ne!(buf[(5, 11)].fg, theme.muted);
     }
 
     #[test]
@@ -4493,7 +4552,7 @@ mod tests {
         app.sidebar_order = SidebarOrder::Attention;
         app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
         app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
-        assert_eq!(sidebar_line(&drawn(&app), 2).trim_end(), "▌○ agent-1▏");
+        assert_eq!(sidebar_line(&drawn(&app), 2).trim_end(), "▌○ $ agent-1▏");
     }
 
     /// An app with `n` idle panes named agent-1…
@@ -4503,6 +4562,7 @@ mod tests {
                 id: PaneId(i),
                 workspace: octo_protocol::WorkspaceId(1),
                 name: format!("agent-{i}"),
+                profile: "shell".into(),
                 command: vec!["sh".into()],
                 cwd: None,
                 state: AgentState::Idle,

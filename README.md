@@ -234,13 +234,21 @@ theme = "tokyo-night"         # default, octo, catppuccin-mocha,
 sidebar_order = "attention"   # or "created"
 mouse = true
 nerd_font = false             # powerline status line; needs a Nerd Font
+icons = "unicode"             # agent icons next to names, or "off"
 agent_hooks = true            # inject Claude Code hooks
 notify_cmd = "notify-send"    # used while detached; "off" disables it
 
 [[profile]]                   # a new name adds a profile,
 name = "aider"                # a built-in name replaces it
 command = ["aider"]
+
+[[icon]]                      # changes one profile's icon
+profile = "aider"
+glyph = "A"
+color = "#7aa2f7"             # optional; the theme's color without it
 ```
+
+Agents are marked `✻` (claude), `❂` (codex), `$` (shell) or `›` (any other).
 
 | Variable            | Effect                                                    |
 |---------------------|-----------------------------------------------------------|

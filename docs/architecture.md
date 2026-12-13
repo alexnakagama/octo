@@ -35,7 +35,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0038](decisions/0038-workspace-folder.md) (workspace folder),
 [0039](decisions/0039-overlap-warnings.md) (overlap warnings),
 [0040](decisions/0040-diff-design.md) (diff view design and `octo` theme),
-[0042](decisions/0042-todo-progress.md) (todo progress).
+[0042](decisions/0042-todo-progress.md) (todo progress),
+[0043](decisions/0043-profile-icons.md) (profile icons).
 
 ## Processes
 

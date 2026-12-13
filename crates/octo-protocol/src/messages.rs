@@ -319,6 +319,8 @@ pub struct PaneInfo {
     pub workspace: WorkspaceId,
     /// Display name, e.g. the agent profile name.
     pub name: String,
+    /// Agent profile the pane was spawned from.
+    pub profile: String,
     pub command: Vec<String>,
     /// Folder the pane was started in; for a shell, the one it is in now.
     pub cwd: Option<String>,
@@ -676,6 +678,7 @@ mod tests {
             id: PaneId(1),
             workspace: WorkspaceId(1),
             name: "claude".into(),
+            profile: "claude".into(),
             command: Vec::new(),
             cwd: None,
             state: AgentState::Idle,

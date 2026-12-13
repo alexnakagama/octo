@@ -193,6 +193,7 @@ mod tests {
             id: PaneId(1),
             workspace: octo_protocol::WorkspaceId(1),
             name: "claude".to_owned(),
+            profile: "claude".into(),
             command: Vec::new(),
             cwd: None,
             state,

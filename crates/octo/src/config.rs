@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use octo_core::profile::{AgentHooks, AgentProfile, PromptMode};
-use octo_tui::{Prefix, SidebarOrder, Theme};
+use octo_tui::{Color, IconSet, IconStyle, Prefix, ProfileIcon, SidebarOrder, Theme};
 use serde::Deserialize;
 use toml_edit::{DocumentMut, Item};
 
@@ -24,6 +24,8 @@ pub struct Config {
     pub sidebar_order: SidebarOrder,
     /// Colors of the UI chrome.
     pub theme: Theme,
+    /// The icons drawn next to agent names.
+    pub icons: IconSet,
     /// Profiles to merge into the built-ins.
     pub profiles: Vec<AgentProfile>,
     /// Files that don't count as overlapping, instead of the default list.
@@ -40,6 +42,7 @@ impl Default for Config {
             nerd_font: false,
             sidebar_order: SidebarOrder::default(),
             theme: Theme::default(),
+            icons: IconSet::default(),
             profiles: Vec::new(),
             overlap_ignore: None,
         }
@@ -65,6 +68,17 @@ struct RawConfig {
     overlap_ignore: Option<Vec<String>>,
     #[serde(default, rename = "profile")]
     profiles: Vec<RawProfile>,
+    icons: Option<String>,
+    #[serde(default, rename = "icon")]
+    icon: Vec<RawIcon>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawIcon {
+    profile: String,
+    glyph: String,
+    color: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -224,6 +238,7 @@ fn parse(text: &str) -> Result<Config> {
             },
         });
     }
+    let icons = parse_icons(raw.icons.as_deref(), raw.icon)?;
     Ok(Config {
         prefix,
         notify_cmd: raw.notify_cmd,
@@ -232,9 +247,42 @@ fn parse(text: &str) -> Result<Config> {
         nerd_font: raw.nerd_font.unwrap_or(false),
         sidebar_order,
         theme,
+        icons,
         profiles,
         overlap_ignore: raw.overlap_ignore,
     })
+}
+
+fn parse_icons(style: Option<&str>, raw: Vec<RawIcon>) -> Result<IconSet> {
+    let style = match style {
+        None | Some("unicode") => IconStyle::Unicode,
+        Some("off") => IconStyle::Off,
+        Some(other) => bail!("invalid icons `{other}`: expected \"unicode\" or \"off\""),
+    };
+    let mut names = HashSet::new();
+    let mut overrides = Vec::with_capacity(raw.len());
+    for icon in raw {
+        if icon.glyph.is_empty() {
+            bail!("the icon for `{}` has an empty glyph", icon.profile);
+        }
+        if !names.insert(icon.profile.clone()) {
+            bail!("the icon for `{}` is defined twice", icon.profile);
+        }
+        let color = icon.color.as_deref().map(parse_color).transpose()?;
+        let glyph = icon.glyph;
+        overrides.push((icon.profile, ProfileIcon { glyph, color }));
+    }
+    Ok(IconSet { style, overrides })
+}
+
+/// Parses `#rrggbb`.
+fn parse_color(text: &str) -> Result<Color> {
+    text.strip_prefix('#')
+        // `from_str_radix` alone would take a sign and any length.
+        .filter(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        .map(Color::from_u32)
+        .with_context(|| format!("invalid color `{text}`: expected \"#rrggbb\""))
 }
 
 #[cfg(test)]
@@ -253,6 +301,8 @@ mod tests {
         assert_eq!(config.agent_hooks, None);
         assert!(config.mouse);
         assert!(!config.nerd_font);
+        assert_eq!(config.icons, IconSet::default());
+        assert_eq!(config.icons.style, IconStyle::Unicode);
         assert!(config.profiles.is_empty());
     }
 
@@ -373,6 +423,58 @@ mod tests {
     fn duplicate_profile_names_are_rejected() {
         let profile = "[[profile]]\nname = \"a\"\ncommand = [\"a\"]\n";
         assert!(error(&profile.repeat(2)).contains("defined twice"));
+    }
+
+    #[test]
+    fn parses_icons() {
+        let config = parse(
+            r##"
+            icons = "off"
+
+            [[icon]]
+            profile = "claude"
+            glyph = "C"
+            color = "#D97757"
+
+            [[icon]]
+            profile = "aider"
+            glyph = "A"
+            "##,
+        )
+        .unwrap();
+        assert_eq!(config.icons.style, IconStyle::Off);
+        let claude = ProfileIcon {
+            glyph: "C".to_owned(),
+            color: Some(Color::from_u32(0xD97757)),
+        };
+        let aider = ProfileIcon {
+            glyph: "A".to_owned(),
+            color: None,
+        };
+        assert_eq!(
+            config.icons.overrides,
+            [("claude".to_owned(), claude), ("aider".to_owned(), aider)]
+        );
+    }
+
+    #[test]
+    fn rejects_bad_icon_style() {
+        let e = error("icons = \"image\"");
+        assert!(e.contains("image") && e.contains("unicode"), "{e}");
+        assert!(e.contains("off"), "{e}");
+    }
+
+    #[test]
+    fn rejects_bad_icons() {
+        let icon = "[[icon]]\nprofile = \"a\"\nglyph = \"A\"\n";
+        for color in ["red", "#fff", "#+12345", "#gggggg", "d97757"] {
+            let e = error(&format!("{icon}color = \"{color}\""));
+            assert!(e.contains("#rrggbb"), "{color}: {e}");
+        }
+        let empty = "[[icon]]\nprofile = \"a\"\nglyph = \"\"";
+        assert!(error(empty).contains("empty glyph"));
+        assert!(error(&icon.repeat(2)).contains("defined twice"));
+        assert!(error(&format!("{icon}size = 2")).contains("size"));
     }
 
     #[test]

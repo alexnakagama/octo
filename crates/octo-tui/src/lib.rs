@@ -7,6 +7,7 @@ mod cards;
 mod clipboard;
 mod commands;
 mod diff;
+pub mod icons;
 mod keys;
 mod logo;
 mod mirror;
@@ -25,7 +26,9 @@ mod widget;
 
 pub use age::age_label;
 pub use app::{Prefix, SidebarOrder};
+pub use icons::{IconSet, IconStyle, ProfileIcon};
 pub use notify::NotifyStyle;
+pub use ratatui::style::Color;
 pub use theme::Theme;
 pub use todo::count as todo_count;
 pub use view::pr_label;
@@ -69,6 +72,8 @@ pub struct TuiOptions {
     pub sidebar_order: SidebarOrder,
     /// Colors of the UI chrome.
     pub theme: Theme,
+    /// Icons drawn next to a pane's name, by agent profile.
+    pub icons: IconSet,
     /// Keeps the theme of this name for future sessions; the error is shown to
     /// the user. The client itself never touches files.
     pub save_theme: SaveTheme,
@@ -140,6 +145,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
     app.sidebar_order = opts.sidebar_order;
     app.saved_theme = opts.theme;
     app.nerd_font = opts.nerd_font;
+    app.icons = opts.icons;
     let mut tick = tokio::time::interval(TICK);
     let exit = 'main: loop {
         let size = terminal.size()?;

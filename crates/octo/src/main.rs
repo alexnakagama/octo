@@ -441,6 +441,7 @@ async fn attach(
         prefix: config.prefix,
         mouse: config.mouse,
         nerd_font: config.nerd_font,
+        icons: config.icons,
         sidebar_order: config.sidebar_order,
         theme: config.theme,
         save_theme: Box::new(|name| {
@@ -792,6 +793,7 @@ mod tests {
             id: PaneId(id),
             workspace: octo_protocol::WorkspaceId(1),
             name: name.to_owned(),
+            profile: "shell".into(),
             command: vec![],
             cwd: None,
             state: octo_protocol::AgentState::Idle,

@@ -1,3 +1,4 @@
+Status: done 2026-12-13
 # Profile icons
 **Goal:** show a coloured Unicode icon for each agent's profile (orange `✻` for Claude) next to its name in the sidebar, overview and pane header. No images.   **ADR:** to write: `docs/decisions/0043-profile-icons.md`
 
