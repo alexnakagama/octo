@@ -54,7 +54,7 @@ still be on screen.
   card. `Ctrl-B E` ("Clear queue") drops its queue; the palette lists it only when
   something is queued.
 - A queued prompt is one line, like a text reply.
-- `✉N` shows in the sidebar, the tile header and on the overview cards and list. A
+- `✉ N` shows in the sidebar, the tile header and on the overview cards and list. A
   card with room also shows the next prompt, dimmed.
 
 ## Consequences
@@ -78,4 +78,4 @@ still be on screen.
 - Added `CoreError::Queue`.
 - The palette commands also got prefix keys (`e`/`E`), as every command has one, and
   queueing from them opens the overview on the agent's card.
-- The overview list shows `✉N` too.
+- The overview list shows `✉ N` too.

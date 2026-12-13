@@ -165,7 +165,7 @@ panes is an error. It never starts the daemon.
 when the agent's turn ends (at once if it is already waiting or idle). Queued prompts
 go out one per turn, never while a permission prompt is reported, and only to a program
 that takes bracketed paste; shells are refused. In the TUI, `r` in the overview on a
-working agent or `Ctrl-B e` queues one, and `Ctrl-B E` clears the queue; `✉N` counts
+working agent or `Ctrl-B e` queues one, and `Ctrl-B E` clears the queue; `✉ N` counts
 what is waiting. The queue is lost if the daemon restarts. Agents without hooks don't
 report permission prompts, so a queued prompt could be typed into one
 ([ADR 0046](decisions/0046-queued-prompts.md)).

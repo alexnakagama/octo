@@ -1207,9 +1207,10 @@ fn shared_files(info: &PaneInfo) -> HashSet<&str> {
         .collect()
 }
 
-/// `✉N`, or nothing when no prompt is queued.
+/// `✉ N`, or nothing when no prompt is queued.
+/// The space is for fonts that draw the envelope wider than its one cell.
 fn queue_badge(info: &PaneInfo) -> Option<String> {
-    (!info.queued.is_empty()).then(|| format!("✉{}", info.queued.len()))
+    (!info.queued.is_empty()).then(|| format!("✉ {}", info.queued.len()))
 }
 
 /// The marks of an agent's work that fit in `room` columns, and the columns they
@@ -3934,11 +3935,11 @@ mod tests {
         app.panes[0].info.queued = vec!["run the tests".into(), "commit".into()];
         // The sidebar and the tile header.
         let text = screen(&app, 100, 24);
-        assert!(text.matches("✉2").count() >= 2, "{text}");
+        assert!(text.matches("✉ 2").count() >= 2, "{text}");
 
         app.mode = Mode::Overview { selected: 0 };
         let text = screen(&app, 100, 24);
-        assert!(text.contains("✉2"), "{text}");
+        assert!(text.contains("✉ 2"), "{text}");
 
         app.overview_cols = 1;
         let text = screen(&app, 80, 20);
