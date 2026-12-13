@@ -57,6 +57,19 @@ one.
 **Secrets:** tool input such as a Bash command is shown as is, so it also ends up in
 desktop notifications, `OCTO_NOTIFY_BODY` and `octo ls`.
 
+## Todo progress
+
+`octo hook PostToolUse` also follows the agent's todo list, from Claude Code's
+`TodoWrite`, `TaskCreate` and `TaskUpdate` calls. It shows as
+`▰▰▰▱▱ 3/5 · Writing tests` on the overview cards and in the status bar (focused
+pane), as `3/5` in the tile header, and in the `TODO` column of `octo ls` (`todos` in
+`--json`). A finished list reads `✓ 5/5`. Parts that don't fit are left out.
+
+The list is cleared by a new conversation (such as `/clear`) and when the agent exits.
+It isn't saved: after a daemon restart, updates to tasks created before it are ignored.
+Agents without hooks show no progress
+([ADR 0042](decisions/0042-todo-progress.md)).
+
 ## Claude Code
 
 Nothing to set up. When octo starts a pane from the `claude` profile, it passes
@@ -138,6 +151,9 @@ only reports its state if you add the hooks yourself, in
   }
 }
 ```
+
+[Todo progress](#todo-progress) needs `PostToolUse` without a `matcher`, or with one
+that covers `TodoWrite`, `TaskCreate` and `TaskUpdate`.
 
 ## Codex
 

@@ -1,3 +1,4 @@
+Status: done 2026-12-13
 # Todo progress
 **Goal:** Show each agent's todo-list progress (`▰▰▰▱▱ 3/5 · Writing tests`) on overview cards, tile headers, the status bar and `octo ls`, built from Claude Code's todo tool calls.
 **ADR:** builds on `docs/decisions/0016-activity-detail.md`; write `0042-todo-progress.md` at the end.
@@ -15,7 +16,7 @@
 - `octo ls`: a `TODO` column (`3/5`, `✓5/5`, `-`), 5 chars wide, after `DOING`. `--json` picks up the new field automatically.
 
 ## Assumptions
-- ⚠ Payload shapes (verified by task 1): `TodoWrite.tool_input.todos[] {content,status,activeForm}`; `TaskCreate.tool_input {subject,description,activeForm}` with the id somewhere in `tool_response`; `TaskUpdate.tool_input {taskId,status?,subject?,activeForm?}`.
+- Payload shapes (confirmed on Claude Code 2.1.346, fixtures in `crates/octo/tests/fixtures/todo/`): `TodoWrite.tool_input.todos[] {content,status,activeForm}`; `TaskCreate.tool_input {subject,description,activeForm}` with the id in `tool_response.task.id` (`activeForm` is only in `tool_input`); `TaskUpdate.tool_input {taskId,status?,subject?,activeForm?}`.
 - The PostToolUse hook has no matcher (docs/agents.md:135), so it fires for these tools.
 - Codex and agents without hooks show no progress.
 
@@ -26,6 +27,5 @@
 - `docs/agents.md`, `docs/architecture.md`, `docs/decisions/0042-todo-progress.md` (new)
 
 ## Risks
-- If the Task tools' `tool_response` has no id, `Add` can't be keyed. Fallback: assign ids "1","2",… in creation order, which matches Claude's own numbering. Fragile if the agent also uses `TaskList` across sessions.
-- Subagents (`Task`/`Agent` tool) may share or have their own task list. That could mix lists or reset them; check with the fixtures.
+- Subagents share the session's Task list (same `session_id`, ids continue), so their Task calls belong in it. Their payloads carry `agent_id`; ignore `TodoWrite` when it's set, so a subagent's own list can't replace the main one.
 - 15 `PaneInfo {` literals in 7 files need `todos: None` (task 3).

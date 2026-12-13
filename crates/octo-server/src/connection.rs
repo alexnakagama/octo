@@ -157,8 +157,11 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
             event,
             session,
             activity,
+            todo,
         } => engine
             .hook(pane, event, session, activity)
+            // After `hook`, which clears the list of an earlier conversation.
+            .and_then(|()| todo.map_or(Ok(()), |op| engine.todo(pane, op)))
             .map_err(|e| e.to_string()),
         ClientMsg::ListPanes => return ServerMsg::Panes(engine.panes()),
         ClientMsg::Diff { pane } => {

@@ -269,6 +269,48 @@ pub struct WorkspaceInfo {
     pub cwd: Option<String>,
 }
 
+/// Where one item of an agent's todo list stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+/// One item of an agent's todo list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoItem {
+    pub id: String,
+    pub text: String,
+    pub status: TodoStatus,
+}
+
+/// A change to an agent's todo list, taken from its hook payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TodoOp {
+    /// The whole list; an empty one clears it.
+    Replace(Vec<TodoItem>),
+    Add(TodoItem),
+    /// Change the item with this id; `None` leaves the field as it is.
+    Update {
+        id: String,
+        status: Option<TodoStatus>,
+        text: Option<String>,
+    },
+    Remove {
+        id: String,
+    },
+}
+
+/// How far an agent is through its todo list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoProgress {
+    pub done: u16,
+    pub total: u16,
+    /// Text of the first item in progress, if any.
+    pub current: Option<String>,
+}
+
 /// Public description of a pane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneInfo {
@@ -301,6 +343,8 @@ pub struct PaneInfo {
     pub state_since: u64,
     /// What the agent is doing right now, as last reported by its hooks.
     pub activity: Option<Activity>,
+    /// Summary of the agent's todo list; `None` when it has none.
+    pub todos: Option<TodoProgress>,
 }
 
 impl PaneInfo {
@@ -412,6 +456,8 @@ pub enum ClientMsg {
         session: Option<String>,
         /// What the agent is doing; replaces the previous activity (`None` clears it).
         activity: Option<Activity>,
+        /// A change to the agent's todo list (`None` leaves it as it is).
+        todo: Option<TodoOp>,
     },
     ListPanes,
     /// Ask for the changes in a pane's worktree.
@@ -643,6 +689,7 @@ mod tests {
             restored: false,
             state_since: 0,
             activity: None,
+            todos: None,
         };
         assert!(!pane.needs_attention());
         pane.pr_status = Some(status(PrChecks::Failing, false));

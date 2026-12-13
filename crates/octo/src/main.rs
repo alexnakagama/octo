@@ -562,8 +562,8 @@ async fn list(socket: &Path, json: bool) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:<4} {:<16} {:<12} {:<9} {:<5} {:<12} {:<30} COMMAND",
-        "ID", "NAME", "WORKSPACE", "STATE", "FOR", "PR", "DOING"
+        "{:<4} {:<16} {:<12} {:<9} {:<5} {:<12} {:<30} {:<5} COMMAND",
+        "ID", "NAME", "WORKSPACE", "STATE", "FOR", "PR", "DOING", "TODO"
     );
     let workspace_name = |id| {
         welcome
@@ -591,8 +591,12 @@ fn ls_row(p: &PaneInfo, workspace: &str, now: u64) -> String {
         Some(a) => a.text.clone(),
         None => "-".to_owned(),
     };
+    let todo = p.todos.as_ref().map_or_else(
+        || "-".to_owned(),
+        |t| octo_tui::todo_count(t).replace(' ', ""),
+    );
     format!(
-        "{:<4} {:<16} {:<12} {:<9} {:<5} {:<12} {:<30} {}",
+        "{:<4} {:<16} {:<12} {:<9} {:<5} {:<12} {:<30} {:<5} {}",
         p.id,
         p.name,
         workspace,
@@ -600,6 +604,7 @@ fn ls_row(p: &PaneInfo, workspace: &str, now: u64) -> String {
         octo_tui::age_label(p.state_since, now),
         octo_tui::pr_label(p).unwrap_or_else(|| "-".to_owned()),
         doing,
+        todo,
         p.command.join(" ")
     )
 }
@@ -800,6 +805,7 @@ mod tests {
             restored: false,
             state_since: 0,
             activity: None,
+            todos: None,
         }
     }
 
@@ -816,6 +822,19 @@ mod tests {
         let row = ls_row(&p, "main", 0);
         assert!(row.contains(&format!("{}…", "x".repeat(29))));
         assert!(!row.contains(&"x".repeat(30)));
+    }
+
+    #[test]
+    fn ls_row_shows_the_todo_count() {
+        let mut p = pane(1, "claude");
+        p.todos = Some(octo_protocol::TodoProgress {
+            done: 3,
+            total: 5,
+            current: None,
+        });
+        assert!(ls_row(&p, "main", 0).contains(" 3/5   "));
+        p.todos.as_mut().unwrap().done = 5;
+        assert!(ls_row(&p, "main", 0).contains(" ✓5/5  "));
     }
 
     #[test]

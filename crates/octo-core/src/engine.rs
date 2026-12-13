@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use octo_protocol::{
     Activity, AgentState, BaseStatus, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId, PaneInfo,
-    PaneSize, PrFeedback, PrState, PullRequest, Size, SpawnRequest, WorkspaceId, WorkspaceInfo,
+    PaneSize, PrFeedback, PrState, PullRequest, Size, SpawnRequest, TodoItem, TodoOp, WorkspaceId,
+    WorkspaceInfo,
 };
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::broadcast;
@@ -15,7 +16,7 @@ use crate::agent::{AgentTracker, Heuristics};
 use crate::folder;
 use crate::manifest::{SavedPane, SavedWorkspace, SavedWorktree};
 use crate::overlap::{self, Work};
-use crate::pane::{Pane, PaneParts, PaneState};
+use crate::pane::{Pane, PaneParts, PaneState, progress};
 use crate::pr;
 use crate::profile::{self, AgentProfile, PromptMode};
 use crate::sync::lock;
@@ -25,6 +26,9 @@ use crate::worktree::{self, Cleanup, Worktree, WorktreeError};
 /// Largest diff handed out, well under the protocol's frame limit.
 /// Longest activity text kept, in chars.
 const MAX_ACTIVITY_CHARS: usize = 80;
+
+/// Most todo items kept per pane.
+const MAX_TODOS: usize = 100;
 
 const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
 
@@ -634,6 +638,7 @@ impl Engine {
             restored: restoring.is_some(),
             state_since: octo_protocol::now_ms(),
             activity: None,
+            todos: None,
         };
         let state = PaneState {
             emulator: Emulator::new(size),
@@ -651,6 +656,7 @@ impl Engine {
             // Kept until the agent reports again, in case we restart first.
             agent_session: restoring.and_then(|saved| saved.agent_session.clone()),
             changed_files: Arc::default(),
+            todos: Vec::new(),
         };
 
         // Register and announce before the reader starts, so PaneAdded
@@ -1108,6 +1114,9 @@ impl Engine {
         let mut changed = st.refresh(Instant::now());
         if session.is_some() && st.agent_session != session {
             st.agent_session = session;
+            // Another conversation has another todo list.
+            st.todos.clear();
+            st.info.todos = None;
             changed = Some(st.info.clone());
         }
         let activity = activity.map(|a| Activity {
@@ -1122,6 +1131,23 @@ impl Engine {
         if let Some(info) = changed {
             let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
         }
+        Ok(())
+    }
+
+    /// A change to the agent's todo list, as reported by its hooks. Changes
+    /// to items it doesn't have are ignored.
+    pub fn todo(&self, pane: PaneId, op: TodoOp) -> Result<(), CoreError> {
+        let pane = self.pane(pane)?;
+        let mut st = lock(&pane.state);
+        apply_todo(&mut st.todos, op);
+        let todos = progress(&st.todos);
+        if st.info.todos == todos {
+            return Ok(());
+        }
+        st.info.todos = todos;
+        let info = st.info.clone();
+        drop(st);
+        let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
         Ok(())
     }
 
@@ -1360,10 +1386,40 @@ fn base_status(wt: &Worktree) -> Result<Option<BaseStatus>, WorktreeError> {
     }))
 }
 
+fn apply_todo(todos: &mut Vec<TodoItem>, op: TodoOp) {
+    let cut = |text: String| text.chars().take(MAX_ACTIVITY_CHARS).collect::<String>();
+    let capped = |item: TodoItem| TodoItem {
+        text: cut(item.text),
+        ..item
+    };
+    match op {
+        TodoOp::Replace(items) => {
+            *todos = items.into_iter().take(MAX_TODOS).map(capped).collect();
+        }
+        TodoOp::Add(item) => {
+            let item = capped(item);
+            if let Some(old) = todos.iter_mut().find(|old| old.id == item.id) {
+                *old = item;
+            } else if todos.len() < MAX_TODOS {
+                todos.push(item);
+            }
+        }
+        TodoOp::Update { id, status, text } => {
+            if let Some(item) = todos.iter_mut().find(|item| item.id == id) {
+                item.status = status.unwrap_or(item.status);
+                if let Some(text) = text {
+                    item.text = cut(text);
+                }
+            }
+        }
+        TodoOp::Remove { id } => todos.retain(|item| item.id != id),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octo_protocol::{ActivityKind, Overlap, PrChecks, PrStatus};
+    use octo_protocol::{ActivityKind, Overlap, PrChecks, PrStatus, TodoProgress, TodoStatus};
 
     fn sh(script: &str) -> SpawnRequest {
         SpawnRequest {
@@ -1969,6 +2025,119 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(EngineEvent::PaneUpdated(_))));
         assert!(rx.try_recv().is_err());
         assert_eq!(session().as_deref(), Some("abc"));
+        engine.shutdown();
+    }
+
+    fn item(id: &str, text: &str, status: TodoStatus) -> TodoItem {
+        TodoItem {
+            id: id.into(),
+            text: text.into(),
+            status,
+        }
+    }
+
+    fn summary(done: u16, total: u16, current: Option<&str>) -> Option<TodoProgress> {
+        Some(TodoProgress {
+            done,
+            total,
+            current: current.map(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn todo_ops_publish_only_changes() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        engine.hook(id, HookEvent::Working, None, None).unwrap();
+        let mut rx = engine.subscribe();
+        let mut apply = |op| {
+            engine.todo(id, op).unwrap();
+            let mut published = None;
+            while let Ok(event) = rx.try_recv() {
+                if let EngineEvent::PaneUpdated(info) = event {
+                    published = Some(info.todos);
+                }
+            }
+            published
+        };
+        let update = |id: &str, status| TodoOp::Update {
+            id: id.into(),
+            status,
+            text: None,
+        };
+
+        let add = TodoOp::Add(item("1", "Writing tests", TodoStatus::Pending));
+        assert_eq!(apply(add), Some(summary(0, 1, None)));
+        let started = update("1", Some(TodoStatus::InProgress));
+        assert_eq!(
+            apply(started.clone()),
+            Some(summary(0, 1, Some("Writing tests")))
+        );
+        assert_eq!(apply(started), None);
+        assert_eq!(apply(update("9", Some(TodoStatus::Completed))), None);
+        let done = update("1", Some(TodoStatus::Completed));
+        assert_eq!(apply(done), Some(summary(1, 1, None)));
+        assert_eq!(apply(TodoOp::Remove { id: "1".into() }), Some(None));
+        assert!(matches!(
+            engine.todo(PaneId(999), TodoOp::Replace(Vec::new())),
+            Err(CoreError::NoSuchPane(_))
+        ));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn todo_list_and_text_are_capped() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        let long = "x".repeat(200);
+        let items = (0..150)
+            .map(|n| item(&n.to_string(), &long, TodoStatus::InProgress))
+            .collect();
+        engine.todo(id, TodoOp::Replace(items)).unwrap();
+        let extra = TodoOp::Add(item("extra", "one more", TodoStatus::Pending));
+        engine.todo(id, extra).unwrap();
+        let todos = engine.panes()[0].todos.clone().unwrap();
+        assert_eq!(usize::from(todos.total), MAX_TODOS);
+        assert_eq!(todos.current.unwrap().chars().count(), MAX_ACTIVITY_CHARS);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn todo_list_is_cleared_by_a_new_conversation_only() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        let report = |event, session: &str| {
+            engine.hook(id, event, Some(session.into()), None).unwrap();
+        };
+        report(HookEvent::Working, "abc");
+        let add = TodoOp::Add(item("1", "Writing tests", TodoStatus::Pending));
+        engine.todo(id, add).unwrap();
+
+        // Same conversation, another state.
+        report(HookEvent::Idle, "abc");
+        assert_eq!(engine.panes()[0].todos, summary(0, 1, None));
+        report(HookEvent::Idle, "def");
+        assert_eq!(engine.panes()[0].todos, None);
+        // The items are gone too, not only the summary.
+        let other = TodoOp::Add(item("2", "Other", TodoStatus::Pending));
+        engine.todo(id, other).unwrap();
+        assert_eq!(engine.panes()[0].todos, summary(0, 1, None));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn todo_list_is_cleared_when_the_pane_exits() {
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let id = engine.spawn(sh("read line")).unwrap();
+        let add = TodoOp::Add(item("1", "Writing tests", TodoStatus::Pending));
+        engine.todo(id, add).unwrap();
+        engine.write(id, b"\n".to_vec()).unwrap();
+        wait_for(
+            &mut rx,
+            |ev| matches!(ev, EngineEvent::PaneUpdated(info) if info.state.is_exited()),
+        );
+        assert_eq!(engine.panes()[0].todos, None);
         engine.shutdown();
     }
 

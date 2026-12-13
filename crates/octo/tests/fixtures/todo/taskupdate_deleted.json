@@ -1,0 +1,33 @@
+{
+  "session_id": "ebfe97f4-c351-4992-8454-80b3fd0ac581",
+  "transcript_path": "/home/user/.claude/projects/-work-demo/ebfe97f4-c351-4992-8454-80b3fd0ac581.jsonl",
+  "cwd": "/work/demo",
+  "prompt_id": "066639aa-f2cc-4852-80de-683782732750",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "TaskUpdate",
+  "tool_input": {
+    "taskId": "3",
+    "status": "deleted"
+  },
+  "tool_response": {
+    "success": true,
+    "taskId": "3",
+    "updatedFields": [
+      "deleted"
+    ],
+    "statusChange": {
+      "from": "pending",
+      "to": "deleted"
+    }
+  },
+  "tool_use_id": "toolu_01LVfh46T5Kx7919efMqTpux",
+  "duration_ms": 1
+}

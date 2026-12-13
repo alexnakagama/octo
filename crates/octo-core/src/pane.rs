@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use octo_protocol::{PaneId, PaneInfo, Size};
+use octo_protocol::{PaneId, PaneInfo, Size, TodoItem, TodoProgress, TodoStatus};
 use portable_pty::{Child, ChildKiller, MasterPty, PtySize};
 use tokio::sync::broadcast;
 
@@ -42,6 +42,25 @@ pub(crate) struct PaneState {
     pub agent_session: Option<String>,
     /// Paths the worktree has changed, as last measured.
     pub changed_files: Arc<BTreeSet<String>>,
+    /// The agent's todo list; `info.todos` is its summary.
+    pub todos: Vec<TodoItem>,
+}
+
+/// Summary of a todo list; `None` if it is empty.
+pub(crate) fn progress(items: &[TodoItem]) -> Option<TodoProgress> {
+    if items.is_empty() {
+        return None;
+    }
+    let count = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    let done = items.iter().filter(|i| i.status == TodoStatus::Completed);
+    Some(TodoProgress {
+        done: count(done.count()),
+        total: count(items.len()),
+        current: items
+            .iter()
+            .find(|i| i.status == TodoStatus::InProgress)
+            .map(|i| i.text.clone()),
+    })
 }
 
 impl PaneState {
@@ -230,7 +249,11 @@ fn read_loop(
     tracing::info!(pane = %pane.id, ?code, "process exited");
     let mut st = lock(&pane.state);
     st.tracker.on_exit(code);
-    let changed = st.refresh(Instant::now());
+    let mut changed = st.refresh(Instant::now());
+    st.todos.clear();
+    if st.info.todos.take().is_some() {
+        changed = Some(st.info.clone());
+    }
     drop(st);
     if let Some(info) = changed
         && !pane.closed.load(Ordering::SeqCst)

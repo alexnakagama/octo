@@ -3459,6 +3459,7 @@ mod tests {
             restored: false,
             state_since: 0,
             activity: None,
+            todos: None,
         }
     }
 

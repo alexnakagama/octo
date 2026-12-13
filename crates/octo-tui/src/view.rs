@@ -30,6 +30,7 @@ use crate::spawn::{Field, SpawnForm, suggest_name};
 use crate::split::{Dir, Divider, MIN_TILE};
 use crate::status;
 use crate::theme::Theme;
+use crate::todo;
 use crate::widget::{Matches, TermView};
 
 const SIDEBAR_WIDTH: u16 = 30;
@@ -1394,6 +1395,15 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
                 Rect::new(header.right() - w - 1, header.y, w, header.height),
             )
         });
+    // The count goes before the activity, and only if it fits whole.
+    let mut used = used;
+    if let Some(count) = entry.info.todos.as_ref().map(todo::count)
+        && used + 3 + width(&count) <= end
+    {
+        used += 3 + width(&count);
+        spans.push(Span::raw(" · ").fg(theme.muted));
+        spans.push(Span::raw(count).fg(theme.muted));
+    }
     if let Some(activity) = &entry.info.activity {
         let room = end.saturating_sub(used + 3);
         if room > 0 {
@@ -2523,6 +2533,14 @@ fn draw_card(f: &mut Frame, app: &App, entry: &PaneEntry, selected: bool, area: 
 
     let mut inner = block.inner(area);
     f.render_widget(block, area);
+    // The todo list gets the last row inside, right above the detail.
+    if let Some(todos) = info.todos.as_ref().filter(|_| inner.height >= 2) {
+        let [rest, row] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+        let line = Line::from(todo::spans(todos, usize::from(row.width), &theme));
+        f.render_widget(Paragraph::new(line), row);
+        inner = rest;
+    }
     if let Some(reply) = app.reply.as_ref().filter(|r| r.pane == info.id) {
         let [preview, foot] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(inner);
@@ -2804,6 +2822,7 @@ mod tests {
                     restored: false,
                     state_since: 0,
                     activity: None,
+                    todos: None,
                 }],
                 profiles: vec!["claude".into()],
             },
@@ -2856,6 +2875,7 @@ mod tests {
                     restored: false,
                     state_since: 0,
                     activity: None,
+                    todos: None,
                 }],
                 profiles: vec!["claude".into()],
             },
@@ -3583,6 +3603,56 @@ mod tests {
             text: text.into(),
         });
         app.on_server(ServerMsg::PaneUpdated(info));
+    }
+
+    fn set_todos(app: &mut App, done: u16, total: u16) {
+        let mut info = app.panes[0].info.clone();
+        info.todos = Some(octo_protocol::TodoProgress {
+            done,
+            total,
+            current: Some("Writing tests".into()),
+        });
+        app.on_server(ServerMsg::PaneUpdated(info));
+    }
+
+    #[test]
+    fn header_shows_the_todo_count_before_the_activity() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        set_todos(&mut app, 3, 5);
+        set_activity(
+            &mut app,
+            octo_protocol::ActivityKind::Tool,
+            "Edit src/main.rs",
+        );
+        assert!(render(&app).contains("working · 3/5 · Edit src/main.rs"));
+    }
+
+    #[test]
+    fn header_drops_the_todo_count_when_narrow() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        set_todos(&mut app, 3, 5);
+        let mut term = Terminal::new(TestBackend::new(22, 10)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        assert!(!row_text(&term, 0).contains('3'), "{}", row_text(&term, 0));
+    }
+
+    #[test]
+    fn overview_card_shows_the_todo_progress() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        set_todos(&mut app, 3, 5);
+        set_activity(
+            &mut app,
+            octo_protocol::ActivityKind::Tool,
+            "Edit src/main.rs",
+        );
+        command(&mut app, 'o');
+        let text = screen(&app, 110, 30);
+        let rows: Vec<&str> = text.lines().collect();
+        let at = rows
+            .iter()
+            .position(|r| r.contains("▰▰▰▱▱ 3/5 · Writing tests"))
+            .expect("progress line on the card");
+        assert!(rows[at + 1].contains("Edit src/main.rs"), "{text}");
     }
 
     #[test]
@@ -4446,6 +4516,7 @@ mod tests {
                 restored: false,
                 state_since: 0,
                 activity: None,
+                todos: None,
             })
             .collect();
         App::new(

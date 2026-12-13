@@ -19,6 +19,7 @@ mod spawn;
 mod split;
 mod status;
 mod theme;
+mod todo;
 mod view;
 mod widget;
 
@@ -26,6 +27,7 @@ pub use age::age_label;
 pub use app::{Prefix, SidebarOrder};
 pub use notify::NotifyStyle;
 pub use theme::Theme;
+pub use todo::count as todo_count;
 pub use view::pr_label;
 
 use std::io::{self, Write};

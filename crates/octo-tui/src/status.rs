@@ -11,6 +11,7 @@ use crate::app::{App, Mode, PromptFor};
 use crate::review::Comment;
 use crate::search::Search;
 use crate::theme::Theme;
+use crate::todo;
 use crate::view::{
     confirm_keys, confirm_text, hints, overview_grid, printable, reply_keys, state_glyph, truncate,
     truncate_start, width,
@@ -135,7 +136,8 @@ fn mode_badge(app: &App) -> (String, Style) {
 }
 
 /// What follows the badge in Normal mode: the workspace, unless the bar shows
-/// it, and the branch of the focused agent.
+/// it, the branch of the focused agent and its todo progress, which only gets
+/// what the others leave.
 fn context(app: &App, room: usize) -> Vec<Span<'static>> {
     let theme = app.theme();
     let mut spans = Vec::new();
@@ -152,6 +154,17 @@ fn context(app: &App, room: usize) -> Vec<Span<'static>> {
         // Cut from the front: the end tells branches apart.
         let branch = truncate_start(branch, room.saturating_sub(used + width("⎇ ")));
         spans.push(Span::raw(format!("⎇ {branch}")).fg(theme.muted));
+    }
+    if let Some(todos) = app.focused_entry().and_then(|e| e.info.todos.as_ref()) {
+        let used: usize = spans.iter().map(Span::width).sum();
+        let gap = if spans.is_empty() { 0 } else { 2 };
+        let progress = todo::spans(todos, room.saturating_sub(used + gap), &theme);
+        if !progress.is_empty() {
+            if gap > 0 {
+                spans.push(Span::raw("  "));
+            }
+            spans.extend(progress);
+        }
     }
     spans
 }
@@ -515,6 +528,7 @@ mod tests {
             restored: false,
             state_since: 0,
             activity: None,
+            todos: None,
         }
     }
 
@@ -796,6 +810,25 @@ mod tests {
         a.panes[0].info.branch = Some("octo/feature-long-end".into());
         assert!(status(&a, 20).contains("⎇ …"), "{}", status(&a, 20));
         assert!(status(&a, 20).trim_end().ends_with("end"));
+    }
+
+    #[test]
+    fn status_shows_todo_progress_when_there_is_room() {
+        let mut a = on_branch();
+        a.panes[0].info.todos = Some(octo_protocol::TodoProgress {
+            done: 3,
+            total: 5,
+            current: Some("Writing tests".into()),
+        });
+        let line = status(&a, 100);
+        assert!(
+            line.starts_with(" NORMAL   main  ⎇ octo/x  ▰▰▰▱▱ 3/5 · Writing tests "),
+            "{line}"
+        );
+        // The progress goes before the branch is cut.
+        let line = status(&a, 24);
+        assert!(line.contains("⎇ octo/x"), "{line}");
+        assert!(!line.contains("3/5"), "{line}");
     }
 
     #[test]

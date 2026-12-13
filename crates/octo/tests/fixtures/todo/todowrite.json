@@ -1,0 +1,57 @@
+{
+  "session_id": "fa6d8330-8637-4735-9313-65be01b6892a",
+  "transcript_path": "/home/user/.claude/projects/-work-demo/fa6d8330-8637-4735-9313-65be01b6892a.jsonl",
+  "cwd": "/work/demo",
+  "prompt_id": "14d4f075-1422-4fd9-aeee-3be9452fb466",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "TodoWrite",
+  "tool_input": {
+    "todos": [
+      {
+        "content": "Read code",
+        "status": "completed",
+        "activeForm": "Reading code"
+      },
+      {
+        "content": "Write tests",
+        "status": "in_progress",
+        "activeForm": "Writing tests"
+      },
+      {
+        "content": "Run checks",
+        "status": "pending",
+        "activeForm": "Running checks"
+      }
+    ]
+  },
+  "tool_response": {
+    "oldTodos": [],
+    "newTodos": [
+      {
+        "content": "Read code",
+        "status": "completed",
+        "activeForm": "Reading code"
+      },
+      {
+        "content": "Write tests",
+        "status": "in_progress",
+        "activeForm": "Writing tests"
+      },
+      {
+        "content": "Run checks",
+        "status": "pending",
+        "activeForm": "Running checks"
+      }
+    ]
+  },
+  "tool_use_id": "toolu_01TV1Ak6Mahwnxd7KWpu2JR5",
+  "duration_ms": 0
+}

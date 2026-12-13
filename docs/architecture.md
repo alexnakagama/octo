@@ -34,7 +34,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0037](decisions/0037-diff-file-panel.md) (diff file panel and viewed marks),
 [0038](decisions/0038-workspace-folder.md) (workspace folder),
 [0039](decisions/0039-overlap-warnings.md) (overlap warnings),
-[0040](decisions/0040-diff-design.md) (diff view design and `octo` theme).
+[0040](decisions/0040-diff-design.md) (diff view design and `octo` theme),
+[0042](decisions/0042-todo-progress.md) (todo progress).
 
 ## Processes
 
@@ -116,7 +117,9 @@ age ([ADR 0013](decisions/0013-attention-queue.md)). Hooks also carry an
 `Activity` (`PaneInfo.activity`): one line such as `Edit src/pane.rs` or a permission
 prompt, built by `octo hook` from the payload. A hook replaces it, a state change
 clears it, and permission prompts sort first in the attention order
-([ADR 0016](decisions/0016-activity-detail.md)).
+([ADR 0016](decisions/0016-activity-detail.md)). A `PostToolUse` of a todo tool also
+carries a `TodoOp`; the engine applies it to the pane's list and publishes a summary,
+`PaneInfo.todos` ([ADR 0042](decisions/0042-todo-progress.md)).
 
 **Workspaces.** The engine keeps named workspaces next to the panes; each pane belongs
 to one, and a session always has at least one. Clients show one at a time but get
