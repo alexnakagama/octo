@@ -6,13 +6,14 @@
 use std::path::Path;
 
 /// Claude Code events that octo listens to for pane state.
-const CLAUDE_EVENTS: [&str; 6] = [
+const CLAUDE_EVENTS: [&str; 7] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
     "Notification",
     "Stop",
+    "SubagentStop",
 ];
 
 /// Which kind of state hooks octo can inject into an agent's command line.

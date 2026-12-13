@@ -251,7 +251,8 @@ fn read_loop(
     st.tracker.on_exit(code);
     let mut changed = st.refresh(Instant::now());
     st.todos.clear();
-    if st.info.todos.take().is_some() {
+    if st.info.todos.take().is_some() || !st.info.subagents.is_empty() {
+        st.info.subagents.clear();
         changed = Some(st.info.clone());
     }
     drop(st);

@@ -808,6 +808,7 @@ mod tests {
             state_since: 0,
             activity: None,
             todos: None,
+            subagents: Vec::new(),
         }
     }
 

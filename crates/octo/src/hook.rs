@@ -10,7 +10,7 @@ use std::time::Duration;
 use octo_client::connect;
 use octo_protocol::{
     Activity, ActivityKind, ClientKind, ClientMsg, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId,
-    TodoItem, TodoOp, TodoStatus,
+    SubagentOp, TodoItem, TodoOp, TodoStatus,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -101,6 +101,10 @@ fn activity(event: &str, payload: Option<&str>) -> Option<Activity> {
                     Some(cmd) => format!("Bash: {cmd}"),
                     None => name.to_owned(),
                 },
+                "Task" | "Agent" => match input("description") {
+                    Some(description) => format!("Agent: {description}"),
+                    None => name.to_owned(),
+                },
                 _ => name.to_owned(),
             };
             Some(make(ActivityKind::Tool, &text))
@@ -171,6 +175,67 @@ fn todo_op(event: &str, payload: Option<&str>) -> Option<TodoOp> {
     }
 }
 
+/// The change to the agent's running sub-agents, from the hook payload.
+/// A background sub-agent outlives its tool call and its turn, so its end is
+/// reported by `SubagentStop`, or by missing from a `Stop`'s task list.
+fn subagent_op(event: &str, payload: Option<&str>) -> Option<SubagentOp> {
+    let value: serde_json::Value = serde_json::from_str(payload?).ok()?;
+    let text = |v: &serde_json::Value, key: &str| {
+        v.get(key)?
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let norm = normalize(event);
+    match norm.as_str() {
+        "subagentstop" => Some(SubagentOp::Stop {
+            id: text(&value, "agent_id")?,
+        }),
+        "stop" => {
+            let tasks = value.get("background_tasks").and_then(|t| t.as_array());
+            let ids = tasks
+                .into_iter()
+                .flatten()
+                .filter(|t| {
+                    text(t, "type").as_deref() == Some("subagent")
+                        && text(t, "status").as_deref() == Some("running")
+                })
+                .filter_map(|t| text(t, "id"));
+            Some(SubagentOp::Retain { ids: ids.collect() })
+        }
+        "pretooluse" | "posttooluse" => {
+            // Sub-agents started by a sub-agent aren't listed.
+            if value.get("agent_id").is_some()
+                || !matches!(value.get("tool_name")?.as_str()?, "Task" | "Agent")
+            {
+                return None;
+            }
+            let id = text(&value, "tool_use_id")?;
+            if norm == "pretooluse" {
+                let input = value.get("tool_input")?;
+                let kind = text(input, "subagent_type").unwrap_or_else(|| "agent".to_owned());
+                return Some(SubagentOp::Start {
+                    id,
+                    kind: clip(&kind, ACTIVITY_MAX),
+                    text: clip(
+                        &text(input, "description").unwrap_or_default(),
+                        ACTIVITY_MAX,
+                    ),
+                });
+            }
+            let response = value.get("tool_response");
+            let background = response.and_then(|r| {
+                (text(r, "status")? == "async_launched").then(|| text(r, "agentId"))?
+            });
+            Some(match background {
+                Some(to) => SubagentOp::Rename { id, to },
+                None => SubagentOp::Stop { id },
+            })
+        }
+        _ => None,
+    }
+}
+
 /// An item's `activeForm` if it has one, else its `fallback` field.
 fn todo_text(item: &serde_json::Value, fallback: &str) -> Option<String> {
     ["activeForm", fallback]
@@ -209,10 +274,12 @@ async fn read_payload() -> Option<String> {
 }
 
 pub async fn run(raw_event: &str) {
-    let Some(event) = parse_event(raw_event) else {
+    let event = parse_event(raw_event);
+    // `SubagentStop` says nothing about the pane's own state.
+    if event.is_none() && normalize(raw_event) != "subagentstop" {
         eprintln!("octo hook: unknown event `{raw_event}`");
         return;
-    };
+    }
     let (Some(pane), Some(socket)) = (
         std::env::var(ENV_PANE_ID)
             .ok()
@@ -225,6 +292,7 @@ pub async fn run(raw_event: &str) {
     let session = payload.as_deref().and_then(session_id);
     let activity = activity(raw_event, payload.as_deref());
     let todo = todo_op(raw_event, payload.as_deref());
+    let subagent = subagent_op(raw_event, payload.as_deref());
     let send = async {
         let (mut conn, _) = connect(&socket, ClientKind::Control).await.ok()?;
         let hook = ClientMsg::Hook {
@@ -233,6 +301,7 @@ pub async fn run(raw_event: &str) {
             session,
             activity,
             todo,
+            subagent,
         };
         conn.request(&hook).await.ok()
     };
@@ -337,6 +406,72 @@ mod tests {
         assert_eq!(parse_event("notification"), Some(HookEvent::Waiting));
         assert_eq!(parse_event("idle"), Some(HookEvent::Idle));
         assert_eq!(parse_event("bogus"), None);
+    }
+
+    #[test]
+    fn follows_a_foreground_subagent() {
+        let call = r#"{"tool_name":"Agent","tool_use_id":"t1",
+            "tool_input":{"description":"find hooks","subagent_type":"Explore"},
+            "tool_response":{"status":"completed"}}"#;
+        assert_eq!(
+            subagent_op("PreToolUse", Some(call)),
+            Some(SubagentOp::Start {
+                id: "t1".into(),
+                kind: "Explore".into(),
+                text: "find hooks".into(),
+            })
+        );
+        assert_eq!(
+            subagent_op("PostToolUse", Some(call)),
+            Some(SubagentOp::Stop { id: "t1".into() })
+        );
+        assert_eq!(
+            activity("PreToolUse", Some(call)).map(|a| a.text),
+            Some("Agent: find hooks".to_owned())
+        );
+    }
+
+    #[test]
+    fn follows_a_background_subagent() {
+        let launched = r#"{"tool_name":"Agent","tool_use_id":"t1","tool_input":{},
+            "tool_response":{"isAsync":true,"status":"async_launched","agentId":"a1"}}"#;
+        assert_eq!(
+            subagent_op("PostToolUse", Some(launched)),
+            Some(SubagentOp::Rename {
+                id: "t1".into(),
+                to: "a1".into(),
+            })
+        );
+        assert_eq!(
+            subagent_op("SubagentStop", Some(r#"{"agent_id":"a1"}"#)),
+            Some(SubagentOp::Stop { id: "a1".into() })
+        );
+        let stop = r#"{"background_tasks":[
+            {"id":"a1","type":"subagent","status":"running"},
+            {"id":"a2","type":"subagent","status":"completed"},
+            {"id":"b1","type":"shell","status":"running"}]}"#;
+        assert_eq!(
+            subagent_op("Stop", Some(stop)),
+            Some(SubagentOp::Retain {
+                ids: vec!["a1".into()]
+            })
+        );
+        assert_eq!(
+            subagent_op("Stop", Some("{}")),
+            Some(SubagentOp::Retain { ids: Vec::new() })
+        );
+    }
+
+    #[test]
+    fn ignores_calls_that_are_not_the_agents_own_subagents() {
+        for payload in [
+            r#"{"tool_name":"Agent","tool_use_id":"t1","agent_id":"a1","tool_input":{}}"#,
+            r#"{"tool_name":"Agent","tool_input":{}}"#,
+            r#"{"tool_name":"Bash","tool_use_id":"t1","tool_input":{}}"#,
+        ] {
+            assert_eq!(subagent_op("PreToolUse", Some(payload)), None, "{payload}");
+        }
+        assert_eq!(subagent_op("UserPromptSubmit", Some("{}")), None);
     }
 
     const TODO_WRITE: &str = include_str!("../tests/fixtures/todo/todowrite.json");

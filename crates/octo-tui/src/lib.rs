@@ -19,6 +19,7 @@ mod select;
 mod spawn;
 mod split;
 mod status;
+mod subagents;
 mod theme;
 mod todo;
 mod view;

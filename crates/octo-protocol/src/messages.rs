@@ -311,6 +311,41 @@ pub struct TodoProgress {
     pub current: Option<String>,
 }
 
+/// A sub-agent an agent has running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subagent {
+    /// Id of the tool call that started it.
+    pub id: String,
+    /// The sub-agent type, e.g. `Explore`.
+    pub kind: String,
+    /// Short description of its task.
+    pub text: String,
+    /// When it started, in Unix epoch milliseconds (see [`now_ms`](crate::now_ms)).
+    pub since: u64,
+}
+
+/// A change to an agent's running sub-agents, taken from its hook payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubagentOp {
+    Start {
+        id: String,
+        kind: String,
+        text: String,
+    },
+    /// A background sub-agent got the id its later events carry.
+    Rename {
+        id: String,
+        to: String,
+    },
+    Stop {
+        id: String,
+    },
+    /// Drop every sub-agent not listed.
+    Retain {
+        ids: Vec<String>,
+    },
+}
+
 /// Public description of a pane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneInfo {
@@ -347,6 +382,8 @@ pub struct PaneInfo {
     pub activity: Option<Activity>,
     /// Summary of the agent's todo list; `None` when it has none.
     pub todos: Option<TodoProgress>,
+    /// Sub-agents running now, oldest first.
+    pub subagents: Vec<Subagent>,
 }
 
 impl PaneInfo {
@@ -453,13 +490,17 @@ pub enum ClientMsg {
     },
     Hook {
         pane: PaneId,
-        event: HookEvent,
+        /// `None` reports only `subagent`, leaving the pane's state and
+        /// activity as they are.
+        event: Option<HookEvent>,
         /// The agent's own conversation id, used to resume it after a restart.
         session: Option<String>,
         /// What the agent is doing; replaces the previous activity (`None` clears it).
         activity: Option<Activity>,
         /// A change to the agent's todo list (`None` leaves it as it is).
         todo: Option<TodoOp>,
+        /// A change to the running sub-agents (`None` leaves them as they are).
+        subagent: Option<SubagentOp>,
     },
     ListPanes,
     /// Ask for the changes in a pane's worktree.
@@ -693,6 +734,7 @@ mod tests {
             state_since: 0,
             activity: None,
             todos: None,
+            subagents: Vec::new(),
         };
         assert!(!pane.needs_attention());
         pane.pr_status = Some(status(PrChecks::Failing, false));

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use octo_protocol::{
     Activity, AgentState, BaseStatus, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId, PaneInfo,
-    PaneSize, PrFeedback, PrState, PullRequest, Size, SpawnRequest, TodoItem, TodoOp, WorkspaceId,
-    WorkspaceInfo,
+    PaneSize, PrFeedback, PrState, PullRequest, Size, SpawnRequest, Subagent, SubagentOp, TodoItem,
+    TodoOp, WorkspaceId, WorkspaceInfo,
 };
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::broadcast;
@@ -29,6 +29,9 @@ const MAX_ACTIVITY_CHARS: usize = 80;
 
 /// Most todo items kept per pane.
 const MAX_TODOS: usize = 100;
+
+/// Most running sub-agents kept per pane.
+const MAX_SUBAGENTS: usize = 16;
 
 const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
 
@@ -640,6 +643,7 @@ impl Engine {
             state_since: octo_protocol::now_ms(),
             activity: None,
             todos: None,
+            subagents: Vec::new(),
         };
         let state = PaneState {
             emulator: Emulator::new(size),
@@ -1115,9 +1119,10 @@ impl Engine {
         let mut changed = st.refresh(Instant::now());
         if session.is_some() && st.agent_session != session {
             st.agent_session = session;
-            // Another conversation has another todo list.
+            // Another conversation has another todo list and sub-agents.
             st.todos.clear();
             st.info.todos = None;
+            st.info.subagents.clear();
             changed = Some(st.info.clone());
         }
         let activity = activity.map(|a| Activity {
@@ -1132,6 +1137,20 @@ impl Engine {
         if let Some(info) = changed {
             let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
         }
+        Ok(())
+    }
+
+    /// A change to the agent's running sub-agents, as reported by its hooks.
+    /// Changes to sub-agents it doesn't have are ignored.
+    pub fn subagent(&self, pane: PaneId, op: SubagentOp) -> Result<(), CoreError> {
+        let pane = self.pane(pane)?;
+        let mut st = lock(&pane.state);
+        if !apply_subagent(&mut st.info.subagents, op) {
+            return Ok(());
+        }
+        let info = st.info.clone();
+        drop(st);
+        let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
         Ok(())
     }
 
@@ -1385,6 +1404,44 @@ fn base_status(wt: &Worktree) -> Result<Option<BaseStatus>, WorktreeError> {
         behind: worktree::behind(wt)?,
         conflicts: worktree::unmerged(&wt.path)?,
     }))
+}
+
+/// Applies `op` and says whether the list changed.
+fn apply_subagent(subs: &mut Vec<Subagent>, op: SubagentOp) -> bool {
+    let cut = |text: String| text.chars().take(MAX_ACTIVITY_CHARS).collect::<String>();
+    let before = subs.len();
+    match op {
+        SubagentOp::Start { id, kind, text } => {
+            let new = Subagent {
+                id,
+                kind: cut(kind),
+                text: cut(text),
+                since: octo_protocol::now_ms(),
+            };
+            if let Some(old) = subs.iter_mut().find(|old| old.id == new.id) {
+                let changed = old.kind != new.kind || old.text != new.text;
+                if changed {
+                    *old = new;
+                }
+                return changed;
+            }
+            if before < MAX_SUBAGENTS {
+                subs.push(new);
+            }
+        }
+        SubagentOp::Rename { id, to } => {
+            return match subs.iter_mut().find(|sub| sub.id == id) {
+                Some(sub) if id != to => {
+                    sub.id = to;
+                    true
+                }
+                _ => false,
+            };
+        }
+        SubagentOp::Stop { id } => subs.retain(|sub| sub.id != id),
+        SubagentOp::Retain { ids } => subs.retain(|sub| ids.contains(&sub.id)),
+    }
+    subs.len() != before
 }
 
 fn apply_todo(todos: &mut Vec<TodoItem>, op: TodoOp) {
@@ -2139,6 +2196,100 @@ mod tests {
             |ev| matches!(ev, EngineEvent::PaneUpdated(info) if info.state.is_exited()),
         );
         assert_eq!(engine.panes()[0].todos, None);
+        engine.shutdown();
+    }
+
+    fn start(id: &str) -> SubagentOp {
+        SubagentOp::Start {
+            id: id.into(),
+            kind: "Explore".into(),
+            text: "find hooks".into(),
+        }
+    }
+
+    fn subagent_ids(engine: &Engine) -> Vec<String> {
+        let subs = engine.panes().remove(0).subagents;
+        subs.into_iter().map(|s| s.id).collect()
+    }
+
+    #[test]
+    fn subagent_ops_publish_only_changes() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        engine.hook(id, HookEvent::Working, None, None).unwrap();
+        let mut rx = engine.subscribe();
+        let mut apply = |op| {
+            engine.subagent(id, op).unwrap();
+            let mut published = false;
+            while let Ok(event) = rx.try_recv() {
+                published |= matches!(event, EngineEvent::PaneUpdated(_));
+            }
+            published
+        };
+        let rename = SubagentOp::Rename {
+            id: "t1".into(),
+            to: "a1".into(),
+        };
+        let stop = SubagentOp::Stop { id: "a1".into() };
+        let retain = SubagentOp::Retain {
+            ids: vec!["t2".into(), "unknown".into()],
+        };
+
+        assert!(apply(start("t1")));
+        assert!(!apply(start("t1")));
+        assert!(apply(start("t2")));
+        assert!(apply(rename.clone()));
+        assert!(!apply(rename));
+        assert_eq!(subagent_ids(&engine), ["a1", "t2"]);
+        assert!(apply(stop.clone()));
+        assert!(!apply(stop));
+        assert!(apply(start("t3")));
+        assert!(apply(retain.clone()));
+        assert!(!apply(retain));
+        assert_eq!(subagent_ids(&engine), ["t2"]);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn subagent_list_is_capped() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        for n in 0..=MAX_SUBAGENTS {
+            engine.subagent(id, start(&n.to_string())).unwrap();
+        }
+        assert_eq!(subagent_ids(&engine).len(), MAX_SUBAGENTS);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn subagent_list_is_cleared_by_a_new_conversation_only() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        let hook = |session: &str| {
+            let session = Some(session.into());
+            engine.hook(id, HookEvent::Working, session, None).unwrap();
+        };
+        hook("one");
+        engine.subagent(id, start("t1")).unwrap();
+        hook("one");
+        assert_eq!(subagent_ids(&engine), ["t1"]);
+        hook("two");
+        assert!(subagent_ids(&engine).is_empty());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn subagent_list_is_cleared_when_the_pane_exits() {
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let id = engine.spawn(sh("read line")).unwrap();
+        engine.subagent(id, start("t1")).unwrap();
+        engine.write(id, b"\n".to_vec()).unwrap();
+        wait_for(
+            &mut rx,
+            |ev| matches!(ev, EngineEvent::PaneUpdated(info) if info.state.is_exited()),
+        );
+        assert!(subagent_ids(&engine).is_empty());
         engine.shutdown();
     }
 

@@ -29,6 +29,7 @@ use crate::review::{self, Comment};
 use crate::spawn::{Field, SpawnForm, suggest_name};
 use crate::split::{Dir, Divider, MIN_TILE};
 use crate::status;
+use crate::subagents;
 use crate::theme::Theme;
 use crate::todo;
 use crate::widget::{Matches, TermView};
@@ -273,9 +274,10 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
     }
     if let Some(sidebar) = areas.sidebar {
         let inner = sidebar_block().inner(sidebar);
-        if let Some((SidebarRow::Pane(id), _)) = sidebar_rows(app, inner)
-            .into_iter()
-            .find(|(_, r)| r.contains(pos))
+        if let Some((SidebarRow::Pane(id) | SidebarRow::Subagents(id), _)) =
+            sidebar_rows(app, inner)
+                .into_iter()
+                .find(|(_, r)| r.contains(pos))
         {
             return Some(Target::Sidebar(id));
         }
@@ -811,23 +813,31 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     let order = app.sidebar_order();
     let total = usize::from(inner.width);
     let focused = app.focused();
-    for (row, rect) in sidebar_rows(app, inner) {
+    let rows = sidebar_rows(app, inner);
+    // Every parent has its tree, or none does.
+    let tree = rows
+        .iter()
+        .any(|(row, _)| matches!(row, SidebarRow::Subagents(_)));
+    for (row, rect) in rows {
         let id = match row {
             SidebarRow::Heading(group, count) => {
                 f.render_widget(sidebar_heading(theme, group, count, total), rect);
                 continue;
             }
-            SidebarRow::Pane(id) => id,
+            SidebarRow::Pane(id) | SidebarRow::Subagents(id) => id,
         };
         let Some(i) = app.panes.iter().position(|p| p.info.id == id) else {
             continue;
         };
         let lines = match app.sidebar_order {
+            _ if matches!(row, SidebarRow::Subagents(_)) => {
+                sidebar_tree(app, &app.panes[i].info, total)
+            }
             SidebarOrder::Created => {
                 let n = order.iter().position(|&o| o == id).unwrap_or(0) + 1;
-                sidebar_entry(app, i, n, total, rect.height)
+                sidebar_entry(app, i, n, total, rect.height, tree)
             }
-            SidebarOrder::Attention => grouped_entry(app, &app.panes[i], total, rect.height),
+            SidebarOrder::Attention => grouped_entry(app, &app.panes[i], total, rect.height, tree),
         };
         let mut para = Paragraph::new(lines);
         if focused == Some(id) {
@@ -933,19 +943,85 @@ enum SidebarRow {
     /// A group's heading, with how many agents are in it.
     Heading(SidebarGroup, usize),
     Pane(PaneId),
+    /// The tree of a pane's sub-agents, under its entry.
+    Subagents(PaneId),
 }
+
+/// The most sub-agents a tree names.
+const TREE_ROWS: usize = 3;
 
 /// Where each visible sidebar row is drawn inside `inner`. The one source for
 /// both drawing and hit-testing.
 fn sidebar_rows(app: &App, inner: Rect) -> Vec<(SidebarRow, Rect)> {
-    match app.sidebar_order {
+    let rows = match app.sidebar_order {
         SidebarOrder::Created => {
             let order = app.sidebar_order();
             let (height, gap) = sidebar_density(order.len(), inner.height);
             list_rows(app, &order, inner, height, gap)
         }
         SidebarOrder::Attention => grouped_rows(app, inner),
+    };
+    with_trees(app, rows, inner)
+}
+
+/// The rows a pane's sub-agent tree takes.
+fn tree_height(app: &App, pane: PaneId) -> u16 {
+    let n = app
+        .panes
+        .iter()
+        .find(|p| p.info.id == pane)
+        .map_or(0, |p| p.info.subagents.len());
+    // Bounded by `TREE_ROWS` and the row that counts the rest.
+    (n.min(TREE_ROWS) + usize::from(n > TREE_ROWS)) as u16
+}
+
+/// Adds the sub-agent trees under their parents, if the rows left empty hold
+/// all of them. Entries never shrink to make room.
+fn with_trees(app: &App, rows: Vec<(SidebarRow, Rect)>, inner: Rect) -> Vec<(SidebarRow, Rect)> {
+    let height = |row| match row {
+        SidebarRow::Pane(id) => tree_height(app, id),
+        _ => 0,
+    };
+    let used = rows.last().map_or(inner.y, |(_, r)| r.bottom());
+    let needed: usize = rows.iter().map(|&(row, _)| usize::from(height(row))).sum();
+    if needed > usize::from(inner.bottom().saturating_sub(used)) {
+        return rows;
     }
+    let mut shift = 0;
+    let mut out = Vec::new();
+    for (row, mut rect) in rows {
+        rect.y += shift;
+        out.push((row, rect));
+        let h = height(row);
+        if let SidebarRow::Pane(id) = row
+            && h > 0
+        {
+            let tree = Rect::new(rect.x, rect.bottom(), rect.width, h);
+            out.push((SidebarRow::Subagents(id), tree));
+            shift += h;
+        }
+    }
+    out
+}
+
+/// A parent's tree block: its focus bar, then the tree under its glyph.
+fn sidebar_tree(app: &App, info: &PaneInfo, total: usize) -> Vec<Line<'static>> {
+    let (_, bar) = sidebar_marks(app, info.id);
+    // The flat list has the agent's number before the glyph.
+    let indent = match app.sidebar_order {
+        SidebarOrder::Created => 2,
+        SidebarOrder::Attention => 0,
+    };
+    // Bounded by the sidebar's width.
+    let width = total.saturating_sub(1 + indent) as u16;
+    subagents::tree_lines(&info.subagents, TREE_ROWS, width, app.frame, &app.theme())
+        .into_iter()
+        .map(|mut line| {
+            let lead = [bar.clone(), Span::raw(" ".repeat(indent))];
+            line.spans.splice(0..0, lead);
+            line
+        })
+        .collect()
 }
 
 /// Entries of one height, one after another. Scrolls just enough to keep the
@@ -1122,9 +1198,15 @@ fn shared_files(info: &PaneInfo) -> HashSet<&str> {
 }
 
 /// The marks of an agent's work that fit in `room` columns, and the columns they
-/// take: the change stats win, then how it stands against its base, then the
-/// files it shares with other agents, then the pull request.
-fn sidebar_badges(app: &App, info: &PaneInfo, room: usize) -> (Vec<Span<'static>>, usize) {
+/// take: the change stats win, then the count of sub-agents (unless their `tree`
+/// is shown), then how it stands against its base, then the files it shares
+/// with other agents, then the pull request.
+fn sidebar_badges(
+    app: &App,
+    info: &PaneInfo,
+    room: usize,
+    tree: bool,
+) -> (Vec<Span<'static>>, usize) {
     let theme = app.theme();
     let mut left = room;
     let (added, removed) = info
@@ -1134,6 +1216,12 @@ fn sidebar_badges(app: &App, info: &PaneInfo, room: usize) -> (Vec<Span<'static>
         .filter(|(a, r)| a.chars().count() + r.chars().count() <= left)
         .unwrap_or_default();
     left -= added.chars().count() + removed.chars().count();
+    let subs = subagents::badge(info.subagents.len())
+        .filter(|_| !tree)
+        .map(|b| format!(" {b}"))
+        .filter(|s| width(s) <= left)
+        .unwrap_or_default();
+    left -= width(&subs);
     let (base, base_color) = match &info.base {
         Some(b) if !b.conflicts.is_empty() => (" conflict".to_owned(), theme.error),
         Some(b) if b.behind > 0 => (format!(" ↓{}", b.behind), theme.muted),
@@ -1157,6 +1245,7 @@ fn sidebar_badges(app: &App, info: &PaneInfo, room: usize) -> (Vec<Span<'static>
         .unwrap_or_default();
     left -= width(&pr);
     let spans = vec![
+        Span::raw(subs).fg(theme.working),
         Span::raw(base).fg(base_color),
         Span::raw(shared).fg(theme.warn),
         Span::raw(pr).fg(pr_color(info, &theme)),
@@ -1166,7 +1255,14 @@ fn sidebar_badges(app: &App, info: &PaneInfo, room: usize) -> (Vec<Span<'static>
     (spans, room - left)
 }
 
-fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Vec<Line<'static>> {
+fn sidebar_entry(
+    app: &App,
+    i: usize,
+    n: usize,
+    total: usize,
+    height: u16,
+    tree: bool,
+) -> Vec<Line<'static>> {
     let p = &app.panes[i];
     let muted = app.theme().muted;
     let (glyph, color) = sidebar_glyph(app, &p.info);
@@ -1194,7 +1290,7 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
     let name_width = total.saturating_sub(5 + icon_width);
     let name = truncate(&display_name(&p.info), name_width);
     let pad = name_width.saturating_sub(width(&name));
-    let (badges, _) = sidebar_badges(app, &p.info, pad);
+    let (badges, _) = sidebar_badges(app, &p.info, pad, tree);
     let mut spans = vec![
         mark,
         Span::raw(format!("{n} ")).fg(muted),
@@ -1213,7 +1309,13 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
 /// An entry of the grouped sidebar. Its heading says the state, so there is no
 /// state word; nor a number. `height` picks the lines: the name, what
 /// the agent is doing, then its work against the base.
-fn grouped_entry(app: &App, p: &PaneEntry, total: usize, height: u16) -> Vec<Line<'static>> {
+fn grouped_entry(
+    app: &App,
+    p: &PaneEntry,
+    total: usize,
+    height: u16,
+    tree: bool,
+) -> Vec<Line<'static>> {
     let theme = app.theme();
     let (glyph, color) = sidebar_glyph(app, &p.info);
     let (mark, bar) = sidebar_marks(app, p.info.id);
@@ -1234,7 +1336,7 @@ fn grouped_entry(app: &App, p: &PaneEntry, total: usize, height: u16) -> Vec<Lin
         let pad = name_width.saturating_sub(width(&name));
         // With a line of their own, the badges stay off this one.
         let (badges, used) = if height < 3 {
-            sidebar_badges(app, &p.info, pad)
+            sidebar_badges(app, &p.info, pad, tree)
         } else {
             (Vec::new(), 0)
         };
@@ -1261,7 +1363,7 @@ fn grouped_entry(app: &App, p: &PaneEntry, total: usize, height: u16) -> Vec<Lin
     }
     if height > 2 {
         // Each badge brings its own leading space.
-        let (badges, _) = sidebar_badges(app, &p.info, total.saturating_sub(2));
+        let (badges, _) = sidebar_badges(app, &p.info, total.saturating_sub(2), tree);
         let mut spans = vec![bar, Span::raw(" ")];
         spans.extend(badges);
         lines.push(Line::from(spans));
@@ -1427,6 +1529,13 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
         used += 3 + width(&count);
         spans.push(Span::raw(" · ").fg(theme.muted));
         spans.push(Span::raw(count).fg(theme.muted));
+    }
+    if let Some(badge) = subagents::badge(entry.info.subagents.len())
+        && used + 3 + width(&badge) <= end
+    {
+        used += 3 + width(&badge);
+        spans.push(Span::raw(" · ").fg(theme.muted));
+        spans.push(Span::raw(badge).fg(theme.working));
     }
     if let Some(activity) = &entry.info.activity {
         let room = end.saturating_sub(used + 3);
@@ -2430,7 +2539,8 @@ fn draw_overview_list(f: &mut Frame, app: &App, order: &[PaneId], selected: usiz
                 stats,
             );
             let used = lead.chars().count() + icon_width + head.chars().count();
-            let rest = inner_width.saturating_sub(used);
+            let mut rest = inner_width.saturating_sub(used);
+            let badge = subagents::badge(p.info.subagents.len()).filter(|b| width(b) < rest);
             let last = match &p.info.activity {
                 Some(activity) => activity.text.clone(),
                 None => p.mirror.last_line().unwrap_or_default(),
@@ -2438,6 +2548,11 @@ fn draw_overview_list(f: &mut Frame, app: &App, order: &[PaneId], selected: usiz
             let mut spans = vec![Span::styled(lead, Style::default().fg(color))];
             spans.extend(icon);
             spans.push(Span::styled(head, Style::default().fg(color)));
+            if let Some(badge) = badge {
+                rest -= width(&badge) + 1;
+                spans.push(Span::raw(badge).fg(app.theme().working));
+                spans.push(Span::raw(" "));
+            }
             spans.push(Span::raw(truncate(&last, rest)).fg(app.theme().muted));
             ListItem::new(Line::from(spans))
         })
@@ -2544,7 +2659,12 @@ fn draw_card(f: &mut Frame, app: &App, entry: &PaneEntry, selected: bool, area: 
         left = room.saturating_sub(stats.width() + 1);
         block = block.title_bottom(stats.right_aligned());
     }
-    let text_room = left.saturating_sub(2);
+    let mut text_room = left.saturating_sub(2);
+    // The sub-agent count goes first; the text gets what is left.
+    let badge = subagents::badge(info.subagents.len()).filter(|b| width(b) <= text_room);
+    if let Some(badge) = &badge {
+        text_room = text_room.saturating_sub(width(badge) + 1);
+    }
     let detail = match &info.activity {
         Some(a) => {
             let color = if a.kind == octo_protocol::ActivityKind::Permission {
@@ -2560,8 +2680,16 @@ fn draw_card(f: &mut Frame, app: &App, entry: &PaneEntry, selected: bool, area: 
             .or(info.cwd.as_ref())
             .map(|p| (truncate_start(p, text_room), theme.muted)),
     };
+    let mut foot = Line::default();
+    if let Some(badge) = badge {
+        foot.push_span(Span::raw(format!(" {badge}")).fg(theme.working));
+    }
     if let Some((text, color)) = detail.filter(|(text, _)| !text.is_empty()) {
-        block = block.title_bottom(Line::from(format!(" {text} ")).fg(color));
+        foot.push_span(Span::raw(format!(" {text}")).fg(color));
+    }
+    if !foot.spans.is_empty() {
+        foot.push_span(Span::raw(" "));
+        block = block.title_bottom(foot);
     }
 
     let mut inner = block.inner(area);
@@ -2857,6 +2985,7 @@ mod tests {
                     state_since: 0,
                     activity: None,
                     todos: None,
+                    subagents: Vec::new(),
                 }],
                 profiles: vec!["claude".into()],
             },
@@ -2911,6 +3040,7 @@ mod tests {
                     state_since: 0,
                     activity: None,
                     todos: None,
+                    subagents: Vec::new(),
                 }],
                 profiles: vec!["claude".into()],
             },
@@ -3671,6 +3801,47 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(22, 10)).unwrap();
         term.draw(|f| draw(f, &app)).unwrap();
         assert!(!row_text(&term, 0).contains('3'), "{}", row_text(&term, 0));
+    }
+
+    fn set_subagents(app: &mut App, n: u32) {
+        app.panes[0].info.subagents = (0..n)
+            .map(|i| octo_protocol::Subagent {
+                id: format!("toolu_{i}"),
+                kind: "Explore".into(),
+                text: format!("task {i}"),
+                since: 0,
+            })
+            .collect();
+    }
+
+    #[test]
+    fn header_shows_the_subagent_count_before_the_activity() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        set_todos(&mut app, 3, 5);
+        set_subagents(&mut app, 2);
+        set_activity(
+            &mut app,
+            octo_protocol::ActivityKind::Tool,
+            "Edit src/main.rs",
+        );
+        assert!(render(&app).contains("working · 3/5 · ⑂2 · Edit src/main.rs"));
+    }
+
+    #[test]
+    fn overview_card_and_list_show_the_subagent_count() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        set_subagents(&mut app, 2);
+        set_activity(
+            &mut app,
+            octo_protocol::ActivityKind::Tool,
+            "Edit src/main.rs",
+        );
+        command(&mut app, 'o');
+        // Cards, then the list a small screen falls back to.
+        for height in [30, 7] {
+            let text = screen(&app, 110, height);
+            assert!(text.contains("⑂2 Edit src/main.rs"), "{text}");
+        }
     }
 
     #[test]
@@ -4577,6 +4748,7 @@ mod tests {
                 state_since: 0,
                 activity: None,
                 todos: None,
+                subagents: Vec::new(),
             })
             .collect();
         App::new(
@@ -5018,6 +5190,76 @@ mod tests {
         app.sidebar_order = SidebarOrder::Attention;
         app.tick();
         app
+    }
+
+    /// [`grouped`] with two sub-agents under pane 3.
+    fn with_subagents() -> App {
+        let mut app = grouped();
+        app.panes[2].info.subagents = ["find hooks", "read docs"]
+            .into_iter()
+            .map(|text| octo_protocol::Subagent {
+                id: text.into(),
+                kind: "Explore".into(),
+                text: text.into(),
+                since: 0,
+            })
+            .collect();
+        app
+    }
+
+    #[test]
+    fn sidebar_shows_the_subagent_tree_when_roomy() {
+        for order in [SidebarOrder::Attention, SidebarOrder::Created] {
+            let mut app = with_subagents();
+            app.sidebar_order = order;
+            let text = screen(&app, 110, 24);
+            let spin = SPINNER[app.frame % SPINNER.len()];
+            assert!(text.contains(&format!("├ {spin} Explore · find")), "{text}");
+            assert!(text.contains(&format!("└ {spin} Explore · read")), "{text}");
+            let sidebar: String = text
+                .lines()
+                .map(|l| l.chars().take(29).collect::<String>() + "\n")
+                .collect();
+            assert!(!sidebar.contains('⑂'), "{sidebar}");
+        }
+    }
+
+    #[test]
+    fn sidebar_shows_a_subagent_badge_when_crowded() {
+        let app = with_subagents();
+        let inner = Rect::new(0, 0, 29, 10);
+        assert!(
+            !sidebar_rows(&app, inner)
+                .iter()
+                .any(|r| matches!(r.0, SidebarRow::Subagents(_)))
+        );
+        // The title takes one row, the status line another.
+        let text = screen(&app, 110, 11);
+        assert!(!text.contains("Explore"), "{text}");
+        let row = text.lines().find(|l| l.contains("agent-3")).unwrap();
+        assert!(row.contains("⑂2"), "{text}");
+    }
+
+    #[test]
+    fn sidebar_click_on_a_subagent_tree_selects_the_parent() {
+        let app = with_subagents();
+        let screen = Rect::new(0, 0, 110, 24);
+        let inner = sidebar_block().inner(
+            layout(screen, app.wide_sidebar, app.show_bar())
+                .sidebar
+                .unwrap(),
+        );
+        let (_, tree) = sidebar_rows(&app, inner)
+            .into_iter()
+            .find(|r| r.0 == SidebarRow::Subagents(PaneId(3)))
+            .expect("a tree row");
+        assert_eq!(tree.height, 2);
+        for y in tree.y..tree.bottom() {
+            assert_eq!(
+                hit(&app, screen, tree.x + 2, y),
+                Some(Target::Sidebar(PaneId(3)))
+            );
+        }
     }
 
     #[test]

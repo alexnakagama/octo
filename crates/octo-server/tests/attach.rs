@@ -10,7 +10,7 @@ use octo_client::{ClientError, Connection, connect};
 use octo_core::profile;
 use octo_protocol::{
     Activity, ActivityKind, AgentState, ClientKind, ClientMsg, HookEvent, PROTOCOL_VERSION, PaneId,
-    ServerMsg, Size, SpawnRequest, TodoItem, TodoOp, TodoProgress, TodoStatus, WaitFor,
+    ServerMsg, Size, SpawnRequest, SubagentOp, TodoItem, TodoOp, TodoProgress, TodoStatus, WaitFor,
     WorkspaceId,
 };
 use octo_server::{Notifier, ServerConfig, run};
@@ -206,10 +206,11 @@ async fn hooks_and_close_update_attached_clients() {
 
     let hook = ClientMsg::Hook {
         pane,
-        event: HookEvent::Waiting,
+        event: Some(HookEvent::Waiting),
         session: None,
         activity: None,
         todo: None,
+        subagent: None,
     };
     assert_eq!(ctl.request(&hook).await.unwrap(), ServerMsg::Ok);
     recv_until(
@@ -247,7 +248,7 @@ async fn hook_todo_updates_attached_clients() {
     // A new session id and a todo in one report: the todo must survive.
     let hook = |pane| ClientMsg::Hook {
         pane,
-        event: HookEvent::Working,
+        event: Some(HookEvent::Working),
         session: Some("abc".into()),
         activity: None,
         todo: Some(TodoOp::Add(TodoItem {
@@ -255,6 +256,7 @@ async fn hook_todo_updates_attached_clients() {
             text: "Writing tests".into(),
             status: TodoStatus::InProgress,
         })),
+        subagent: None,
     };
     assert_eq!(ctl.request(&hook(pane)).await.unwrap(), ServerMsg::Ok);
     let expected = Some(TodoProgress {
@@ -274,6 +276,44 @@ async fn hook_todo_updates_attached_clients() {
     ));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn hook_subagent_updates_attached_clients() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let ServerMsg::Spawned { pane } = ctl.request(&sh("sleep 5")).await.unwrap() else {
+        panic!("expected Spawned")
+    };
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+
+    let hook = |pane, op| ClientMsg::Hook {
+        pane,
+        event: None,
+        session: None,
+        activity: None,
+        todo: None,
+        subagent: Some(op),
+    };
+    let start = SubagentOp::Start {
+        id: "t1".into(),
+        kind: "Explore".into(),
+        text: "find hooks".into(),
+    };
+    assert_eq!(
+        ctl.request(&hook(pane, start.clone())).await.unwrap(),
+        ServerMsg::Ok
+    );
+    recv_until(
+        &mut attach,
+        |m| matches!(m, ServerMsg::PaneUpdated(i) if i.subagents.len() == 1),
+    )
+    .await;
+
+    assert!(matches!(
+        ctl.request(&hook(PaneId(999), start)).await.unwrap(),
+        ServerMsg::Error { .. }
+    ));
+}
+
 /// A notifier that appends the pane name to the returned file.
 fn recording_notifier() -> (tempfile::TempDir, PathBuf, Notifier) {
     let dir = tempfile::tempdir().unwrap();
@@ -289,10 +329,11 @@ async fn spawn_waiting_pane(ctl: &mut Connection) {
     };
     let hook = ClientMsg::Hook {
         pane,
-        event: HookEvent::Waiting,
+        event: Some(HookEvent::Waiting),
         session: None,
         activity: None,
         todo: None,
+        subagent: None,
     };
     assert_eq!(ctl.request(&hook).await.unwrap(), ServerMsg::Ok);
 }
@@ -699,10 +740,11 @@ async fn hook_with(
 ) {
     let msg = ClientMsg::Hook {
         pane,
-        event,
+        event: Some(event),
         session: None,
         activity,
         todo: None,
+        subagent: None,
     };
     assert_eq!(ctl.request(&msg).await.unwrap(), ServerMsg::Ok);
 }

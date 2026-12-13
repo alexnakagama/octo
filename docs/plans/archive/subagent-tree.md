@@ -1,16 +1,23 @@
+Status: done 2026-12-13
 # Sub-agent tree
 **Goal:** When a Claude Code agent starts Task/Agent sub-agents, list them under the parent:
 as tree rows in the sidebar when there is room, and as a `⑂N` count elsewhere.
 **Builds on:** ADR 0016 (activity), 0021/0032/0033 (sidebar rows), 0042 (todo progress, same pipeline)
 
 ## Decisions
-- Track sub-agents through `PreToolUse`/`PostToolUse` for `tool_name` `Task` or `Agent`, keyed by
-  `tool_use_id`. These events are already registered, so users don't reinstall hooks.
-  Rejected: `SubagentStart`/`SubagentStop`, because their payloads carry `agent_id`, not `tool_use_id`, so they can't be matched to a start.
-- Wire: `SubagentOp { Start { id, kind, text }, Stop { id }, Clear }` in `ClientMsg::Hook.subagent`.
-  `PaneInfo.subagents: Vec<Subagent { id, kind, text, since }>`, where the engine sets `since` (ms).
-  `PROTOCOL_VERSION` 17 → 18.
-- `Clear` is sent on `UserPromptSubmit` and `Stop`. This covers interrupts (no `PostToolUse`) and lost events.
+- Track sub-agents through the `Agent`/`Task` tool hooks plus `SubagentStop` and `Stop`. Sub-agents can run
+  in the background (verified on Claude Code 2.1.346), so `PostToolUse` is not the end of one:
+  - `PreToolUse` → `Start {id: tool_use_id}`.
+  - `PostToolUse` with `tool_response.status == "async_launched"` → `Rename {id: tool_use_id, to: agentId}`;
+    otherwise `Stop {id: tool_use_id}`.
+  - `SubagentStop` → `Stop {id: agent_id}`. Newly registered; hand-written hook setups must add it.
+  - `Stop` → `Retain {ids}`: the running `subagent` entries of `background_tasks`; none if the field is missing.
+    This covers interrupts and lost events.
+  - `UserPromptSubmit` → nothing: a finished background agent's notification arrives as a prompt.
+- Wire: `SubagentOp { Start { id, kind, text }, Rename { id, to }, Stop { id }, Retain { ids } }` in
+  `ClientMsg::Hook.subagent`. `ClientMsg::Hook.event` is `Option<HookEvent>`: `SubagentStop` sends `None`, so
+  it changes neither pane state nor activity. `PaneInfo.subagents: Vec<Subagent { id, kind, text, since }>`,
+  where the engine sets `since` (ms). `PROTOCOL_VERSION` 17 → 18.
   The list is also cleared on a new agent session and on pane exit, like the todo list.
 - Same approach as todo progress: the hook turns the payload into an op, `Engine::subagent` applies it, and
   `PaneUpdated` is sent only when the list changed. Cap of 16 sub-agents; text is cut like activity text.
@@ -36,6 +43,6 @@ as tree rows in the sidebar when there is room, and as a `⑂N` count elsewhere.
 - `docs/agents.md`, `docs/decisions/0044-subagent-tree.md`
 
 ## Risks
-- Background sub-agents (`run_in_background`): `PostToolUse` fires right away, so they disappear at once. Accepted for v1.
+- A finished sub-agent resumed with a follow-up message isn't listed again. Accepted for v1.
 - Sidebar row math (densities, grouped heights, hit-testing) is the riskiest part. Keep `sidebar_rows`
   as the single source for both drawing and clicks.

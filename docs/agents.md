@@ -14,6 +14,9 @@ Events octo understands (case and separators don't matter):
 | waiting    | `waiting`, `Notification`, `Stop`, `agent-turn-complete`      |
 | idle       | `idle`, `SessionStart`                                       |
 
+`SubagentStop` is also accepted. It only updates the [sub-agent list](#sub-agents) and
+leaves the state as it is.
+
 The `shell` profile is the exception: it isn't an agent, so going quiet means
 idle, and output from full-screen programs (editors, pagers) is ignored. A bell
 still means waiting. This also applies to an agent you start by hand inside a
@@ -30,7 +33,7 @@ from the payload Claude Code pipes to the hook:
 
 | Event                                              | Activity                                    |
 |----------------------------------------------------|---------------------------------------------|
-| `PreToolUse`                                       | `Edit\|Write\|Read <file>`, `Bash: <cmd>`, else the tool name |
+| `PreToolUse`                                       | `Edit\|Write\|Read <file>`, `Bash: <cmd>`, `Agent: <description>`, else the tool name |
 | `Notification` (`permission_prompt`, or a message mentioning "permission") | the message, as a permission prompt |
 | other `Notification`                               | the message                                 |
 | `Stop`, `agent-turn-complete`                      | `Turn finished`                             |
@@ -70,12 +73,36 @@ It isn't saved: after a daemon restart, updates to tasks created before it are i
 Agents without hooks show no progress
 ([ADR 0042](decisions/0042-todo-progress.md)).
 
+## Sub-agents
+
+`octo hook` follows the sub-agents a Claude Code agent starts with its `Agent` (or
+`Task`) tool, including those running in the background. When the sidebar has enough
+spare rows for every agent's sub-agents, they are listed under their parent:
+
+```
+├ ⠋ Explore · find the hook pipeline
+└ ⠋ Plan · design the change
+```
+
+Each parent shows at most three, then `└ +N more`. Clicking a row selects the parent.
+When there isn't room for all of them, the sidebar shows `⑂2` (the count) instead, as
+do the tile header and the overview; a narrow one may leave it out. `octo ls --json`
+lists them as `subagents`; the rail and the `octo ls` table don't show them.
+
+A sub-agent leaves the list when it finishes. The end of the parent's turn also drops
+any that Claude Code no longer reports as running, and a new conversation or the
+parent's exit clears the list. At most 16 are kept. Sub-agents started by another
+sub-agent aren't listed, and neither is a finished one that is resumed with a follow-up
+message. The list isn't saved across daemon restarts, and agents without hooks show
+none ([ADR 0044](decisions/0044-subagent-tree.md)).
+
 ## Claude Code
 
 Nothing to set up. When octo starts a pane from the `claude` profile, it passes
 the hooks on the command line (`claude --settings '<json>'`) for `SessionStart`,
-`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Notification` and `Stop`. They
-call the same `octo` executable the daemon runs from. Your settings files aren't
+`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Notification`, `Stop` and
+`SubagentStop`. They call the same `octo` executable the daemon runs from. Your
+settings files aren't
 touched, and your own hooks keep working. If you already added `octo hook` to them,
 you can leave it: reporting an event twice does no harm.
 
@@ -147,13 +174,19 @@ only reports its state if you add the hooks yourself, in
     "PreToolUse":       [{ "hooks": [{ "type": "command", "command": "octo hook PreToolUse" }] }],
     "PostToolUse":      [{ "hooks": [{ "type": "command", "command": "octo hook PostToolUse" }] }],
     "Notification":     [{ "hooks": [{ "type": "command", "command": "octo hook Notification" }] }],
-    "Stop":             [{ "hooks": [{ "type": "command", "command": "octo hook Stop" }] }]
+    "Stop":             [{ "hooks": [{ "type": "command", "command": "octo hook Stop" }] }],
+    "SubagentStop":     [{ "hooks": [{ "type": "command", "command": "octo hook SubagentStop" }] }]
   }
 }
 ```
 
 [Todo progress](#todo-progress) needs `PostToolUse` without a `matcher`, or with one
 that covers `TodoWrite`, `TaskCreate` and `TaskUpdate`.
+
+The [sub-agent list](#sub-agents) needs `SubagentStop`, so add it if you set up the
+hooks before octo had the list; without it, a background sub-agent stays listed until
+the parent's turn ends. `PreToolUse` and `PostToolUse` also have to cover `Agent` and
+`Task`.
 
 ## Codex
 
