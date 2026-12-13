@@ -7,6 +7,7 @@ mod cards;
 mod clipboard;
 mod commands;
 mod diff;
+mod help;
 pub mod icons;
 mod keys;
 mod logo;
@@ -157,6 +158,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
         );
         app.overview_cols = view::overview_cols(&app, Rect::new(0, 0, size.width, size.height));
         app.preview_size = view::pr_preview_size(Rect::new(0, 0, size.width, size.height));
+        app.help_bounds = view::help_bounds(&app, Rect::new(0, 0, size.width, size.height));
         let tiles = view::tile_areas(&app, areas.main);
         let sizes = tiles
             .iter()

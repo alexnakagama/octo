@@ -167,6 +167,7 @@ Agents don't receive these two keys.
 | Oldest waiting               | `a` | New workspace               | `C`   |
 | Go to any agent              | `g` | Rename / close workspace    | `,` `&` |
 | Overview                     | `o` | Switch workspace            | `1`–`9`, `(` `)` |
+| Help (every key)             | `?` |                             |       |
 
 | Review (worktree agents)     |     | View and session            |       |
 |------------------------------|-----|-----------------------------|-------|

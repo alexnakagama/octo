@@ -8,7 +8,7 @@ use octo_protocol::{
 };
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -17,12 +17,13 @@ use ratatui::widgets::{
 
 use crate::age::age_label;
 use crate::app::{
-    App, DiffView, MENU, MenuFor, Mode, NavRow, PaneEntry, Pending, PromptFor, ReplyKind,
+    App, DiffView, MENU, MenuFor, Mode, NavRow, PaneEntry, Pending, Prefix, PromptFor, ReplyKind,
     SidebarGroup, SidebarOrder, SplitChoice,
 };
 use crate::cards::{self, Grid};
 use crate::commands::{Command, Entry, GROUPS, Group};
 use crate::diff;
+use crate::help;
 use crate::logo;
 use crate::palette::{PaletteLine, PaletteRow};
 use crate::review::{self, Comment};
@@ -190,6 +191,8 @@ pub enum Target {
     PaletteRow(PaletteRow),
     /// Outside the palette, while it is open.
     PaletteOutside,
+    /// Outside the help screen, while it is open.
+    HelpOutside,
 }
 
 /// What `draw` put at (`col`, `row`) on a `screen`-sized frame, from the same
@@ -246,6 +249,9 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
         return inner.contains(pos).then(|| {
             Target::ThemeRow(theme_offset(selected, inner.height) + usize::from(row - inner.y))
         });
+    }
+    if let Mode::Help { .. } = app.mode {
+        return (!help_area(screen).contains(pos)).then_some(Target::HelpOutside);
     }
     if let Mode::Palette { selected } = app.mode {
         let area = palette_area(screen);
@@ -542,6 +548,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     if app.mode == Mode::PrPreview {
         draw_pr_preview(f, app);
     }
+    if let Mode::Help { scroll } = app.mode {
+        draw_help(f, app, scroll);
+    }
     if let Some((what, title)) = rename_target(app)
         && !renames_in_place(app, f.area(), what)
     {
@@ -638,6 +647,7 @@ fn fades_background(app: &App, screen: Rect) -> bool {
         | Mode::Overview { .. }
         | Mode::Navigator { .. }
         | Mode::PrPreview
+        | Mode::Help { .. }
         | Mode::Palette { .. } => true,
         _ => false,
     }
@@ -2794,6 +2804,133 @@ fn navigator_pane(app: &App, id: PaneId, width: usize) -> Line<'static> {
     ])
 }
 
+/// Columns of blank space between the help screen's two columns.
+const HELP_GAP: u16 = 3;
+/// The narrowest inner width that fits two help columns.
+const HELP_TWO_COLUMNS: u16 = 72;
+
+/// Where the help screen goes: centered above the status line.
+fn help_area(screen: Rect) -> Rect {
+    let above = screen.height.saturating_sub(1);
+    let width = screen.width.min(96);
+    // Tall enough for two columns, which is all a wide screen needs.
+    let inner = width.saturating_sub(2);
+    let rows = help_split(help::sections(&Prefix::default(), true), inner)
+        .iter()
+        .map(|column| help_height(column))
+        .max()
+        .unwrap_or(0);
+    let height = u16::try_from(rows + 2).unwrap_or(u16::MAX).min(above);
+    Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (above - height) / 2,
+        width,
+        height,
+    )
+}
+
+/// The rows a column of sections takes: each has a title, and a blank line
+/// separates it from the next.
+fn help_height(column: &[help::Section]) -> usize {
+    let rows: usize = column.iter().map(|s| s.rows.len() + 2).sum();
+    rows.saturating_sub(1)
+}
+
+/// The sections of each column, in reading order and as even as they go.
+fn help_split(mut sections: Vec<help::Section>, inner_width: u16) -> Vec<Vec<help::Section>> {
+    if inner_width < HELP_TWO_COLUMNS {
+        return vec![sections];
+    }
+    let at = (1..sections.len())
+        .min_by_key(|&at| help_height(&sections[..at]).max(help_height(&sections[at..])))
+        .unwrap_or(sections.len());
+    let rest = sections.split_off(at);
+    vec![sections, rest]
+}
+
+/// How far the help screen scrolls on `screen`, and the rows of a page.
+pub fn help_bounds(app: &App, screen: Rect) -> (usize, usize) {
+    let inner = Block::bordered().inner(help_area(screen));
+    let rows = help_split(help::sections(&app.prefix, true), inner.width)
+        .iter()
+        .map(|column| help_height(column))
+        .max()
+        .unwrap_or(0);
+    let visible = usize::from(inner.height);
+    (rows.saturating_sub(visible), visible.max(1))
+}
+
+/// A key drawn as a chip.
+fn keycap(key: &str, theme: &Theme) -> Span<'static> {
+    Span::styled(
+        format!(" {key} "),
+        Style::default()
+            .bg(theme.surface_focused)
+            .fg(theme.text)
+            .bold(),
+    )
+}
+
+fn help_column(sections: &[help::Section], theme: &Theme) -> Vec<Line<'static>> {
+    let key_width = sections
+        .iter()
+        .flat_map(|s| &s.rows)
+        .map(|(key, _)| width(key))
+        .max()
+        .unwrap_or(0);
+    let mut lines = Vec::new();
+    for section in sections {
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        lines.push(Line::from(section.title).fg(theme.accent).bold());
+        lines.extend(section.rows.iter().map(|(key, what)| {
+            let pad = " ".repeat(key_width - width(key) + 1);
+            Line::from(vec![
+                keycap(key, theme),
+                Span::raw(pad),
+                Span::styled(*what, Style::default().fg(theme.muted)),
+            ])
+        }));
+    }
+    lines
+}
+
+/// The versions and the theme in use.
+fn help_footer(app: &App) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    let theme = Theme::presets()
+        .find(|(_, preset)| *preset == app.saved_theme)
+        .map_or("custom", |(name, _)| name);
+    let mut footer = format!(" octo {version} · theme {theme}");
+    if app.server_version != version {
+        footer.push_str(&format!(" · server {}", app.server_version));
+    }
+    footer.push(' ');
+    footer
+}
+
+fn draw_help(f: &mut Frame, app: &App, scroll: usize) {
+    let theme = app.theme();
+    let area = help_area(f.area());
+    let block = overlay_block(&theme)
+        .title(" help ")
+        .title_bottom(Line::from(help_footer(app)).fg(theme.muted));
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    let scroll = scroll.min(help_bounds(app, f.area()).0);
+    let scroll = u16::try_from(scroll).unwrap_or(u16::MAX);
+    let columns = help_split(help::sections(&app.prefix, true), inner.width);
+    let areas = Layout::horizontal(vec![Constraint::Fill(1); columns.len()])
+        .spacing(HELP_GAP)
+        .split(inner.inner(Margin::new(1, 0)));
+    for (sections, &column) in columns.iter().zip(areas.iter()) {
+        let lines = help_column(sections, &theme);
+        f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), column);
+    }
+}
+
 /// Where the palette goes: centered above the status line. Its size depends
 /// only on the screen's, so it doesn't jump while typing.
 fn palette_area(screen: Rect) -> Rect {
@@ -2912,7 +3049,7 @@ mod tests {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::*;
-    use crate::app::{PrPreview, Prefix};
+    use crate::app::PrPreview;
 
     #[test]
     fn layout_slims_sidebar_when_narrow() {
@@ -3078,6 +3215,43 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) {
         app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn help_screen_lists_keys_and_versions() {
+        let mut app = many(1);
+        app.mode = Mode::Help { scroll: 0 };
+        let shown = screen(&app, 100, 60);
+        assert!(shown.contains("View & session"), "{shown}");
+        assert!(shown.contains("Ctrl-B ? "), "{shown}");
+        assert!(shown.contains("Mouse"), "{shown}");
+        let footer = format!("octo {} · theme ", env!("CARGO_PKG_VERSION"));
+        assert!(shown.contains(&footer), "{shown}");
+        // `many` announces another version than this client's.
+        assert!(shown.contains("· server "), "{shown}");
+    }
+
+    #[test]
+    fn help_screen_closes_on_an_outside_click() {
+        let mut app = many(1);
+        app.mode = Mode::Help { scroll: 0 };
+        let screen = Rect::new(0, 0, 120, 60);
+        assert_eq!(hit(&app, screen, 0, 0), Some(Target::HelpOutside));
+        assert_eq!(hit(&app, screen, 60, 30), None);
+    }
+
+    #[test]
+    fn help_screen_scrolls_on_a_small_terminal() {
+        let mut app = many(1);
+        app.mode = Mode::Help { scroll: 0 };
+        let area = Rect::new(0, 0, 40, 12);
+        app.help_bounds = help_bounds(&app, area);
+        let top = screen(&app, 40, 12);
+        assert!(top.contains("Agents"), "{top}");
+        press(&mut app, KeyCode::Char('G'));
+        let bottom = screen(&app, 40, 12);
+        assert!(bottom.contains("wheel"), "{bottom}");
+        assert!(!bottom.contains("Agents"), "{bottom}");
     }
 
     /// A row of the logo that never moves.

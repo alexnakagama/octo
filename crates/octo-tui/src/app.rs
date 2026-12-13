@@ -174,6 +174,10 @@ pub enum Mode {
     /// Reading what would be sent about a pull request, held in
     /// [`App::pr_preview`].
     PrPreview,
+    /// Reading the help screen, `scroll` rows down.
+    Help {
+        scroll: usize,
+    },
     /// Typing into [`App::input`] to pick among [`App::palette_lines`];
     /// `selected` is `None` when nothing matches.
     Palette {
@@ -631,6 +635,11 @@ pub struct App {
     pub overview_cols: usize,
     /// Columns and rows of text the preview shows, as last drawn.
     pub preview_size: (u16, u16),
+    /// How far the help screen scrolls and the rows of one of its pages; the
+    /// event loop keeps it up to date with the screen.
+    pub help_bounds: (usize, usize),
+    /// The daemon's version, as it announced it.
+    pub server_version: String,
     pub pr_preview: Option<PrPreview>,
     flash: Option<(String, Instant)>,
     /// The size each pane was last asked to be.
@@ -705,6 +714,8 @@ impl App {
             frame: 0,
             overview_cols: 1,
             preview_size: (80, 20),
+            help_bounds: (usize::MAX, 1),
+            server_version: welcome.server_version,
             pr_preview: None,
             flash: None,
             sent_sizes: HashMap::new(),
@@ -1399,6 +1410,28 @@ impl App {
             _ => {}
         }
         Vec::new()
+    }
+
+    fn on_key_help(&mut self, key: KeyEvent, scroll: usize) -> Vec<Action> {
+        let page = isize::try_from(self.help_bounds.1.max(1)).unwrap_or(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q' | '?') => self.mode = Mode::Normal,
+            KeyCode::Down | KeyCode::Char('j') => self.scroll_help(scroll, 1),
+            KeyCode::Up | KeyCode::Char('k') => self.scroll_help(scroll, -1),
+            KeyCode::PageDown => self.scroll_help(scroll, page),
+            KeyCode::PageUp => self.scroll_help(scroll, -page),
+            KeyCode::Home | KeyCode::Char('g') => self.scroll_help(scroll, isize::MIN),
+            KeyCode::End | KeyCode::Char('G') => self.scroll_help(scroll, isize::MAX),
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn scroll_help(&mut self, scroll: usize, delta: isize) {
+        let last = self.help_bounds.0;
+        self.mode = Mode::Help {
+            scroll: scroll.min(last).saturating_add_signed(delta).min(last),
+        };
     }
 
     /// Pastes the previewed text into its agent. A refusal keeps the preview.
@@ -2185,6 +2218,7 @@ impl App {
             Mode::Menu { on, selected } => self.on_key_menu(key, on, selected),
             Mode::ThemePick { selected } => self.on_key_theme_pick(key, selected),
             Mode::PrPreview => self.on_key_pr_preview(key),
+            Mode::Help { scroll } => self.on_key_help(key, scroll),
             Mode::Palette { selected } => self.on_key_palette(key, selected),
         }
     }
@@ -2477,6 +2511,17 @@ impl App {
             match ev.kind {
                 MouseEventKind::ScrollUp => self.scroll_pr_preview(-lines),
                 MouseEventKind::ScrollDown => self.scroll_pr_preview(lines),
+                _ => {}
+            }
+            return Vec::new();
+        }
+        if let Mode::Help { scroll } = self.mode {
+            match ev.kind {
+                MouseEventKind::ScrollUp => self.scroll_help(scroll, -WHEEL_LINES),
+                MouseEventKind::ScrollDown => self.scroll_help(scroll, WHEEL_LINES),
+                MouseEventKind::Down(_) if target == Some(Target::HelpOutside) => {
+                    self.mode = Mode::Normal;
+                }
                 _ => {}
             }
             return Vec::new();
@@ -3276,6 +3321,7 @@ impl App {
             }
             Command::Sidebar => self.wide_sidebar = !self.wide_sidebar,
             Command::Theme => self.open_theme_pick(),
+            Command::Help => self.mode = Mode::Help { scroll: 0 },
             Command::Zoom => self.zoomed = !self.zoomed,
             Command::Scroll => {
                 if self.focused.is_some() {
@@ -4226,6 +4272,71 @@ mod tests {
         );
         a.on_key(prefix());
         assert_eq!(a.on_key(press(KeyCode::Char('d'))), vec![Action::Detach]);
+    }
+
+    #[test]
+    fn help_opens_scrolls_and_closes() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        let open = |a: &mut App| {
+            a.on_key(prefix());
+            a.on_key(press(KeyCode::Char('?')));
+            assert_eq!(a.mode, Mode::Help { scroll: 0 });
+        };
+        open(&mut a);
+        a.help_bounds = (20, 8);
+        let at = |a: &mut App, code| {
+            assert!(
+                a.on_key(press(code)).is_empty(),
+                "nothing reaches the agent"
+            );
+            match a.mode {
+                Mode::Help { scroll } => scroll,
+                mode => panic!("left help: {mode:?}"),
+            }
+        };
+        assert_eq!(at(&mut a, KeyCode::Char('k')), 0);
+        assert_eq!(at(&mut a, KeyCode::Char('j')), 1);
+        assert_eq!(at(&mut a, KeyCode::PageDown), 9);
+        assert_eq!(at(&mut a, KeyCode::Char('G')), 20);
+        assert_eq!(at(&mut a, KeyCode::Char('j')), 20);
+        assert_eq!(at(&mut a, KeyCode::Char('k')), 19);
+        assert_eq!(at(&mut a, KeyCode::Char('g')), 0);
+        for close in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('?')] {
+            a.on_key(press(close));
+            assert_eq!(a.mode, Mode::Normal);
+            open(&mut a);
+        }
+    }
+
+    #[test]
+    fn help_takes_the_mouse() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.mode = Mode::Help { scroll: 0 };
+        a.help_bounds = (20, 8);
+        let mouse = |a: &mut App, kind, target| {
+            let ev = MouseEvent {
+                kind,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            };
+            assert!(a.on_mouse(ev, target).is_empty());
+            a.mode
+        };
+        assert_eq!(
+            mouse(&mut a, MouseEventKind::ScrollDown, None),
+            Mode::Help { scroll: 3 }
+        );
+        assert_eq!(
+            mouse(&mut a, MouseEventKind::ScrollUp, None),
+            Mode::Help { scroll: 0 }
+        );
+        let click = MouseEventKind::Down(MouseButton::Left);
+        assert_eq!(mouse(&mut a, click, None), Mode::Help { scroll: 0 });
+        assert_eq!(
+            mouse(&mut a, click, Some(Target::HelpOutside)),
+            Mode::Normal
+        );
     }
 
     #[test]

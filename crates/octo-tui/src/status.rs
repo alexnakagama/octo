@@ -94,6 +94,7 @@ fn mode_badge(app: &App) -> (String, Style) {
         Mode::ThemePick { .. } => ("THEME", typing),
         Mode::PrPreview => ("PR FOLLOW-UP", typing),
         Mode::Palette { .. } => ("COMMANDS", typing),
+        Mode::Help { .. } => ("HELP", typing),
         Mode::Confirm(_) => ("CONFIRM", filled(theme.error)),
         Mode::Scroll if app.search.as_ref().is_some_and(|s| s.typing) => {
             ("SEARCH", filled(theme.warn))
@@ -350,6 +351,7 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
             spans.extend([key("esc"), Span::raw(" close")]);
             spans
         }
+        Mode::Help { .. } => hints(theme, &[("j/k", "scroll"), ("esc", "close")]),
         Mode::PrPreview => hints(
             theme,
             &[("↑/↓", "scroll"), ("enter", "send"), ("esc", "cancel")],
@@ -791,6 +793,7 @@ mod tests {
             (Mode::Diff, " DIFF "),
             (Mode::Overview { selected: 0 }, " OVERVIEW "),
             (Mode::PrPreview, " PR FOLLOW-UP "),
+            (Mode::Help { scroll: 0 }, " HELP "),
             (Mode::ThemePick { selected: 0 }, " THEME "),
             (Mode::Confirm(Pending::Quit), " CONFIRM "),
             (Mode::Prompt(PromptFor::Comment), " COMMENT "),

@@ -1,3 +1,4 @@
+Status: done 2026-12-13
 # Help screen
 **Goal:** Prefix `?` (also in the palette) opens a scrollable overlay listing every key, grouped by area and drawn as keycaps, with the version and theme in its footer.
 **ADR:** to write: `docs/decisions/0045-help-screen.md` (task 7)

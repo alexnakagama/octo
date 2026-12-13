@@ -31,6 +31,7 @@ pub enum Command {
     SortSidebar,
     Scroll,
     Theme,
+    Help,
     Detach,
     Quit,
 }
@@ -137,6 +138,7 @@ pub const GROUPS: &[Group] = {
                 One(C::SortSidebar),
                 One(C::Scroll),
                 One(C::Theme),
+                One(C::Help),
                 One(C::Detach),
                 One(C::Quit),
             ],
@@ -175,6 +177,7 @@ impl Command {
             Self::SortSidebar => 'S',
             Self::Scroll => '[',
             Self::Theme => 't',
+            Self::Help => '?',
             Self::Detach => 'd',
             Self::Quit => 'q',
         }
@@ -205,6 +208,7 @@ impl Command {
             Self::SortSidebar => "sort sidebar",
             Self::Scroll => "scroll",
             Self::Theme => "theme",
+            Self::Help => "help",
             Self::Detach => "detach",
             Self::Quit => "quit",
         }
@@ -240,6 +244,7 @@ impl Command {
             Self::SortSidebar => "Sort sidebar",
             Self::Scroll => "Scroll back",
             Self::Theme => "Change theme",
+            Self::Help => "Show all keys",
             Self::Detach => "Detach",
             Self::Quit => "Quit",
         }
