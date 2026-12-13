@@ -1196,7 +1196,7 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
 }
 
 /// An entry of the grouped sidebar. Its heading says the state, so there is no
-/// state word; nor a number. `height` picks the lines: the name and age, what
+/// state word; nor a number. `height` picks the lines: the name, what
 /// the agent is doing, then its work against the base.
 fn grouped_entry(app: &App, p: &PaneEntry, total: usize, height: u16) -> Vec<Line<'static>> {
     let theme = app.theme();
@@ -1208,10 +1208,8 @@ fn grouped_entry(app: &App, p: &PaneEntry, total: usize, height: u16) -> Vec<Lin
         let field = rename_field(app, total.saturating_sub(4));
         Line::from(vec![mark, glyph, field])
     } else {
-        let age = state_age(&p.info);
-        let gap = usize::from(!age.is_empty());
         // The mark and the glyph are before the name.
-        let name_width = total.saturating_sub(3 + width(&age) + gap);
+        let name_width = total.saturating_sub(3);
         let name = truncate(&display_name(&p.info), name_width);
         let pad = name_width.saturating_sub(width(&name));
         // With a line of their own, the badges stay off this one.
@@ -1226,8 +1224,7 @@ fn grouped_entry(app: &App, p: &PaneEntry, total: usize, height: u16) -> Vec<Lin
         }
         let mut spans = vec![mark, glyph, name];
         spans.extend(badges);
-        spans.push(Span::raw(" ".repeat(pad - used + gap)));
-        spans.push(Span::raw(age).fg(theme.muted));
+        spans.push(Span::raw(" ".repeat(pad - used)));
         Line::from(spans)
     };
     let mut lines = vec![first];
@@ -1256,24 +1253,13 @@ fn sidebar_status(info: &PaneInfo) -> &str {
     activity.or(info.title.as_deref()).unwrap_or_default()
 }
 
-/// A flat entry's second line: [`sidebar_status`], and the time in that state on
-/// the right.
+/// A flat entry's second line: [`sidebar_status`].
 fn sidebar_detail(app: &App, info: &PaneInfo, bar: Span<'static>, total: usize) -> Line<'static> {
-    let theme = app.theme();
-    let age = state_age(info);
-    let age_width = width(&age);
-    let room = total.saturating_sub(5);
-    let text = truncate(
-        sidebar_status(info),
-        room.saturating_sub(age_width + usize::from(age_width > 0)),
-    );
-    let pad = room.saturating_sub(width(&text) + age_width);
+    let text = truncate(sidebar_status(info), total.saturating_sub(5));
     Line::from(vec![
         bar,
         Span::raw("    "),
-        Span::raw(text).fg(theme.muted),
-        Span::raw(" ".repeat(pad)),
-        Span::raw(age).fg(theme.muted),
+        Span::raw(text).fg(app.theme().muted),
     ])
 }
 
@@ -1383,10 +1369,6 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
         Span::raw(" · ").fg(theme.muted),
         Span::styled(entry.info.state.label(), Style::default().fg(color)),
     ];
-    let age = state_age(&entry.info);
-    if !age.is_empty() {
-        spans.push(Span::raw(format!(" {age}")).fg(theme.muted));
-    }
     if let AgentState::Exited { code } = entry.info.state {
         let code = code.map_or("signal".to_owned(), |c| c.to_string());
         spans.push(Span::raw(format!(" ({code})")).fg(theme.muted));
@@ -4407,16 +4389,13 @@ mod tests {
     }
 
     #[test]
-    fn grouped_entry_keeps_the_age_and_every_focus_bar() {
+    fn grouped_entry_keeps_every_focus_bar() {
         let mut app = worktree_app(AgentState::Waiting, 12);
         app.panes[0].info.name = "修正する".repeat(10);
-        app.panes[0].info.state_since = octo_protocol::now_ms() - 3 * 3_600_000;
         app.sidebar_order = SidebarOrder::Attention;
         app.tick();
         let term = drawn(&app);
         let buf = term.backend().buffer();
-        assert_eq!(buf[(27, 2)].symbol(), "3");
-        assert_eq!(buf[(28, 2)].symbol(), "h");
         for y in 2..=4 {
             assert_eq!(buf[(0, y)].symbol(), "▌");
         }
@@ -4693,7 +4672,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_age_sits_at_the_right_edge() {
+    fn sidebar_shows_no_age() {
         let mut app = worktree_app(AgentState::Working, 1);
         app.panes[0].info.state_since = octo_protocol::now_ms() - 3 * 3_600_000;
         set_activity(
@@ -4704,9 +4683,9 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(110, 10)).unwrap();
         term.draw(|f| draw(f, &app)).unwrap();
         let buf = term.backend().buffer();
-        assert_eq!(buf[(27, 2)].symbol(), "3");
-        assert_eq!(buf[(28, 2)].symbol(), "h");
-        assert!((0..27).any(|x| buf[(x, 2)].symbol() == "…"));
+        let row: String = (0..29).map(|x| buf[(x, 2)].symbol()).collect();
+        assert!(!row.contains("3h"), "{row}");
+        assert!(row.contains('…'), "{row}");
     }
 
     #[test]
