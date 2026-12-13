@@ -1,8 +1,9 @@
+Status: done 2026-12-13
 # Powerline status line
 **Goal:** With `nerd_font = true` in the config, draw the bottom status line as solid
 colored segments joined by Nerd Font arrows (U+E0B0 ``, U+E0B2 ``). Off by default;
 the flat style of [ADR 0035](../../decisions/0035-status-line-and-logo.md) stays as is.
-**ADR:** to write: `docs/decisions/0041-powerline-status-line.md`
+**ADR:** [0041](../../decisions/0041-powerline-status-line.md)
 
 ## Decisions
 - Key is `nerd_font` (bool, default false): it names what the terminal can draw, so later glyph features (file icons) reuse it.

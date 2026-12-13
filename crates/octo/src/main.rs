@@ -440,6 +440,7 @@ async fn attach(
         notify,
         prefix: config.prefix,
         mouse: config.mouse,
+        nerd_font: config.nerd_font,
         sidebar_order: config.sidebar_order,
         theme: config.theme,
         save_theme: Box::new(|name| {

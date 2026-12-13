@@ -61,6 +61,8 @@ pub struct TuiOptions {
     pub prefix: Prefix,
     /// Capture the mouse for the whole session.
     pub mouse: bool,
+    /// Draw the status line with Nerd Font arrows.
+    pub nerd_font: bool,
     /// How the sidebar orders the agents at startup.
     pub sidebar_order: SidebarOrder,
     /// Colors of the UI chrome.
@@ -135,6 +137,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
     let mut app = App::new(welcome, opts.cwd, opts.prefix, opts.mouse);
     app.sidebar_order = opts.sidebar_order;
     app.saved_theme = opts.theme;
+    app.nerd_font = opts.nerd_font;
     let mut tick = tokio::time::interval(TICK);
     let exit = 'main: loop {
         let size = terminal.size()?;

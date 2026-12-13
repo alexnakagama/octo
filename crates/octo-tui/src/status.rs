@@ -10,10 +10,62 @@ use ratatui::widgets::Paragraph;
 use crate::app::{App, Mode, PromptFor};
 use crate::review::Comment;
 use crate::search::Search;
+use crate::theme::Theme;
 use crate::view::{
     confirm_keys, confirm_text, hints, overview_grid, printable, reply_keys, state_glyph, truncate,
     truncate_start, width,
 };
+
+/// Nerd Font arrows: solid ones between colors, thin ones within one.
+const RIGHT: &str = "\u{e0b0}";
+const LEFT: &str = "\u{e0b2}";
+const THIN_RIGHT: &str = "\u{e0b1}";
+const THIN_LEFT: &str = "\u{e0b3}";
+
+/// The end of the line a run of segments is on; its arrows point away from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
+}
+
+/// Each of `run` on its background and padded, joined by arrows and capped by
+/// one into `outer` on the side that faces the middle of the line.
+fn segments(
+    run: Vec<(Vec<Span<'static>>, Color)>,
+    side: Side,
+    outer: Color,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    // An arrow of color `from` over a background of color `over`.
+    let arrow = |glyph: &'static str, from: Color, over: Color| {
+        Span::styled(glyph, Style::default().fg(from).bg(over))
+    };
+    let mut spans = Vec::new();
+    let mut before = None;
+    for (content, bg) in run {
+        match (before, side) {
+            (Some(prev), Side::Left) if prev == bg => {
+                spans.push(arrow(THIN_RIGHT, theme.muted, bg));
+            }
+            (Some(prev), Side::Right) if prev == bg => {
+                spans.push(arrow(THIN_LEFT, theme.muted, bg));
+            }
+            (Some(prev), Side::Left) => spans.push(arrow(RIGHT, prev, bg)),
+            (Some(prev), Side::Right) => spans.push(arrow(LEFT, bg, prev)),
+            (None, Side::Right) => spans.push(arrow(LEFT, bg, outer)),
+            (None, Side::Left) => {}
+        }
+        spans.push(Span::raw(" ").bg(bg));
+        spans.extend(content.into_iter().map(|span| span.bg(bg)));
+        spans.push(Span::raw(" ").bg(bg));
+        before = Some(bg);
+    }
+    if let (Some(last), Side::Left) = (before, side) {
+        spans.push(arrow(RIGHT, last, outer));
+    }
+    spans
+}
 
 /// The badge naming the mode. Its color says how much to care.
 fn mode_badge(app: &App) -> (String, Style) {
@@ -165,8 +217,8 @@ fn right_side(app: &App, room: usize) -> Line<'static> {
         (AgentState::Idle, counts.idle, "idle"),
         (exited, counts.exited, "exited"),
     ];
-    let agents = |words: bool| {
-        let mut spans: Vec<Span<'static>> = waiting.clone().into_iter().collect();
+    let listed = |words: bool| {
+        let mut spans: Vec<Span<'static>> = Vec::new();
         for (state, n, word) in others.into_iter().filter(|(_, n, _)| *n > 0) {
             if !spans.is_empty() {
                 spans.push(Span::raw("  "));
@@ -182,28 +234,62 @@ fn right_side(app: &App, room: usize) -> Line<'static> {
         }
         spans
     };
-    let menu = |mut spans: Vec<Span<'static>>| {
-        if !spans.is_empty() {
-            spans.push(Span::raw("  ·  ").fg(theme.muted));
-        }
+    let menu = || {
         let key = Style::default().fg(theme.accent).bold();
-        spans.push(Span::styled(app.prefix.to_string(), key));
-        spans.push(Span::raw(" menu").fg(theme.muted));
-        spans
+        [
+            Span::styled(app.prefix.to_string(), key),
+            Span::raw(" menu").fg(theme.muted),
+        ]
     };
-    [
-        agents(true),
-        agents(false),
-        waiting.clone().into_iter().collect(),
-    ]
-    .into_iter()
-    .flat_map(|spans| {
-        let with_menu = (app.mode == Mode::Normal).then(|| menu(spans.clone()));
-        with_menu.into_iter().chain([spans])
-    })
-    .map(Line::from)
-    .find(|line| line.width() <= room)
-    .unwrap_or_default()
+    // `words` is `None` in the form that lists only those waiting.
+    let form = |words: Option<bool>, with_menu: bool| {
+        let others = words.map(listed).unwrap_or_default();
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        if app.nerd_font {
+            let mut run = Vec::new();
+            if !others.is_empty() {
+                run.push((others, theme.surface));
+            }
+            if let Some(span) = &waiting {
+                // The segment does the padding.
+                let text = span.content.trim().to_owned();
+                run.push((vec![Span::styled(text, span.style)], theme.waiting));
+            }
+            let body = segments(run, Side::Right, theme.status_bg, &theme);
+            if with_menu {
+                spans.extend(menu());
+                if !body.is_empty() {
+                    spans.push(Span::raw(" "));
+                }
+            }
+            spans.extend(body);
+        } else {
+            spans.extend(waiting.clone());
+            if !spans.is_empty() && !others.is_empty() {
+                spans.push(Span::raw("  "));
+            }
+            spans.extend(others);
+            if with_menu {
+                if !spans.is_empty() {
+                    spans.push(Span::raw("  ·  ").fg(theme.muted));
+                }
+                spans.extend(menu());
+            }
+        }
+        Line::from(spans)
+    };
+    [Some(true), Some(false), None]
+        .into_iter()
+        .flat_map(|words| {
+            let with_menu = (app.mode == Mode::Normal).then_some(true);
+            with_menu
+                .into_iter()
+                .chain([false])
+                .map(move |menu| (words, menu))
+        })
+        .map(|(words, menu)| form(words, menu))
+        .find(|line| line.width() <= room)
+        .unwrap_or_default()
 }
 
 /// The status line at the bottom of the screen.
@@ -212,9 +298,10 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
     let key_style = Style::default().fg(theme.accent).bold();
     let key = |k: &'static str| Span::styled(k, key_style);
     let (badge, badge_style) = mode_badge(app);
-    // What is left after the badge and the space that follows it.
-    let room = usize::from(area.width).saturating_sub(width(&badge) + 1);
-    let rest: Vec<Span> = match app.mode {
+    // What is left after the badge, its arrow and the space that follows.
+    let taken = width(&badge) + usize::from(app.nerd_font) + 1;
+    let room = usize::from(area.width).saturating_sub(taken);
+    let mut rest: Vec<Span> = match app.mode {
         Mode::Prefix => vec![Span::raw("press a key  "), key("esc"), Span::raw(" cancel")],
         Mode::Spawn => hints(
             theme,
@@ -295,14 +382,32 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
             &[("↑/↓", "choose"), ("enter", "save"), ("esc", "cancel")],
         ),
         // A flash takes its place.
-        Mode::Normal if app.flash().is_none() => context(app, room.saturating_sub(1)),
+        // As a segment, the context also takes its padding and arrow.
+        Mode::Normal if app.flash().is_none() => {
+            let around = if app.nerd_font { 2 } else { 1 };
+            context(app, room.saturating_sub(around))
+        }
         Mode::Normal => Vec::new(),
     };
-    let mut spans = vec![Span::styled(badge, badge_style), Span::raw(" ")];
-    if app.mode == Mode::Normal {
-        spans.push(Span::raw(" "));
-    }
+    let mut spans = if app.nerd_font {
+        let bg = badge_style.bg.unwrap_or(theme.surface);
+        let label = Span::styled(badge.trim().to_owned(), badge_style);
+        let mut run = vec![(vec![label], bg)];
+        if app.mode == Mode::Normal && !rest.is_empty() {
+            run.push((std::mem::take(&mut rest), theme.surface));
+        }
+        segments(run, Side::Left, theme.status_bg, theme)
+    } else {
+        vec![Span::styled(badge, badge_style)]
+    };
     let empty = rest.is_empty();
+    // A segment ends the line without the spaces that would follow it.
+    if !app.nerd_font || !empty || app.flash().is_some() {
+        spans.push(Span::raw(" "));
+        if app.mode == Mode::Normal {
+            spans.push(Span::raw(" "));
+        }
+    }
     spans.extend(rest);
     if let Some(msg) = app.flash() {
         if !empty {
@@ -344,7 +449,8 @@ fn diff_status(app: &App, room: usize) -> Vec<Span<'static>> {
         // Room is left for what follows on the line.
         let waiting = match app.waiting_count() {
             0 => 0,
-            n => width(&format!("   {n} waiting ")),
+            // With arrows, the count has one to its left.
+            n => width(&format!("   {n} waiting ")) + usize::from(app.nerd_font),
         };
         let flash = app.flash().map_or(0, |m| width(m) + 2);
         let room = room.saturating_sub(waiting + flash);
@@ -432,6 +538,183 @@ mod tests {
             Prefix::default(),
             false,
         )
+    }
+
+    /// Each span's text, foreground and background.
+    fn styles(spans: &[Span]) -> Vec<(String, Option<Color>, Option<Color>)> {
+        spans
+            .iter()
+            .map(|s| (s.content.to_string(), s.style.fg, s.style.bg))
+            .collect()
+    }
+
+    fn part(text: &str, fg: Option<Color>, bg: Color) -> (String, Option<Color>, Option<Color>) {
+        (text.to_owned(), fg, Some(bg))
+    }
+
+    #[test]
+    fn segments_of_one_are_padded_and_capped() {
+        let theme = Theme::default();
+        let run = || vec![(vec![Span::raw("a")], Color::Red)];
+        let body = [
+            part(" ", None, Color::Red),
+            part("a", None, Color::Red),
+            part(" ", None, Color::Red),
+        ];
+
+        let left = segments(run(), Side::Left, Color::Black, &theme);
+        assert_eq!(styles(&left[..3]), body);
+        assert_eq!(
+            styles(&left[3..]),
+            [part(RIGHT, Some(Color::Red), Color::Black)]
+        );
+
+        let right = segments(run(), Side::Right, Color::Black, &theme);
+        assert_eq!(
+            styles(&right[..1]),
+            [part(LEFT, Some(Color::Red), Color::Black)]
+        );
+        assert_eq!(styles(&right[1..]), body);
+    }
+
+    #[test]
+    fn segments_of_two_meet_in_an_arrow() {
+        let theme = Theme::default();
+        let run = || {
+            vec![
+                (vec![Span::raw("a")], Color::Red),
+                (vec![Span::raw("b")], Color::Blue),
+            ]
+        };
+        let left = segments(run(), Side::Left, Color::Black, &theme);
+        assert_eq!(
+            styles(&left[3..4]),
+            [part(RIGHT, Some(Color::Red), Color::Blue)]
+        );
+        assert_eq!(
+            styles(&left[7..]),
+            [part(RIGHT, Some(Color::Blue), Color::Black)]
+        );
+        // Pointing left, the arrow takes the color of the segment it opens.
+        let right = segments(run(), Side::Right, Color::Black, &theme);
+        assert_eq!(
+            styles(&right[4..5]),
+            [part(LEFT, Some(Color::Blue), Color::Red)]
+        );
+    }
+
+    #[test]
+    fn segments_of_equal_color_meet_in_a_thin_arrow() {
+        let theme = Theme::default();
+        for (side, at, glyph) in [(Side::Left, 3, THIN_RIGHT), (Side::Right, 4, THIN_LEFT)] {
+            let run = vec![
+                (vec![Span::raw("a")], Color::Red),
+                (vec![Span::raw("b")], Color::Red),
+            ];
+            let spans = segments(run, side, Color::Black, &theme);
+            assert_eq!(
+                styles(&spans[at..=at]),
+                [part(glyph, Some(theme.muted), Color::Red)]
+            );
+        }
+    }
+
+    #[test]
+    fn segments_of_nothing_are_empty() {
+        let theme = Theme::default();
+        for side in [Side::Left, Side::Right] {
+            assert!(segments(Vec::new(), side, Color::Black, &theme).is_empty());
+        }
+    }
+
+    #[test]
+    fn segments_arrows_take_one_column() {
+        for glyph in [RIGHT, LEFT, THIN_RIGHT, THIN_LEFT] {
+            assert_eq!(Span::raw(glyph).width(), 1);
+        }
+    }
+
+    fn powerline(mut a: App) -> App {
+        a.nerd_font = true;
+        a
+    }
+
+    #[test]
+    fn powerline_badge_ends_in_an_arrow() {
+        let mut a = powerline(on_branch());
+        a.mode = Mode::Prefix;
+        let line = status(&a, 80);
+        assert!(
+            line.starts_with(" PREFIX \u{e0b0} press a key  esc cancel "),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn powerline_context_is_a_segment() {
+        let mut a = powerline(on_branch());
+        let line = status(&a, 80);
+        assert!(
+            line.starts_with(" NORMAL \u{e0b0} main  ⎇ octo/x \u{e0b0} "),
+            "{line}"
+        );
+
+        // The branch is cut so that the arrow still fits.
+        a.panes[0].info.branch = Some("octo/feature-long-end".into());
+        let line = status(&a, 24);
+        assert!(line.contains("⎇ …"), "{line}");
+        assert!(line.ends_with("end \u{e0b0}"), "{line}");
+
+        // Nothing to say: no empty segment.
+        a.panes[0].info.branch = None;
+        a.on_server(ServerMsg::WorkspaceAdded(ws(2, "two")));
+        let line = status(&a, 80);
+        assert_eq!(line.matches(RIGHT).count(), 1, "{line}");
+    }
+
+    #[test]
+    fn powerline_flash_stays_plain() {
+        let mut a = powerline(on_branch());
+        a.on_server(ServerMsg::Error {
+            message: "boom".into(),
+        });
+        let line = status(&a, 80);
+        assert!(line.starts_with(" NORMAL \u{e0b0}  boom "), "{line}");
+        assert_eq!(line.matches(RIGHT).count(), 1, "{line}");
+    }
+
+    #[test]
+    fn powerline_counts_are_segments() {
+        let mut a = powerline(busy_app());
+        let line = status(&a, 120);
+        assert!(
+            line.ends_with(
+                " Ctrl-B menu \u{e0b2} ⠋ 1 working  ○ 1 idle  ✓ 1 exited \u{e0b2} 2 waiting  "
+            ),
+            "{line}"
+        );
+        a.mode = Mode::Prefix;
+        let line = status(&a, 120);
+        assert!(!line.contains("menu"), "{line}");
+        assert!(line.ends_with("✓ 1 exited \u{e0b2} 2 waiting  "), "{line}");
+    }
+
+    #[test]
+    fn powerline_right_side_shrinks_and_never_overlaps() {
+        let a = powerline(busy_app());
+        let left = " NORMAL \u{e0b0} main  ⎇ octo/x \u{e0b0}";
+        for width in 30..=120 {
+            let line = status(&a, width);
+            let right = line.strip_prefix(left);
+            let right = right.unwrap_or_else(|| panic!("{width}: {line:?}"));
+            assert!(
+                right.trim().is_empty() || right.ends_with("\u{e0b2} 2 waiting  "),
+                "{width}: {line:?}"
+            );
+        }
+        // Waiting is the last count to go, and its arrow counts.
+        assert_eq!(right_side(&a, 12).to_string(), "\u{e0b2} 2 waiting ");
+        assert_eq!(right_side(&a, 11).to_string(), "");
     }
 
     #[test]

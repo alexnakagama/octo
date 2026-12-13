@@ -233,6 +233,7 @@ theme = "tokyo-night"         # default, octo, catppuccin-mocha,
                               # catppuccin-latte, tokyo-night or gruvbox-dark
 sidebar_order = "attention"   # or "created"
 mouse = true
+nerd_font = false             # powerline status line; needs a Nerd Font
 agent_hooks = true            # inject Claude Code hooks
 notify_cmd = "notify-send"    # used while detached; "off" disables it
 

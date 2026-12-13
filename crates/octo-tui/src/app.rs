@@ -654,6 +654,8 @@ pub struct App {
     pub selection: Option<Selection>,
     /// Mouse capture is on for the whole session.
     pub mouse: bool,
+    /// The terminal has a Nerd Font, so the status line can use its arrows.
+    pub nerd_font: bool,
     /// The colors in use, not counting a preview; draw with [`App::theme`].
     pub saved_theme: Theme,
 }
@@ -715,6 +717,7 @@ impl App {
             selection: None,
             search: None,
             mouse,
+            nerd_font: false,
             saved_theme: Theme::default(),
         };
         if empty {

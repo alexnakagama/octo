@@ -417,6 +417,7 @@ notify_cmd = "notify-send"  # same values as OCTO_NOTIFY_CMD
 agent_hooks = true          # false is the same as OCTO_AGENT_HOOKS=off
 sidebar_order = "created"   # "created" (default): flat list; or "attention": grouped by state
 theme = "tokyo-night"       # colors of octo's UI (default: "default")
+nerd_font = false           # powerline status line; needs a Nerd Font
 overlap_ignore = ["Cargo.lock", "dist/"]  # replaces the default list; [] ignores nothing
 
 [[profile]]

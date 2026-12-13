@@ -18,6 +18,8 @@ pub struct Config {
     pub agent_hooks: Option<bool>,
     /// Capture the mouse for the whole session (default on).
     pub mouse: bool,
+    /// Draw the status line with Nerd Font arrows (default off).
+    pub nerd_font: bool,
     /// How the sidebar orders agents (default grouped by state).
     pub sidebar_order: SidebarOrder,
     /// Colors of the UI chrome.
@@ -35,6 +37,7 @@ impl Default for Config {
             notify_cmd: None,
             agent_hooks: None,
             mouse: true,
+            nerd_font: false,
             sidebar_order: SidebarOrder::default(),
             theme: Theme::default(),
             profiles: Vec::new(),
@@ -56,6 +59,7 @@ struct RawConfig {
     notify_cmd: Option<String>,
     agent_hooks: Option<bool>,
     mouse: Option<bool>,
+    nerd_font: Option<bool>,
     sidebar_order: Option<String>,
     theme: Option<String>,
     overlap_ignore: Option<Vec<String>>,
@@ -225,6 +229,7 @@ fn parse(text: &str) -> Result<Config> {
         notify_cmd: raw.notify_cmd,
         agent_hooks: raw.agent_hooks,
         mouse: raw.mouse.unwrap_or(true),
+        nerd_font: raw.nerd_font.unwrap_or(false),
         sidebar_order,
         theme,
         profiles,
@@ -247,6 +252,7 @@ mod tests {
         assert_eq!(config.notify_cmd, None);
         assert_eq!(config.agent_hooks, None);
         assert!(config.mouse);
+        assert!(!config.nerd_font);
         assert!(config.profiles.is_empty());
     }
 
@@ -258,6 +264,7 @@ mod tests {
             notify_cmd = "notify-send"
             agent_hooks = false
             mouse = false
+            nerd_font = true
             layout = "zoomed"
             max_tiles = 6
 
@@ -278,6 +285,7 @@ mod tests {
         assert_eq!(config.notify_cmd.as_deref(), Some("notify-send"));
         assert_eq!(config.agent_hooks, Some(false));
         assert!(!config.mouse);
+        assert!(config.nerd_font);
         let [claude, aider] = config.profiles.as_slice() else {
             panic!("{:?}", config.profiles);
         };
