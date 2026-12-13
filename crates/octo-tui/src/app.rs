@@ -269,7 +269,7 @@ impl Pending {
 }
 
 /// An answer being given to an agent from its overview card. The text of a
-/// [`ReplyKind::Text`] one is in [`App::input`].
+/// [`ReplyKind::Text`] or [`ReplyKind::Queue`] one is in [`App::input`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
     pub pane: PaneId,
@@ -285,6 +285,8 @@ pub enum ReplyKind {
     Text,
     /// Keys answering a permission prompt.
     Keys,
+    /// A line of text the daemon holds until the agent's turn ends.
+    Queue,
 }
 
 /// Why a review can't be typed into this pane now.
@@ -1677,7 +1679,9 @@ impl App {
             .activity
             .as_ref()
             .is_some_and(|a| a.kind == ActivityKind::Permission);
-        let kind = if asking {
+        let kind = if info.state == AgentState::Working {
+            ReplyKind::Queue
+        } else if asking {
             ReplyKind::Keys
         } else {
             ReplyKind::Text
@@ -1686,8 +1690,6 @@ impl App {
             Some("it is a shell")
         } else if info.state.is_exited() {
             Some("the agent has exited")
-        } else if info.state == AgentState::Working {
-            Some("the agent is working")
         } else if kind == ReplyKind::Keys && self.overview_cols == 0 {
             Some("the list doesn't show the prompt")
         } else {
@@ -1697,6 +1699,13 @@ impl App {
             self.set_flash(format!("can't reply: {why}"));
             return;
         }
+        self.start_reply(id, kind);
+    }
+
+    fn start_reply(&mut self, id: PaneId, kind: ReplyKind) {
+        let Some(info) = self.panes.iter().map(|p| &p.info).find(|i| i.id == id) else {
+            return;
+        };
         self.reply = Some(Reply {
             pane: id,
             kind,
@@ -1704,6 +1713,29 @@ impl App {
             activity: info.activity.clone(),
         });
         self.input.clear();
+    }
+
+    /// Opens the box queueing a prompt for pane `id`, on its overview card.
+    fn open_queue(&mut self, id: PaneId) {
+        let Some(info) = self.panes.iter().map(|p| &p.info).find(|i| i.id == id) else {
+            return;
+        };
+        let refusal = if is_shell(info) {
+            Some("it is a shell")
+        } else if info.state.is_exited() {
+            Some("the agent has exited")
+        } else {
+            None
+        };
+        if let Some(why) = refusal {
+            self.set_flash(format!("can't queue: {why}"));
+            return;
+        }
+        let selected = self.overview_order().iter().position(|&p| p == id);
+        self.mode = Mode::Overview {
+            selected: selected.unwrap_or(0),
+        };
+        self.start_reply(id, ReplyKind::Queue);
     }
 
     fn close_reply(&mut self) {
@@ -1721,10 +1753,11 @@ impl App {
         match (kind, key.code) {
             (_, KeyCode::Esc) => self.close_reply(),
             (ReplyKind::Text, KeyCode::Enter) => return self.send_reply_text(),
-            (ReplyKind::Text, KeyCode::Backspace) => {
+            (ReplyKind::Queue, KeyCode::Enter) => return self.send_reply_queue(),
+            (ReplyKind::Text | ReplyKind::Queue, KeyCode::Backspace) => {
                 self.input.pop();
             }
-            (ReplyKind::Text, KeyCode::Char(c)) if plain => self.input.push(c),
+            (ReplyKind::Text | ReplyKind::Queue, KeyCode::Char(c)) if plain => self.input.push(c),
             (ReplyKind::Keys, KeyCode::Char(c @ ('1' | '2' | '3'))) if plain => {
                 return self.send_reply_key(c as u8);
             }
@@ -1763,6 +1796,29 @@ impl App {
         };
         self.reply_sent(pane);
         vec![paste]
+    }
+
+    /// Hands the typed prompt to the daemon's queue. The state may have moved
+    /// on since the box opened: the daemon decides when to deliver.
+    fn send_reply_queue(&mut self) -> Vec<Action> {
+        if self.input.trim().is_empty() {
+            return Vec::new();
+        }
+        let Some(pane) = self.reply.as_ref().map(|r| r.pane) else {
+            return Vec::new();
+        };
+        let Some(info) = self.panes.iter().map(|p| &p.info).find(|i| i.id == pane) else {
+            return Vec::new();
+        };
+        if info.state.is_exited() {
+            self.set_flash("can't queue: the agent has exited");
+            return Vec::new();
+        }
+        let flash = format!("queued for {}", info.name);
+        let text = std::mem::take(&mut self.input);
+        self.close_reply();
+        self.set_flash(flash);
+        vec![Action::Send(ClientMsg::Queue { pane, text })]
     }
 
     /// Answers a permission prompt with one key, unless what was on screen when
@@ -1959,7 +2015,11 @@ impl App {
         let review = self
             .focused_entry()
             .is_some_and(|e| e.info.branch.is_some());
+        let queued = self
+            .focused_entry()
+            .is_some_and(|e| !e.info.queued.is_empty());
         let commands = Command::all(review)
+            .filter(|&c| queued || c != Command::ClearQueue)
             .filter_map(|c| {
                 let score = palette::score(query, &[c.title()])?;
                 Some((score, PaletteRow::Command(c)))
@@ -2162,7 +2222,8 @@ impl App {
         }
         let replying = self.reply.as_ref().map(|r| r.kind);
         let palette = matches!(self.mode, Mode::Palette { .. });
-        if palette || matches!(self.mode, Mode::Prompt(_)) || replying == Some(ReplyKind::Text) {
+        let typing = matches!(replying, Some(ReplyKind::Text | ReplyKind::Queue));
+        if palette || matches!(self.mode, Mode::Prompt(_)) || typing {
             // The box is one line, and pasting must not submit it.
             let text = text.replace("\r\n", "\n").replace(['\r', '\n'], " ");
             self.input.extend(text.chars().filter(|c| !c.is_control()));
@@ -3305,6 +3366,21 @@ impl App {
             Command::PrevWorkspace => self.workspace_offset(-1),
             Command::NextWorkspace => self.workspace_offset(1),
             Command::OldestWaiting => self.focus_next_waiting(),
+            Command::QueuePrompt => {
+                if let Some(pane) = self.focused {
+                    self.open_queue(pane);
+                }
+            }
+            Command::ClearQueue => {
+                if let Some(entry) = self.focused_entry() {
+                    let pane = entry.info.id;
+                    if entry.info.queued.is_empty() {
+                        self.set_flash("nothing is queued");
+                    } else {
+                        return vec![Action::Send(ClientMsg::ClearQueue { pane })];
+                    }
+                }
+            }
             Command::Overview => {
                 let selected = self
                     .focused
@@ -3525,6 +3601,7 @@ mod tests {
             activity: None,
             todos: None,
             subagents: Vec::new(),
+            queued: Vec::new(),
         }
     }
 
@@ -4892,12 +4969,66 @@ mod tests {
     }
 
     #[test]
+    fn reply_to_a_working_agent_is_queued() {
+        let mut a = replying(AgentState::Working, None);
+        assert_eq!(reply_kind(&a), Some(ReplyKind::Queue));
+        assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+        type_text(&mut a, "go");
+        a.on_paste(" on\n".into());
+        // The turn ending meanwhile doesn't hold it back.
+        a.panes[0].info.state_since += 1;
+        let actions = a.on_key(press(KeyCode::Enter));
+        let queue = ClientMsg::Queue {
+            pane: PaneId(1),
+            text: "go on ".into(),
+        };
+        assert_eq!(actions, vec![Action::Send(queue)]);
+        assert_eq!(a.reply, None);
+        assert_eq!(a.flash(), Some("queued for p1"));
+    }
+
+    #[test]
+    fn reply_box_and_clearing_come_from_the_queue_commands() {
+        let mut i = info(1, AgentState::Idle);
+        i.command = vec!["claude".into()];
+        let mut a = app(vec![i]);
+        let offered = |a: &App| {
+            a.palette_lines()
+                .contains(&PaletteLine::Row(PaletteRow::Command(Command::ClearQueue)))
+        };
+        assert!(!offered(&a));
+        a.on_key(prefix());
+        assert!(a.on_key(press(KeyCode::Char('E'))).is_empty());
+        assert_eq!(a.flash(), Some("nothing is queued"));
+
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('e')));
+        assert_eq!(a.mode, Mode::Overview { selected: 0 });
+        assert_eq!(reply_kind(&a), Some(ReplyKind::Queue));
+        a.on_key(press(KeyCode::Esc));
+        a.on_key(press(KeyCode::Esc));
+
+        a.panes[0].info.queued = vec!["next".into()];
+        assert!(offered(&a));
+        a.on_key(prefix());
+        let clear = ClientMsg::ClearQueue { pane: PaneId(1) };
+        assert_eq!(
+            a.on_key(press(KeyCode::Char('E'))),
+            vec![Action::Send(clear)]
+        );
+
+        a.panes[0].info.command = vec!["/bin/zsh".into()];
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('e')));
+        assert_eq!(a.reply, None);
+        assert_eq!(a.flash(), Some("can't queue: it is a shell"));
+    }
+
+    #[test]
     fn reply_is_refused_where_it_cannot_be_given() {
-        for state in [AgentState::Working, AgentState::Exited { code: Some(0) }] {
-            let a = replying(state, None);
-            assert_eq!(a.reply, None);
-            assert!(a.flash().is_some_and(|f| f.starts_with("can't reply")));
-        }
+        let a = replying(AgentState::Exited { code: Some(0) }, None);
+        assert_eq!(a.reply, None);
+        assert!(a.flash().is_some_and(|f| f.starts_with("can't reply")));
         let mut a = replying(AgentState::Waiting, Some(ActivityKind::Permission));
         a.on_key(press(KeyCode::Esc));
         a.overview_cols = 0;

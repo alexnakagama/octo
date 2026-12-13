@@ -207,6 +207,7 @@ octo                                  # open the UI (starts the daemon)
 octo new claude -p "fix the failing test" --worktree --name fix
 octo ls                               # every agent, its state and what it's doing
 octo send fix "also update the docs"  # type into a pane
+octo send --queue fix "then commit"   # send it when the agent's turn ends
 octo wait fix --change --timeout 10m  # block until it needs you or goes idle
 octo capture fix --lines 40           # the last 40 lines of its screen
 octo diff fix                         # the worktree's changes

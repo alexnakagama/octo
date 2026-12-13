@@ -533,6 +533,7 @@ mod tests {
             activity: None,
             todos: None,
             subagents: Vec::new(),
+            queued: Vec::new(),
         }
     }
 

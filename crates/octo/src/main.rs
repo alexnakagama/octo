@@ -92,6 +92,9 @@ enum Cmd {
         /// Don't press Enter after the text.
         #[arg(long)]
         no_enter: bool,
+        /// Hold the text and send it when the agent's turn ends.
+        #[arg(long, conflicts_with = "no_enter")]
+        queue: bool,
     },
     /// Give a pane a new name.
     Rename {
@@ -256,7 +259,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             pane,
             text,
             no_enter,
+            queue: false,
         } => send(&socket, &pane, &text, !no_enter).await,
+        Cmd::Send { pane, text, .. } => queue(&socket, &pane, text).await,
         Cmd::Rename { pane, name } => rename(&socket, &pane, name).await,
         Cmd::Hook { event, .. } => {
             hook::run(&event).await;
@@ -712,6 +717,16 @@ async fn send(socket: &Path, target: &str, text: &str, enter: bool) -> Result<()
     Ok(())
 }
 
+/// Queues `text` for a pane; the daemon sends it when the turn ends.
+async fn queue(socket: &Path, target: &str, text: String) -> Result<()> {
+    let (mut conn, welcome) = match connect(socket, ClientKind::Control).await {
+        Err(ClientError::NotRunning) => bail!("no server running"),
+        other => other?,
+    };
+    let pane = find_pane(&welcome.panes, target)?;
+    expect_ok(conn.request(&ClientMsg::Queue { pane, text }).await?)
+}
+
 async fn rename(socket: &Path, target: &str, name: String) -> Result<()> {
     let (mut conn, welcome) = match connect(socket, ClientKind::Control).await {
         Err(ClientError::NotRunning) => bail!("no server running"),
@@ -809,6 +824,7 @@ mod tests {
             activity: None,
             todos: None,
             subagents: Vec::new(),
+            queued: Vec::new(),
         }
     }
 

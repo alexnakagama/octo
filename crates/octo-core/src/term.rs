@@ -124,6 +124,11 @@ impl Emulator {
         self.parser.screen().alternate_screen()
     }
 
+    /// Whether the program asked for pasted text to be marked as such.
+    pub fn bracketed_paste(&self) -> bool {
+        self.parser.screen().bracketed_paste()
+    }
+
     /// Escape codes that, fed to a fresh parser, reproduce the scrollback,
     /// the visible screen and input modes.
     pub fn snapshot(&self) -> Vec<u8> {

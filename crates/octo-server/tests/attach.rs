@@ -314,6 +314,73 @@ async fn hook_subagent_updates_attached_clients() {
     ));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_prompt_is_delivered_when_the_turn_ends() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    // Takes bracketed paste and prints what it receives.
+    let pane = spawn_pane(&mut ctl, "stty -echo; printf '\\033[?2004hready'; cat -v").await;
+    capture_until(&mut ctl, pane, "ready").await;
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+    hook(&mut ctl, pane, HookEvent::Working).await;
+
+    let queue = |pane, text: &str| ClientMsg::Queue {
+        pane,
+        text: text.into(),
+    };
+    for (msg, expected) in [
+        (queue(pane, "dropped"), 1),
+        (ClientMsg::ClearQueue { pane }, 0),
+        (queue(pane, "hello"), 1),
+    ] {
+        assert_eq!(ctl.request(&msg).await.unwrap(), ServerMsg::Ok);
+        recv_until(
+            &mut attach,
+            |m| matches!(m, ServerMsg::PaneUpdated(i) if i.queued.len() == expected),
+        )
+        .await;
+    }
+
+    hook(&mut ctl, pane, HookEvent::Waiting).await;
+    recv_until(
+        &mut attach,
+        |m| matches!(m, ServerMsg::PaneUpdated(i) if i.queued.is_empty()),
+    )
+    .await;
+    // The line is only read once Enter follows the paste.
+    let text = capture_until(&mut ctl, pane, "hello^[[201~").await;
+    assert!(!text.contains("dropped"), "got {text:?}");
+
+    for msg in [
+        queue(PaneId(999), "x"),
+        ClientMsg::ClearQueue { pane: PaneId(999) },
+    ] {
+        assert!(matches!(
+            ctl.request(&msg).await.unwrap(),
+            ServerMsg::Error { .. }
+        ));
+    }
+}
+
+/// Captures the pane until its screen contains `needle`, and returns it.
+async fn capture_until(ctl: &mut Connection, pane: PaneId, needle: &str) -> String {
+    let msg = ClientMsg::Capture {
+        pane,
+        scrollback: false,
+    };
+    let mut text = String::new();
+    for _ in 0..100 {
+        if let ServerMsg::Captured { text: t, .. } = ctl.request(&msg).await.unwrap() {
+            text = t;
+        }
+        if text.contains(needle) {
+            return text;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never saw {needle:?}; got {text:?}");
+}
+
 /// A notifier that appends the pane name to the returned file.
 fn recording_notifier() -> (tempfile::TempDir, PathBuf, Notifier) {
     let dir = tempfile::tempdir().unwrap();

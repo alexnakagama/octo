@@ -47,7 +47,7 @@ const OTHER: &[(&str, &[(&str, &str)])] = &[
         &[
             ("hjkl ←↓↑→", "move"),
             ("enter", "open"),
-            ("r", "reply"),
+            ("r", "reply/queue"),
             ("1/2/3", "answer a prompt"),
             ("d", "deny a prompt"),
             ("q/o/esc", "close"),

@@ -1207,9 +1207,14 @@ fn shared_files(info: &PaneInfo) -> HashSet<&str> {
         .collect()
 }
 
+/// `✉N`, or nothing when no prompt is queued.
+fn queue_badge(info: &PaneInfo) -> Option<String> {
+    (!info.queued.is_empty()).then(|| format!("✉{}", info.queued.len()))
+}
+
 /// The marks of an agent's work that fit in `room` columns, and the columns they
-/// take: the change stats win, then the count of sub-agents (unless their `tree`
-/// is shown), then how it stands against its base, then the files it shares
+/// take: the change stats win, then the queued prompts, then the count of
+/// sub-agents (unless their `tree` is shown), then how it stands against its base, then the files it shares
 /// with other agents, then the pull request.
 fn sidebar_badges(
     app: &App,
@@ -1226,6 +1231,11 @@ fn sidebar_badges(
         .filter(|(a, r)| a.chars().count() + r.chars().count() <= left)
         .unwrap_or_default();
     left -= added.chars().count() + removed.chars().count();
+    let queued = queue_badge(info)
+        .map(|b| format!(" {b}"))
+        .filter(|s| width(s) <= left)
+        .unwrap_or_default();
+    left -= width(&queued);
     let subs = subagents::badge(info.subagents.len())
         .filter(|_| !tree)
         .map(|b| format!(" {b}"))
@@ -1255,6 +1265,7 @@ fn sidebar_badges(
         .unwrap_or_default();
     left -= width(&pr);
     let spans = vec![
+        Span::raw(queued).fg(theme.accent),
         Span::raw(subs).fg(theme.working),
         Span::raw(base).fg(base_color),
         Span::raw(shared).fg(theme.warn),
@@ -1546,6 +1557,13 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
         used += 3 + width(&badge);
         spans.push(Span::raw(" · ").fg(theme.muted));
         spans.push(Span::raw(badge).fg(theme.working));
+    }
+    if let Some(badge) = queue_badge(&entry.info)
+        && used + 3 + width(&badge) <= end
+    {
+        used += 3 + width(&badge);
+        spans.push(Span::raw(" · ").fg(theme.muted));
+        spans.push(Span::raw(badge).fg(theme.accent));
     }
     if let Some(activity) = &entry.info.activity {
         let room = end.saturating_sub(used + 3);
@@ -2032,6 +2050,7 @@ pub fn reply_keys(app: &App) -> Vec<Span<'static>> {
     let theme = app.theme();
     match app.reply.as_ref().map(|r| r.kind) {
         Some(ReplyKind::Text) => hints(&theme, &[("enter", "send"), ("esc", "cancel")]),
+        Some(ReplyKind::Queue) => hints(&theme, &[("enter", "queue"), ("esc", "cancel")]),
         Some(ReplyKind::Keys) => hints(
             &theme,
             &[("1/2/3", "choose"), ("d", "deny"), ("esc", "cancel")],
@@ -2045,12 +2064,24 @@ fn draw_card_reply(f: &mut Frame, app: &App, kind: ReplyKind, area: Rect) {
     let theme = app.theme();
     let [rule, row] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
     let columns = usize::from(area.width);
+    let mut line = "─".repeat(columns);
+    if kind == ReplyKind::Queue
+        && let Some(info) = app
+            .reply
+            .as_ref()
+            .and_then(|r| app.panes.iter().find(|p| p.info.id == r.pane))
+    {
+        let name = display_name(&info.info);
+        let title = truncate(&format!(" queue for {name} "), columns.saturating_sub(1));
+        line = format!("─{title}");
+        line.push_str(&"─".repeat(columns.saturating_sub(width(&line))));
+    }
     f.render_widget(
-        Paragraph::new("─".repeat(columns)).style(Style::default().fg(theme.accent)),
+        Paragraph::new(line).style(Style::default().fg(theme.accent)),
         rule,
     );
     let line = match kind {
-        ReplyKind::Text => {
+        ReplyKind::Text | ReplyKind::Queue => {
             // The prompt mark and the cursor.
             let text = truncate_start(&app.input, columns.saturating_sub(3));
             Line::from(vec![
@@ -2515,7 +2546,11 @@ fn draw_overview(f: &mut Frame, app: &App, selected: usize) {
     if let Some(reply) = &app.reply
         && let Some(entry) = app.panes.iter().find(|p| p.info.id == reply.pane)
     {
-        let title = format!("reply to {}", entry.info.name);
+        let what = match reply.kind {
+            ReplyKind::Queue => "queue for",
+            ReplyKind::Text | ReplyKind::Keys => "reply to",
+        };
+        let title = format!("{what} {}", entry.info.name);
         draw_input_dialog(f, &app.theme(), &title, &app.input, reply_keys(app));
     }
 }
@@ -2550,6 +2585,10 @@ fn draw_overview_list(f: &mut Frame, app: &App, order: &[PaneId], selected: usiz
             );
             let used = lead.chars().count() + icon_width + head.chars().count();
             let mut rest = inner_width.saturating_sub(used);
+            let queued = queue_badge(&p.info).filter(|b| width(b) < rest);
+            if let Some(queued) = &queued {
+                rest -= width(queued) + 1;
+            }
             let badge = subagents::badge(p.info.subagents.len()).filter(|b| width(b) < rest);
             let last = match &p.info.activity {
                 Some(activity) => activity.text.clone(),
@@ -2558,6 +2597,10 @@ fn draw_overview_list(f: &mut Frame, app: &App, order: &[PaneId], selected: usiz
             let mut spans = vec![Span::styled(lead, Style::default().fg(color))];
             spans.extend(icon);
             spans.push(Span::styled(head, Style::default().fg(color)));
+            if let Some(queued) = queued {
+                spans.push(Span::raw(queued).fg(app.theme().accent));
+                spans.push(Span::raw(" "));
+            }
             if let Some(badge) = badge {
                 rest -= width(&badge) + 1;
                 spans.push(Span::raw(badge).fg(app.theme().working));
@@ -2670,7 +2713,11 @@ fn draw_card(f: &mut Frame, app: &App, entry: &PaneEntry, selected: bool, area: 
         block = block.title_bottom(stats.right_aligned());
     }
     let mut text_room = left.saturating_sub(2);
-    // The sub-agent count goes first; the text gets what is left.
+    // The counts go first; the text gets what is left.
+    let queued = queue_badge(info).filter(|b| width(b) <= text_room);
+    if let Some(queued) = &queued {
+        text_room = text_room.saturating_sub(width(queued) + 1);
+    }
     let badge = subagents::badge(info.subagents.len()).filter(|b| width(b) <= text_room);
     if let Some(badge) = &badge {
         text_room = text_room.saturating_sub(width(badge) + 1);
@@ -2691,6 +2738,9 @@ fn draw_card(f: &mut Frame, app: &App, entry: &PaneEntry, selected: bool, area: 
             .map(|p| (truncate_start(p, text_room), theme.muted)),
     };
     let mut foot = Line::default();
+    if let Some(queued) = queued {
+        foot.push_span(Span::raw(format!(" {queued}")).fg(theme.accent));
+    }
     if let Some(badge) = badge {
         foot.push_span(Span::raw(format!(" {badge}")).fg(theme.working));
     }
@@ -2717,12 +2767,24 @@ fn draw_card(f: &mut Frame, app: &App, entry: &PaneEntry, selected: bool, area: 
             Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(inner);
         draw_card_reply(f, app, reply.kind, foot);
         inner = preview;
-    } else if let Some(warning) = overlap_warning(app, info).filter(|_| inner.height >= 4) {
-        let [preview, foot] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
-        let line = Line::from(truncate(&warning, usize::from(foot.width))).fg(theme.warn);
-        f.render_widget(Paragraph::new(line), foot);
-        inner = preview;
+    } else {
+        if let Some(warning) = overlap_warning(app, info).filter(|_| inner.height >= 4) {
+            let [preview, foot] =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+            let line = Line::from(truncate(&warning, usize::from(foot.width))).fg(theme.warn);
+            f.render_widget(Paragraph::new(line), foot);
+            inner = preview;
+        }
+        if let Some(next) = info.queued.first().filter(|_| inner.height >= 4) {
+            let [preview, foot] =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+            let text = format!("✉ {}", printable(&next.replace('\n', " ")));
+            let line = Line::from(truncate(&text, usize::from(foot.width)))
+                .fg(theme.muted)
+                .add_modifier(Modifier::DIM);
+            f.render_widget(Paragraph::new(line), foot);
+            inner = preview;
+        }
     }
     let screen = entry.mirror.live();
     let rows = cards::preview_rows(&screen, inner.height);
@@ -3123,6 +3185,7 @@ mod tests {
                     activity: None,
                     todos: None,
                     subagents: Vec::new(),
+                    queued: Vec::new(),
                 }],
                 profiles: vec!["claude".into()],
             },
@@ -3178,6 +3241,7 @@ mod tests {
                     activity: None,
                     todos: None,
                     subagents: Vec::new(),
+                    queued: Vec::new(),
                 }],
                 profiles: vec!["claude".into()],
             },
@@ -3861,6 +3925,32 @@ mod tests {
         let text = screen(&app, 80, 7);
         assert!(text.contains("reply to claude"), "{text}");
         assert!(text.contains("g▏"), "{text}");
+    }
+
+    #[test]
+    fn view_shows_the_queued_prompts() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        app.panes[0].info.command = vec!["claude".into()];
+        app.panes[0].info.queued = vec!["run the tests".into(), "commit".into()];
+        // The sidebar and the tile header.
+        let text = screen(&app, 100, 24);
+        assert!(text.matches("✉2").count() >= 2, "{text}");
+
+        app.mode = Mode::Overview { selected: 0 };
+        let text = screen(&app, 100, 24);
+        assert!(text.contains("✉2"), "{text}");
+
+        app.overview_cols = 1;
+        let text = screen(&app, 80, 20);
+        assert!(text.contains("✉ run the tests"), "{text}");
+
+        press(&mut app, KeyCode::Char('r'));
+        let text = screen(&app, 80, 20);
+        assert!(text.contains("queue for claude"), "{text}");
+        assert!(text.contains("enter queue  esc cancel"), "{text}");
+        // Too short for a card.
+        let text = screen(&app, 80, 7);
+        assert!(text.contains("queue for claude"), "{text}");
     }
 
     #[test]
@@ -4923,6 +5013,7 @@ mod tests {
                 activity: None,
                 todos: None,
                 subagents: Vec::new(),
+                queued: Vec::new(),
             })
             .collect();
         App::new(

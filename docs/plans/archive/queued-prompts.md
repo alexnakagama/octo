@@ -1,3 +1,4 @@
+Status: done 2026-12-13
 # Queued prompts
 **Goal:** type the next message for an agent while it works; the daemon holds it and
 sends it as soon as the agent's turn ends, so nobody has to watch for that moment.

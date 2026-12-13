@@ -53,7 +53,8 @@ box, and a list if the terminal is too small for cards. Move with the arrows or
 Press `r` to reply to the selected agent. At a permission prompt, `1`/`2`/`3`
 choose and `d` denies, without Enter (not in the list). Otherwise type one line and
 press Enter. `Esc` cancels. After sending, the selection moves to the next waiting
-agent ([ADR 0029](decisions/0029-overview-reply.md)). Agents without hooks never
+agent ([ADR 0029](decisions/0029-overview-reply.md)). On a working agent the line is
+[queued](#initial-prompt-and-octo-send) instead. Agents without hooks never
 report a permission prompt, so check the card before pressing Enter: it could accept
 one.
 
@@ -159,6 +160,15 @@ may run each line on its own.
 `octo send <pane> "<text>"` types text into a running pane and presses Enter
 (`--no-enter` skips it). `<pane>` is a pane id or a name; a name shared by several
 panes is an error. It never starts the daemon.
+
+`octo send --queue <pane> "<text>"` instead holds the text in the daemon and sends it
+when the agent's turn ends (at once if it is already waiting or idle). Queued prompts
+go out one per turn, never while a permission prompt is reported, and only to a program
+that takes bracketed paste; shells are refused. In the TUI, `r` in the overview on a
+working agent or `Ctrl-B e` queues one, and `Ctrl-B E` clears the queue; `✉N` counts
+what is waiting. The queue is lost if the daemon restarts. Agents without hooks don't
+report permission prompts, so a queued prompt could be typed into one
+([ADR 0046](decisions/0046-queued-prompts.md)).
 
 ### Manual setup
 

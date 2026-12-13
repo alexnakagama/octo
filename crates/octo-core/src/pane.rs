@@ -5,14 +5,16 @@
 //! - writer: input queue → PTY. Writes can block when the program isn't
 //!   reading; keeping them on their own thread means callers never block.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use octo_protocol::{PaneId, PaneInfo, Size, TodoItem, TodoProgress, TodoStatus};
+use octo_protocol::{
+    ActivityKind, AgentState, PaneId, PaneInfo, Size, TodoItem, TodoProgress, TodoStatus,
+};
 use portable_pty::{Child, ChildKiller, MasterPty, PtySize};
 use tokio::sync::broadcast;
 
@@ -24,6 +26,10 @@ use crate::worktree::Worktree;
 
 /// Max queued input chunks per pane before input is dropped.
 pub(crate) const INPUT_QUEUE: usize = 1024;
+
+/// Pause between pasting a queued prompt and submitting it, so the program
+/// doesn't take the Enter as part of the paste.
+const ENTER_DELAY: Duration = Duration::from_millis(250);
 
 pub(crate) struct PaneState {
     pub emulator: Emulator,
@@ -44,6 +50,14 @@ pub(crate) struct PaneState {
     pub changed_files: Arc<BTreeSet<String>>,
     /// The agent's todo list; `info.todos` is its summary.
     pub todos: Vec<TodoItem>,
+    /// Prompts waiting for the agent's turn to end, oldest first;
+    /// `info.queued` mirrors it.
+    pub queue: VecDeque<String>,
+    /// When to submit the prompt that was just pasted.
+    pub enter_at: Option<Instant>,
+    /// Set after a delivery until the agent is seen working, so that each
+    /// turn takes one prompt.
+    pub awaiting_turn: bool,
 }
 
 /// Summary of a todo list; `None` if it is empty.
@@ -83,7 +97,49 @@ impl PaneState {
         self.info.state = state;
         self.info.state_since = octo_protocol::now_ms();
         self.info.activity = None;
+        if state == AgentState::Working {
+            self.awaiting_turn = false;
+        }
         Some(self.info.clone())
+    }
+
+    /// Moves the queue along. Returns the bytes to write to the PTY, if any,
+    /// and whether `info` changed.
+    pub fn deliver(&mut self, now: Instant) -> (Option<Vec<u8>>, bool) {
+        if matches!(self.info.state, AgentState::Exited { .. }) {
+            self.enter_at = None;
+            let dropped = !self.queue.is_empty();
+            self.queue.clear();
+            self.info.queued.clear();
+            return (None, dropped);
+        }
+        if let Some(at) = self.enter_at {
+            if at > now {
+                return (None, false);
+            }
+            self.enter_at = None;
+            return (Some(b"\r".to_vec()), false);
+        }
+        let turn_over = matches!(self.info.state, AgentState::Waiting | AgentState::Idle);
+        let permission = self
+            .info
+            .activity
+            .as_ref()
+            .is_some_and(|a| a.kind == ActivityKind::Permission);
+        // Without bracketed paste each line would be submitted on its own.
+        if !turn_over || permission || self.awaiting_turn || !self.emulator.bracketed_paste() {
+            return (None, false);
+        }
+        let Some(text) = self.queue.pop_front() else {
+            return (None, false);
+        };
+        self.info.queued = self.queue.iter().cloned().collect();
+        self.enter_at = Some(now + ENTER_DELAY);
+        self.awaiting_turn = true;
+        self.tracker.on_input(now);
+        // An escape in the text could end the paste early.
+        let paste = format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""));
+        (Some(paste.into_bytes()), true)
     }
 }
 
@@ -249,7 +305,12 @@ fn read_loop(
     tracing::info!(pane = %pane.id, ?code, "process exited");
     let mut st = lock(&pane.state);
     st.tracker.on_exit(code);
-    let mut changed = st.refresh(Instant::now());
+    let now = Instant::now();
+    let mut changed = st.refresh(now);
+    // Drops the queue: nothing is left to deliver it to.
+    if st.deliver(now).1 {
+        changed = Some(st.info.clone());
+    }
     st.todos.clear();
     if st.info.todos.take().is_some() || !st.info.subagents.is_empty() {
         st.info.subagents.clear();
@@ -260,5 +321,122 @@ fn read_loop(
         && !pane.closed.load(Ordering::SeqCst)
     {
         let _ = events.send(EngineEvent::PaneUpdated(info));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use octo_protocol::{Activity, HookEvent, WorkspaceId};
+
+    use super::*;
+    use crate::agent::Heuristics;
+
+    /// An agent waiting at a prompt that accepts bracketed paste.
+    fn waiting(prompts: &[&str]) -> (PaneState, Instant) {
+        let now = Instant::now();
+        let info = PaneInfo {
+            id: PaneId(1),
+            workspace: WorkspaceId(1),
+            name: "a".into(),
+            profile: "claude".into(),
+            command: Vec::new(),
+            cwd: None,
+            state: AgentState::Starting,
+            title: None,
+            branch: None,
+            changes: None,
+            base: None,
+            overlaps: Vec::new(),
+            pr: None,
+            pr_status: None,
+            restored: false,
+            state_since: 0,
+            activity: None,
+            todos: None,
+            subagents: Vec::new(),
+            queued: prompts.iter().map(|p| (*p).into()).collect(),
+        };
+        let mut st = PaneState {
+            emulator: Emulator::new(Size::DEFAULT),
+            seq: 0,
+            tracker: AgentTracker::new(Heuristics::default()),
+            queue: info.queued.iter().cloned().collect(),
+            info,
+            pr_generation: 0,
+            profile: "claude".into(),
+            requested_command: Vec::new(),
+            agent_session: None,
+            changed_files: Arc::default(),
+            todos: Vec::new(),
+            enter_at: None,
+            awaiting_turn: false,
+        };
+        st.emulator.process(b"\x1b[?2004h");
+        hook(&mut st, HookEvent::Waiting, now);
+        (st, now)
+    }
+
+    fn hook(st: &mut PaneState, event: HookEvent, now: Instant) {
+        st.tracker.on_hook(event);
+        st.refresh(now);
+    }
+
+    fn paste(text: &str) -> Option<Vec<u8>> {
+        Some(format!("\x1b[200~{text}\x1b[201~").into_bytes())
+    }
+
+    #[test]
+    fn pastes_then_submits_after_a_delay() {
+        let (mut st, now) = waiting(&["one\ntwo"]);
+        assert_eq!(st.deliver(now), (paste("one\ntwo"), true));
+        assert!(st.info.queued.is_empty());
+        assert_eq!(st.deliver(now), (None, false));
+        // The delay holds even if the agent's state moves in between.
+        hook(&mut st, HookEvent::Working, now);
+        assert_eq!(st.deliver(now + ENTER_DELAY), (Some(b"\r".to_vec()), false));
+        assert_eq!(st.deliver(now + ENTER_DELAY), (None, false));
+    }
+
+    #[test]
+    fn each_turn_takes_one_prompt() {
+        let (mut st, now) = waiting(&["one", "two"]);
+        assert_eq!(st.deliver(now), (paste("one"), true));
+        let later = now + ENTER_DELAY;
+        st.refresh(later);
+        assert!(st.deliver(later).0.is_some());
+        assert_eq!(st.deliver(later), (None, false));
+        hook(&mut st, HookEvent::Working, later);
+        assert_eq!(st.deliver(later), (None, false));
+        hook(&mut st, HookEvent::Waiting, later);
+        assert_eq!(st.deliver(later), (paste("two"), true));
+    }
+
+    #[test]
+    fn holds_at_a_permission_prompt_and_without_bracketed_paste() {
+        let (mut st, now) = waiting(&["one"]);
+        st.info.activity = Some(Activity {
+            kind: ActivityKind::Permission,
+            text: "needs permission".into(),
+        });
+        assert_eq!(st.deliver(now), (None, false));
+        st.info.activity = None;
+        st.emulator.process(b"\x1b[?2004l");
+        assert_eq!(st.deliver(now), (None, false));
+        assert_eq!(st.info.queued, ["one"]);
+    }
+
+    #[test]
+    fn escapes_cannot_end_the_paste() {
+        let (mut st, now) = waiting(&["a\x1b[201~b"]);
+        assert_eq!(st.deliver(now).0, paste("a[201~b"));
+    }
+
+    #[test]
+    fn exit_drops_the_queue() {
+        let (mut st, now) = waiting(&["one"]);
+        st.tracker.on_exit(Some(0));
+        st.refresh(now);
+        assert_eq!(st.deliver(now), (None, true));
+        assert!(st.queue.is_empty() && st.info.queued.is_empty());
     }
 }

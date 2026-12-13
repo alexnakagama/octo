@@ -384,6 +384,8 @@ pub struct PaneInfo {
     pub todos: Option<TodoProgress>,
     /// Sub-agents running now, oldest first.
     pub subagents: Vec<Subagent>,
+    /// Prompts waiting for the agent's turn to end, next one first.
+    pub queued: Vec<String>,
 }
 
 impl PaneInfo {
@@ -503,6 +505,15 @@ pub enum ClientMsg {
         subagent: Option<SubagentOp>,
     },
     ListPanes,
+    /// Hold `text` and send it to the pane's agent once its turn ends.
+    Queue {
+        pane: PaneId,
+        text: String,
+    },
+    /// Drop the pane's queued prompts.
+    ClearQueue {
+        pane: PaneId,
+    },
     /// Ask for the changes in a pane's worktree.
     Diff {
         pane: PaneId,
@@ -735,6 +746,7 @@ mod tests {
             activity: None,
             todos: None,
             subagents: Vec::new(),
+            queued: Vec::new(),
         };
         assert!(!pane.needs_attention());
         pane.pr_status = Some(status(PrChecks::Failing, false));

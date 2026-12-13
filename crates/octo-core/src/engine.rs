@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use octo_protocol::{
-    Activity, AgentState, BaseStatus, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId, PaneInfo,
-    PaneSize, PrFeedback, PrState, PullRequest, Size, SpawnRequest, Subagent, SubagentOp, TodoItem,
-    TodoOp, WorkspaceId, WorkspaceInfo,
+    Activity, ActivityKind, AgentState, BaseStatus, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId,
+    PaneInfo, PaneSize, PrFeedback, PrState, PullRequest, Size, SpawnRequest, Subagent, SubagentOp,
+    TodoItem, TodoOp, WorkspaceId, WorkspaceInfo,
 };
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::broadcast;
@@ -113,6 +113,8 @@ pub enum CoreError {
     NoSuchFolder(String),
     #[error("a pane name cannot be empty")]
     EmptyName,
+    #[error("cannot queue a prompt: {0}")]
+    Queue(&'static str),
     #[error("cannot close the last workspace")]
     LastWorkspace,
     #[error("worktree error: {0}")]
@@ -124,6 +126,16 @@ pub enum CoreError {
     Pty(String),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Writes what the pane's prompt queue has due. Returns whether `info`
+/// changed. Takes the locked state so delivery can't race a hook.
+fn deliver(pane: &Pane, st: &mut PaneState, now: Instant) -> bool {
+    let (bytes, changed) = st.deliver(now);
+    if let Some(bytes) = bytes {
+        pane.send_input(bytes);
+    }
+    changed
 }
 
 /// The session engine. Cheap to clone; all clones share state.
@@ -644,6 +656,7 @@ impl Engine {
             activity: None,
             todos: None,
             subagents: Vec::new(),
+            queued: Vec::new(),
         };
         let state = PaneState {
             emulator: Emulator::new(size),
@@ -662,6 +675,9 @@ impl Engine {
             agent_session: restoring.and_then(|saved| saved.agent_session.clone()),
             changed_files: Arc::default(),
             todos: Vec::new(),
+            queue: Default::default(),
+            enter_at: None,
+            awaiting_turn: false,
         };
 
         // Register and announce before the reader starts, so PaneAdded
@@ -692,6 +708,16 @@ impl Engine {
         pane.send_input(data);
         let now = Instant::now();
         let mut st = lock(&pane.state);
+        // The key that answers a permission prompt hides it from us; don't
+        // let the queue type into what may still be on screen.
+        if st
+            .info
+            .activity
+            .as_ref()
+            .is_some_and(|a| a.kind == ActivityKind::Permission)
+        {
+            st.awaiting_turn = true;
+        }
         st.tracker.on_input(now);
         let changed = st.refresh(now);
         drop(st);
@@ -1133,10 +1159,53 @@ impl Engine {
             st.info.activity = activity;
             changed = Some(st.info.clone());
         }
+        if deliver(&pane, &mut st, Instant::now()) {
+            changed = Some(st.info.clone());
+        }
         drop(st);
         if let Some(info) = changed {
             let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
         }
+        Ok(())
+    }
+
+    /// Holds `text` until the agent's turn ends, then submits it. An agent
+    /// that is already waiting for input gets it at once.
+    pub fn queue(&self, pane: PaneId, text: String) -> Result<(), CoreError> {
+        let pane = self.pane(pane)?;
+        if text.trim().is_empty() {
+            return Err(CoreError::Queue("it is empty"));
+        }
+        let mut st = lock(&pane.state);
+        if st.tracker.is_shell() {
+            return Err(CoreError::Queue("a shell has no turns"));
+        }
+        if matches!(st.info.state, AgentState::Exited { .. }) {
+            return Err(CoreError::Queue("the program has exited"));
+        }
+        st.queue.push_back(text);
+        st.info.queued = st.queue.iter().cloned().collect();
+        deliver(&pane, &mut st, Instant::now());
+        let info = st.info.clone();
+        drop(st);
+        let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
+        Ok(())
+    }
+
+    /// Drops the prompts that haven't been delivered.
+    pub fn clear_queue(&self, pane: PaneId) -> Result<(), CoreError> {
+        let pane = self.pane(pane)?;
+        let mut st = lock(&pane.state);
+        // Also a way out if the last delivery never started a turn.
+        st.awaiting_turn = false;
+        if st.queue.is_empty() {
+            return Ok(());
+        }
+        st.queue.clear();
+        st.info.queued.clear();
+        let info = st.info.clone();
+        drop(st);
+        let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
         Ok(())
     }
 
@@ -1175,7 +1244,12 @@ impl Engine {
     /// Call periodically (e.g. 4×/s).
     pub fn tick(&self, now: Instant) {
         for pane in self.pane_list() {
-            let changed = lock(&pane.state).refresh(now);
+            let mut st = lock(&pane.state);
+            let mut changed = st.refresh(now);
+            if deliver(&pane, &mut st, now) {
+                changed = Some(st.info.clone());
+            }
+            drop(st);
             if let Some(info) = changed {
                 let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
             }
@@ -2083,6 +2157,116 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(EngineEvent::PaneUpdated(_))));
         assert!(rx.try_recv().is_err());
         assert_eq!(session().as_deref(), Some("abc"));
+        engine.shutdown();
+    }
+
+    /// An agent that takes bracketed paste and prints what it receives.
+    fn prompt_reader(engine: &Engine) -> (PaneId, broadcast::Receiver<EngineEvent>) {
+        let mut rx = engine.subscribe();
+        let id = engine
+            .spawn(sh("stty -echo; printf '\\033[?2004hready'; cat -v"))
+            .unwrap();
+        let mut text = String::new();
+        wait_for(&mut rx, |ev| {
+            text.push_str(&output_text(std::slice::from_ref(ev), id));
+            text.contains("ready")
+        });
+        (id, rx)
+    }
+
+    fn queued(engine: &Engine) -> Vec<String> {
+        engine.panes()[0].queued.clone()
+    }
+
+    /// Submits the pasted prompt and waits for the program to read the line.
+    fn submit(engine: &Engine, id: PaneId, rx: &mut broadcast::Receiver<EngineEvent>, text: &str) {
+        engine.tick(Instant::now() + Duration::from_secs(1));
+        let want = format!("{text}^[[201~\r\n");
+        let mut out = String::new();
+        wait_for(rx, |ev| {
+            out.push_str(&output_text(std::slice::from_ref(ev), id));
+            out.contains(&want)
+        });
+    }
+
+    #[test]
+    fn queued_prompts_are_delivered_one_per_turn() {
+        let engine = Engine::new(EngineConfig::default());
+        let (id, mut rx) = prompt_reader(&engine);
+        engine.hook(id, HookEvent::Working, None, None).unwrap();
+        engine.queue(id, "one".into()).unwrap();
+        engine.queue(id, "two".into()).unwrap();
+        engine.tick(Instant::now());
+        assert_eq!(queued(&engine), ["one", "two"]);
+
+        let done = act(ActivityKind::TurnDone, "Turn finished");
+        engine.hook(id, HookEvent::Waiting, None, done).unwrap();
+        assert_eq!(queued(&engine), ["two"]);
+        submit(&engine, id, &mut rx, "one");
+        engine.tick(Instant::now() + Duration::from_secs(2));
+        assert_eq!(queued(&engine), ["two"]);
+
+        engine.hook(id, HookEvent::Working, None, None).unwrap();
+        engine.hook(id, HookEvent::Waiting, None, None).unwrap();
+        assert!(queued(&engine).is_empty());
+        submit(&engine, id, &mut rx, "two");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn queue_to_an_idle_agent_is_sent_at_once() {
+        let engine = Engine::new(EngineConfig::default());
+        let (id, mut rx) = prompt_reader(&engine);
+        engine.hook(id, HookEvent::Idle, None, None).unwrap();
+        engine.queue(id, "go".into()).unwrap();
+        assert!(queued(&engine).is_empty());
+        submit(&engine, id, &mut rx, "go");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn queue_is_held_at_a_permission_prompt_even_after_a_key() {
+        let engine = Engine::new(EngineConfig::default());
+        let (id, _rx) = prompt_reader(&engine);
+        engine.hook(id, HookEvent::Working, None, None).unwrap();
+        engine.queue(id, "later".into()).unwrap();
+        let perm = act(ActivityKind::Permission, "needs permission");
+        engine.hook(id, HookEvent::Waiting, None, perm).unwrap();
+        assert_eq!(queued(&engine), ["later"]);
+        // Moving in the dialog makes the agent look idle.
+        engine.write(id, b"\x1b[B".to_vec()).unwrap();
+        engine.tick(Instant::now());
+        assert_eq!(queued(&engine), ["later"]);
+
+        engine.hook(id, HookEvent::Working, None, None).unwrap();
+        engine.hook(id, HookEvent::Waiting, None, None).unwrap();
+        assert!(queued(&engine).is_empty());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn queue_is_refused_cleared_and_dropped_on_exit() {
+        let engine = Engine::new(EngineConfig::default());
+        let shell = engine.spawn(SpawnRequest::profile("shell")).unwrap();
+        assert!(matches!(
+            engine.queue(shell, "x".into()),
+            Err(CoreError::Queue(_))
+        ));
+        engine.close(shell).unwrap();
+
+        let mut rx = engine.subscribe();
+        let id = engine.spawn(sh("sleep 0.3")).unwrap();
+        engine.hook(id, HookEvent::Working, None, None).unwrap();
+        assert!(engine.queue(id, " ".into()).is_err());
+        engine.queue(id, "x".into()).unwrap();
+        engine.clear_queue(id).unwrap();
+        assert!(queued(&engine).is_empty());
+        engine.queue(id, "y".into()).unwrap();
+        wait_for(&mut rx, |ev| {
+            matches!(ev, EngineEvent::PaneUpdated(i)
+                if matches!(i.state, AgentState::Exited { .. }) && i.queued.is_empty())
+        });
+        assert!(engine.queue(id, "z".into()).is_err());
         engine.shutdown();
     }
 
