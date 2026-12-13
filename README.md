@@ -156,6 +156,9 @@ working, quiet or a bell means waiting). For exact state, have them call
 Press the prefix, `Ctrl-B`, then a key. The menu in the UI lists them all, and
 `Ctrl-B :` opens a command palette.
 
+`Ctrl-↑` and `Ctrl-↓` switch to the previous or next agent without the prefix.
+Agents don't receive these two keys.
+
 | Agents                       |     | Splits and workspaces       |       |
 |------------------------------|-----|-----------------------------|-------|
 | New agent                    | `c` | Split right / down          | `\|` `-` |

@@ -3100,6 +3100,20 @@ impl App {
             self.mode = Mode::Prefix;
             return Vec::new();
         }
+        // Ctrl-Up/Down switch agents without the prefix, so agents never see them.
+        if key.modifiers == KeyModifiers::CONTROL {
+            match key.code {
+                KeyCode::Up => {
+                    self.focus_offset(-1);
+                    return Vec::new();
+                }
+                KeyCode::Down => {
+                    self.focus_offset(1);
+                    return Vec::new();
+                }
+                _ => {}
+            }
+        }
         if key.code == KeyCode::Enter && key.modifiers.is_empty() && self.workspace_empty() {
             self.open_spawn(0, None);
             return Vec::new();
@@ -4475,6 +4489,32 @@ mod tests {
 
     fn ctrl(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn ctrl_up_and_down_switch_agents_without_the_prefix() {
+        let mut a = app(vec![
+            info(1, AgentState::Idle),
+            info(2, AgentState::Idle),
+            info(3, AgentState::Idle),
+        ]);
+        let go = |a: &mut App, code| {
+            let actions = a.on_key(KeyEvent::new(code, KeyModifiers::CONTROL));
+            let typed = actions
+                .iter()
+                .any(|x| matches!(x, Action::Send(ClientMsg::Input { .. })));
+            assert!(!typed, "the agent must not get the key");
+            a.focused
+        };
+        let first = a.focused;
+        let second = go(&mut a, KeyCode::Down);
+        assert_ne!(second, first);
+        assert_eq!(go(&mut a, KeyCode::Up), first);
+        // Up from the first agent wraps to the last.
+        let last = go(&mut a, KeyCode::Up);
+        assert_ne!(last, first);
+        assert_ne!(last, second);
+        assert_eq!(go(&mut a, KeyCode::Down), first);
     }
 
     #[test]
