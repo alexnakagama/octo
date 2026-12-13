@@ -499,10 +499,10 @@ fn show_match(mirror: &mut PaneMirror, search: &mut Search, hits: &[Hit], found:
 /// How the sidebar (and `n`/`p`) order the panes of a workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidebarOrder {
-    /// Creation order.
+    /// Creation order, in a flat list.
+    #[default]
     Created,
     /// Agents that need you first, then working, starting, idle and exited.
-    #[default]
     Attention,
 }
 

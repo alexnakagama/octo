@@ -292,7 +292,7 @@ mod tests {
 
     #[test]
     fn parses_sidebar_order() {
-        assert_eq!(parse("").unwrap().sidebar_order, SidebarOrder::Attention);
+        assert_eq!(parse("").unwrap().sidebar_order, SidebarOrder::Created);
         let created = parse("sidebar_order = \"created\"").unwrap();
         assert_eq!(created.sidebar_order, SidebarOrder::Created);
         let attention = parse("sidebar_order = \"attention\"").unwrap();

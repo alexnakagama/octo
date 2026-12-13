@@ -334,6 +334,17 @@ pub fn state_glyph(state: AgentState, frame: usize, theme: &Theme) -> (&'static 
     }
 }
 
+/// An agent's ball in the sidebar: [`state_glyph`], but filled in the waiting
+/// color whenever the agent needs the user, pull request trouble included.
+fn sidebar_glyph(app: &App, info: &PaneInfo) -> (&'static str, Color) {
+    let state = if info.needs_attention() {
+        AgentState::Waiting
+    } else {
+        info.state
+    };
+    state_glyph(state, app.frame, &app.theme())
+}
+
 /// The pane's pull request as `#7` plus a mark for where it stands: `…` checks
 /// pending, `✓` passing, `✗` failing, `±` changes requested, `merged`, `closed`.
 pub fn pr_label(info: &PaneInfo) -> Option<String> {
@@ -853,7 +864,7 @@ fn draw_rail(f: &mut Frame, app: &App, area: Rect) {
                     continue;
                 };
                 let (mark, _) = sidebar_marks(app, id);
-                let (glyph, color) = state_glyph(p.info.state, app.frame, theme);
+                let (glyph, color) = sidebar_glyph(app, &p.info);
                 Line::from(vec![mark, Span::styled(glyph, color)])
             }
         };
@@ -1148,7 +1159,7 @@ fn sidebar_badges(app: &App, info: &PaneInfo, room: usize) -> (Vec<Span<'static>
 fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Vec<Line<'static>> {
     let p = &app.panes[i];
     let muted = app.theme().muted;
-    let (glyph, color) = state_glyph(p.info.state, app.frame, &app.theme());
+    let (glyph, color) = sidebar_glyph(app, &p.info);
     let (mark, bar) = sidebar_marks(app, p.info.id);
     let second = || sidebar_detail(app, &p.info, bar.clone(), total);
     if app.mode == Mode::Prompt(PromptFor::RenamePane(p.info.id)) {
@@ -1166,15 +1177,10 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
         }
         return lines;
     }
-    // The glyph says enough, except for the states that need the user.
-    let label = match p.info.state {
-        AgentState::Waiting | AgentState::Exited { .. } => p.info.state.label(),
-        _ => "",
-    };
-    let name_width = total.saturating_sub(6 + label.len());
+    let name_width = total.saturating_sub(5);
     let name = truncate(&display_name(&p.info), name_width);
     let pad = name_width.saturating_sub(width(&name));
-    let (badges, used) = sidebar_badges(app, &p.info, pad);
+    let (badges, _) = sidebar_badges(app, &p.info, pad);
     let mut spans = vec![
         mark,
         Span::raw(format!("{n} ")).fg(muted),
@@ -1182,8 +1188,6 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
         Span::raw(name),
     ];
     spans.extend(badges);
-    spans.push(Span::raw(" ".repeat(pad - used + 1)));
-    spans.push(Span::styled(label, Style::default().fg(color)));
     let mut lines = vec![Line::from(spans)];
     if height > 1 {
         lines.push(second());
@@ -1196,7 +1200,7 @@ fn sidebar_entry(app: &App, i: usize, n: usize, total: usize, height: u16) -> Ve
 /// the agent is doing, then its work against the base.
 fn grouped_entry(app: &App, p: &PaneEntry, total: usize, height: u16) -> Vec<Line<'static>> {
     let theme = app.theme();
-    let (glyph, color) = state_glyph(p.info.state, app.frame, &theme);
+    let (glyph, color) = sidebar_glyph(app, &p.info);
     let (mark, bar) = sidebar_marks(app, p.info.id);
     let glyph = Span::styled(format!("{glyph} "), Style::default().fg(color));
     let first = if app.mode == Mode::Prompt(PromptFor::RenamePane(p.info.id)) {
@@ -1228,13 +1232,12 @@ fn grouped_entry(app: &App, p: &PaneEntry, total: usize, height: u16) -> Vec<Lin
     };
     let mut lines = vec![first];
     if height > 1 {
-        let (text, color) = sidebar_status(app, &p.info);
         // Under the name.
-        let text = truncate(text, total.saturating_sub(3));
+        let text = truncate(sidebar_status(&p.info), total.saturating_sub(3));
         lines.push(Line::from(vec![
             bar.clone(),
             Span::raw("  "),
-            Span::raw(text).fg(color),
+            Span::raw(text).fg(theme.muted),
         ]));
     }
     if height > 2 {
@@ -1247,43 +1250,28 @@ fn grouped_entry(app: &App, p: &PaneEntry, total: usize, height: u16) -> Vec<Lin
     lines
 }
 
-/// What the agent is doing, else its title, else the state word the first line
-/// of a flat entry leaves out; with the color to show it in.
-fn sidebar_status<'a>(app: &App, info: &'a PaneInfo) -> (&'a str, Color) {
-    let theme = app.theme();
-    let mut color = theme.muted;
-    let text = if let Some(activity) = &info.activity {
-        if activity.kind == octo_protocol::ActivityKind::Permission {
-            color = theme.waiting;
-        }
-        activity.text.as_str()
-    } else if let Some(title) = &info.title {
-        title
-    } else if matches!(info.state, AgentState::Waiting | AgentState::Exited { .. }) {
-        ""
-    } else {
-        info.state.label()
-    };
-    (text, color)
+/// What the agent is doing, else its title.
+fn sidebar_status(info: &PaneInfo) -> &str {
+    let activity = info.activity.as_ref().map(|a| a.text.as_str());
+    activity.or(info.title.as_deref()).unwrap_or_default()
 }
 
 /// A flat entry's second line: [`sidebar_status`], and the time in that state on
 /// the right.
 fn sidebar_detail(app: &App, info: &PaneInfo, bar: Span<'static>, total: usize) -> Line<'static> {
     let theme = app.theme();
-    let (text, color) = sidebar_status(app, info);
     let age = state_age(info);
     let age_width = width(&age);
     let room = total.saturating_sub(5);
     let text = truncate(
-        text,
+        sidebar_status(info),
         room.saturating_sub(age_width + usize::from(age_width > 0)),
     );
     let pad = room.saturating_sub(width(&text) + age_width);
     Line::from(vec![
         bar,
         Span::raw("    "),
-        Span::raw(text).fg(color),
+        Span::raw(text).fg(theme.muted),
         Span::raw(" ".repeat(pad)),
         Span::raw(age).fg(theme.muted),
     ])
@@ -3216,7 +3204,10 @@ mod tests {
     #[test]
     fn sidebar_shows_change_stats_only_when_they_fit() {
         assert!(render(&worktree_app(AgentState::Idle, 12)).contains("+12 −3"));
-        let huge = render(&worktree_app(AgentState::Waiting, 4_000_000_000));
+        let mut app = worktree_app(AgentState::Waiting, 4_000_000_000);
+        app.panes[0].info.title = None;
+        app.panes[0].info.name = "claude-with-a-long-name".into();
+        let huge = render(&app);
         assert!(!huge.contains("+4000000000"));
         assert!(huge.contains("claude"));
     }
@@ -4316,16 +4307,24 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_words_only_the_states_that_need_the_user() {
-        let row = |state| {
+    fn sidebar_says_no_state_words() {
+        for state in [
+            AgentState::Idle,
+            AgentState::Working,
+            AgentState::Waiting,
+            AgentState::Exited { code: Some(1) },
+        ] {
+            let app = worktree_app(state, 1);
             let mut term = Terminal::new(TestBackend::new(110, 10)).unwrap();
-            term.draw(|f| draw(f, &worktree_app(state, 1))).unwrap();
-            row_text(&term, 1).chars().take(30).collect::<String>()
-        };
-        assert!(!row(AgentState::Idle).contains("idle"));
-        assert!(!row(AgentState::Working).contains("working"));
-        assert!(row(AgentState::Waiting).contains("waiting"));
-        assert!(row(AgentState::Exited { code: Some(1) }).contains("exited"));
+            term.draw(|f| draw(f, &app)).unwrap();
+            for y in 1..3 {
+                let row: String = row_text(&term, y).chars().take(30).collect();
+                assert!(!row.contains(state.label()), "{row}");
+            }
+            // The ball carries the color.
+            let (_, color) = state_glyph(state, app.frame, &app.theme());
+            assert_eq!(term.backend().buffer()[(3, 1)].fg, color);
+        }
     }
 
     #[test]
@@ -4394,7 +4393,7 @@ mod tests {
         assert_eq!(line(4), "   ↓3");
         assert_eq!(line(5), "");
         assert!(line(6).starts_with(" WORKING"));
-        assert_eq!(line(8), "   working");
+        assert_eq!(line(8), "");
         assert!(line(10).starts_with(" QUIET"));
         assert_eq!(line(11), "▌○ agent-1");
         assert_eq!(line(12), " ○ agent-4");
@@ -4402,7 +4401,7 @@ mod tests {
         let buf = term.backend().buffer();
         let theme = app.theme();
         assert_eq!(buf[(1, 1)].fg, theme.waiting);
-        assert_eq!(buf[(3, 3)].fg, theme.waiting);
+        assert_eq!(buf[(3, 3)].fg, theme.muted);
         assert_eq!(buf[(3, 12)].fg, theme.muted);
         assert_ne!(buf[(3, 11)].fg, theme.muted);
     }
@@ -4686,7 +4685,7 @@ mod tests {
             term.draw(|f| draw(f, app)).unwrap();
             row_text(&term, 2).chars().take(29).collect::<String>()
         };
-        assert_eq!(line(&app).trim_start_matches('▌').trim(), "working");
+        assert_eq!(line(&app).trim_start_matches('▌').trim(), "");
         app.panes[0].info.title = Some("fixing".into());
         assert_eq!(line(&app).trim_start_matches('▌').trim(), "fixing");
         set_activity(&mut app, octo_protocol::ActivityKind::Tool, "Edit a.rs");
