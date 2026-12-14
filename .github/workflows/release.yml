@@ -57,6 +57,10 @@ jobs:
       # No build cache here: released binaries are built from scratch.
       - run: rustup toolchain install stable --profile minimal --target "$TARGET"
       - run: rustup default stable
+      # The TLS library has C code, which needs a musl compiler.
+      - name: Install musl-gcc
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo build --release --locked -p octo --target "$TARGET"
       - name: Package
         run: |
