@@ -3160,7 +3160,7 @@ mod tests {
     fn draws_sidebar_and_status() {
         let app = App::new(
             Welcome {
-                server_version: "t".into(),
+                server_version: env!("CARGO_PKG_VERSION").into(),
                 workspaces: vec![octo_protocol::WorkspaceInfo {
                     id: octo_protocol::WorkspaceId(1),
                     name: "main".into(),
@@ -3212,7 +3212,7 @@ mod tests {
     fn worktree_app(state: AgentState, insertions: u32) -> App {
         App::new(
             Welcome {
-                server_version: "t".into(),
+                server_version: env!("CARGO_PKG_VERSION").into(),
                 workspaces: vec![octo_protocol::WorkspaceInfo {
                     id: octo_protocol::WorkspaceId(1),
                     name: "main".into(),
@@ -3285,6 +3285,7 @@ mod tests {
     #[test]
     fn help_screen_lists_keys_and_versions() {
         let mut app = many(1);
+        app.server_version = "0.0.1".into();
         app.mode = Mode::Help { scroll: 0 };
         let shown = screen(&app, 100, 60);
         assert!(shown.contains("View & session"), "{shown}");
@@ -3292,7 +3293,6 @@ mod tests {
         assert!(shown.contains("Mouse"), "{shown}");
         let footer = format!("octo {} · theme ", env!("CARGO_PKG_VERSION"));
         assert!(shown.contains(&footer), "{shown}");
-        // `many` announces another version than this client's.
         assert!(shown.contains("· server "), "{shown}");
     }
 
@@ -5019,7 +5019,7 @@ mod tests {
             .collect();
         App::new(
             Welcome {
-                server_version: "t".into(),
+                server_version: env!("CARGO_PKG_VERSION").into(),
                 workspaces: vec![octo_protocol::WorkspaceInfo {
                     id: octo_protocol::WorkspaceId(1),
                     name: "main".into(),

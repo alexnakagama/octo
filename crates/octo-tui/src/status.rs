@@ -204,8 +204,24 @@ fn search_input(app: &App, search: &Search, room: usize) -> Vec<Span<'static>> {
     ]
 }
 
-/// The agent counts and the menu hint, in the longest form that fits `room`
-/// columns: words, then glyphs, then only those waiting, then nothing.
+/// What the status line says about versions, and its color. A daemon of
+/// another version comes before a newer release.
+fn version_notice(app: &App) -> Option<(Vec<Span<'static>>, Color)> {
+    let theme = app.theme();
+    let (text, color) = if app.server_version != env!("CARGO_PKG_VERSION") {
+        let text = format!("daemon {} · kill-server to upgrade", app.server_version);
+        (printable(&text), theme.warn)
+    } else {
+        let latest = app.latest_version.as_ref()?;
+        (printable(&format!("⬆ {latest}")), theme.accent)
+    };
+    let style = Style::default().bg(color).fg(theme.on_accent).bold();
+    Some((vec![Span::styled(text, style)], color))
+}
+
+/// The version notice, the agent counts and the menu hint, in the longest form
+/// that fits `room` columns: the notice goes first, then words, then glyphs,
+/// then only those waiting, then nothing.
 fn right_side(app: &App, room: usize) -> Line<'static> {
     let theme = app.theme();
     let counts = app.state_counts();
@@ -255,12 +271,14 @@ fn right_side(app: &App, room: usize) -> Line<'static> {
             Span::raw(" menu").fg(theme.muted),
         ]
     };
+    let notice = version_notice(app);
     // `words` is `None` in the form that lists only those waiting.
-    let form = |words: Option<bool>, with_menu: bool| {
+    let form = |words: Option<bool>, with_menu: bool, with_notice: bool| {
+        let notice = notice.clone().filter(|_| with_notice);
         let others = words.map(listed).unwrap_or_default();
         let mut spans: Vec<Span<'static>> = Vec::new();
         if app.nerd_font {
-            let mut run = Vec::new();
+            let mut run: Vec<_> = notice.into_iter().collect();
             if !others.is_empty() {
                 run.push((others, theme.surface));
             }
@@ -278,6 +296,15 @@ fn right_side(app: &App, room: usize) -> Line<'static> {
             }
             spans.extend(body);
         } else {
+            if let Some((content, _)) = notice {
+                for span in content {
+                    let text = format!(" {} ", span.content);
+                    spans.push(Span::styled(text, span.style));
+                }
+            }
+            if !spans.is_empty() && waiting.is_some() {
+                spans.push(Span::raw("  "));
+            }
             spans.extend(waiting.clone());
             if !spans.is_empty() && !others.is_empty() {
                 spans.push(Span::raw("  "));
@@ -292,16 +319,19 @@ fn right_side(app: &App, room: usize) -> Line<'static> {
         }
         Line::from(spans)
     };
-    [Some(true), Some(false), None]
+    let normal = app.mode == Mode::Normal;
+    let shrinking = [Some(true), Some(false), None]
         .into_iter()
         .flat_map(|words| {
-            let with_menu = (app.mode == Mode::Normal).then_some(true);
+            let with_menu = normal.then_some(true);
             with_menu
                 .into_iter()
                 .chain([false])
-                .map(move |menu| (words, menu))
-        })
-        .map(|(words, menu)| form(words, menu))
+                .map(move |menu| (words, menu, false))
+        });
+    std::iter::once((Some(true), normal, true))
+        .chain(shrinking)
+        .map(|(words, menu, notice)| form(words, menu, notice))
         .find(|line| line.width() <= room)
         .unwrap_or_default()
 }
@@ -548,7 +578,7 @@ mod tests {
     fn app(panes: Vec<PaneInfo>) -> App {
         App::new(
             Welcome {
-                server_version: "test".into(),
+                server_version: env!("CARGO_PKG_VERSION").into(),
                 panes,
                 workspaces: vec![ws(1, "main")],
                 profiles: vec!["claude".into()],
@@ -911,6 +941,54 @@ mod tests {
         assert_eq!(right_side(&a, 10).to_string(), "");
         let line = status(&a, 10);
         assert_eq!(line, " NORMAL   ");
+    }
+
+    #[test]
+    fn status_shows_update_badge() {
+        for nerd_font in [false, true] {
+            let mut a = busy_app();
+            a.nerd_font = nerd_font;
+            a.on_server(ServerMsg::UpdateAvailable {
+                latest: "999.0.0".into(),
+            });
+            let line = status(&a, 120);
+            assert!(line.contains("⬆ 999.0.0"), "{line}");
+            assert!(line.contains("2 waiting"), "{line}");
+        }
+    }
+
+    #[test]
+    fn status_warns_on_stale_daemon() {
+        let mut a = busy_app();
+        a.server_version = "0.0.1".into();
+        let line = status(&a, 160);
+        assert!(
+            line.contains(" daemon 0.0.1 · kill-server to upgrade "),
+            "{line}"
+        );
+        let (_, color) = version_notice(&a).unwrap();
+        assert_eq!(color, a.theme().warn);
+    }
+
+    #[test]
+    fn stale_daemon_wins_over_badge() {
+        let mut a = busy_app();
+        a.server_version = "0.0.1".into();
+        a.latest_version = Some("999.0.0".into());
+        let line = status(&a, 160);
+        assert!(line.contains("daemon 0.0.1"), "{line}");
+        assert!(!line.contains("999.0.0"), "{line}");
+    }
+
+    #[test]
+    fn version_notice_drops_when_narrow() {
+        let mut a = busy_app();
+        let plain = right_side(&a, 100).to_string();
+        a.latest_version = Some("999.0.0".into());
+        let full = right_side(&a, 200);
+        assert!(full.to_string().starts_with(" ⬆ 999.0.0 "), "{full}");
+        // One column short: the notice goes and everything else stays.
+        assert_eq!(right_side(&a, full.width() - 1).to_string(), plain);
     }
 
     #[test]

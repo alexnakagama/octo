@@ -3,6 +3,7 @@
 
 mod connection;
 mod notify;
+mod update;
 mod wait;
 
 pub use notify::Notifier;
@@ -11,7 +12,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use octo_core::manifest::{self, Manifest, SavedPane};
 use octo_core::profile::AgentProfile;
@@ -19,7 +20,7 @@ use octo_core::{Engine, EngineConfig, EngineEvent};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::broadcast::{self, error::RecvError};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 
 /// How often time-based agent state is re-evaluated.
@@ -30,6 +31,9 @@ const CHANGES_TICK: Duration = Duration::from_secs(2);
 
 /// How often GitHub is asked about the panes' pull requests.
 const PR_TICK: Duration = Duration::from_secs(60);
+
+/// How often the daemon looks whether the release answer has gone stale.
+const UPDATE_TICK: Duration = Duration::from_secs(60 * 60);
 
 /// How long pane changes are collected before they are saved together.
 const SAVE_DELAY: Duration = Duration::from_millis(100);
@@ -48,6 +52,9 @@ pub struct ServerConfig {
     pub profiles: Vec<AgentProfile>,
     /// Changed files that don't count as overlapping between worktrees.
     pub overlap_ignore: Vec<String>,
+    /// Where the newest release is remembered; None disables the check, and
+    /// with it all network access for it.
+    pub update_cache: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -119,6 +126,12 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
 
     let pull_requests = tokio::spawn(poll_pull_requests(engine.clone()));
 
+    // The sender outlives the loop below, whether or not anything checks.
+    let (announce, updates) = watch::channel(None);
+    let releases = config
+        .update_cache
+        .map(|cache| tokio::spawn(poll_releases(cache, announce.clone())));
+
     let notifications = (config.notifier != Notifier::Off).then(|| {
         tokio::spawn(notify_while_detached(
             engine.clone(),
@@ -137,8 +150,10 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
                     let engine = engine.clone();
                     let shutdown = Arc::clone(&shutdown);
                     let attached = Arc::clone(&attached);
+                    let updates = updates.clone();
                     tokio::spawn(async move {
-                        let served = connection::serve(engine, stream, shutdown, attached);
+                        let served =
+                            connection::serve(engine, stream, shutdown, attached, updates);
                         if let Err(e) = served.await {
                             tracing::debug!("connection ended: {e}");
                         }
@@ -157,6 +172,9 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
     changes.abort();
     pull_requests.abort();
     if let Some(task) = notifications {
+        task.abort();
+    }
+    if let Some(task) = releases {
         task.abort();
     }
     // Finished first, so the panes closed by the shutdown stay saved.
@@ -196,6 +214,41 @@ async fn poll_pull_requests(engine: Engine) {
                 }
             }
             Err(e) => tracing::warn!("cannot poll pull requests: {e}"),
+        }
+    }
+}
+
+/// Announces releases newer than this daemon. Like [`poll_pull_requests`],
+/// each check gets a thread of its own so it never holds up shutdown.
+async fn poll_releases(cache: PathBuf, announce: watch::Sender<Option<String>>) {
+    let mut interval = tokio::time::interval(UPDATE_TICK);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let (done, finished) = oneshot::channel();
+        let cache = cache.clone();
+        let started = std::thread::Builder::new()
+            .name("release-check".to_owned())
+            .spawn(move || {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs());
+                // Fails only if the daemon is shutting down.
+                let _ = done.send(update::check(&cache, now, update::fetch_latest));
+            });
+        if let Err(e) = started {
+            tracing::warn!("cannot check for releases: {e}");
+            continue;
+        }
+        let Ok(Some(latest)) = finished.await else {
+            continue;
+        };
+        if octo_protocol::version::is_newer(&latest, env!("CARGO_PKG_VERSION")) {
+            announce.send_if_modified(|current| {
+                let changed = current.as_ref() != Some(&latest);
+                *current = Some(latest);
+                changed
+            });
         }
     }
 }

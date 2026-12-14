@@ -12,7 +12,7 @@ use octo_protocol::{
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::wait::{Outcome, Waiter};
 
@@ -21,6 +21,7 @@ pub(crate) async fn serve(
     stream: UnixStream,
     shutdown: Arc<Notify>,
     attached: Arc<AtomicUsize>,
+    updates: watch::Receiver<Option<String>>,
 ) -> Result<(), FrameError> {
     let (mut rd, mut wr) = stream.into_split();
 
@@ -94,7 +95,7 @@ pub(crate) async fn serve(
                     }
                 }
             });
-            let result = Attached::new(engine, wr, shutdown).run(rx).await;
+            let result = Attached::new(engine, wr, shutdown, updates).run(rx).await;
             reader.abort();
             result
         }
@@ -344,15 +345,23 @@ struct Attached {
     shutdown: Arc<Notify>,
     /// Last sequence number sent per pane; older output is skipped.
     seqs: HashMap<PaneId, u64>,
+    /// The newest release, once one newer than the daemon is known.
+    updates: watch::Receiver<Option<String>>,
 }
 
 impl Attached {
-    fn new(engine: Engine, wr: OwnedWriteHalf, shutdown: Arc<Notify>) -> Self {
+    fn new(
+        engine: Engine,
+        wr: OwnedWriteHalf,
+        shutdown: Arc<Notify>,
+        updates: watch::Receiver<Option<String>>,
+    ) -> Self {
         Attached {
             engine,
             wr,
             shutdown,
             seqs: HashMap::new(),
+            updates,
         }
     }
 
@@ -362,6 +371,7 @@ impl Attached {
         let welcome = welcome(&self.engine);
         self.send(&welcome).await?;
         self.send_all_snapshots().await?;
+        self.send_update().await?;
         // Replies that arrive after later requests have been answered.
         let (late, mut replies) = mpsc::channel(8);
 
@@ -385,6 +395,7 @@ impl Attached {
                     }
                 }
                 Some(reply) = replies.recv() => self.send(&reply).await?,
+                Ok(()) = self.updates.changed() => self.send_update().await?,
                 ev = events.recv() => match ev {
                     Ok(ev) => self.forward(ev).await?,
                     Err(RecvError::Lagged(n)) => {
@@ -395,6 +406,14 @@ impl Attached {
                     Err(RecvError::Closed) => return Ok(()),
                 },
             }
+        }
+    }
+
+    async fn send_update(&mut self) -> Result<(), FrameError> {
+        let latest = self.updates.borrow_and_update().clone();
+        match latest {
+            Some(latest) => self.send(&ServerMsg::UpdateAvailable { latest }).await,
+            None => Ok(()),
         }
     }
 

@@ -1,5 +1,7 @@
+Status: done 2026-12-14
+
 # Update notice
-**Goal:** Tell the user (1) when the running daemon's version differs from the client's, and (2) when a newer octo release exists on GitHub, via the status line.   **ADR:** none yet (0050 written at the end)
+**Goal:** Tell the user (1) when the running daemon's version differs from the client's, and (2) when a newer octo release exists on GitHub, via the status line.   **ADR:** 0050
 
 ## Decisions
 - Version compare lives in `octo-protocol` (`version::is_newer`): server and TUI both need it; tui/client must not depend on core.

@@ -663,6 +663,10 @@ pub enum ServerMsg {
         pane: PaneId,
         text: String,
     },
+    /// Pushed to an attached client: a release newer than the daemon.
+    UpdateAvailable {
+        latest: String,
+    },
 }
 
 #[cfg(test)]

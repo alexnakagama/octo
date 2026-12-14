@@ -30,6 +30,8 @@ pub struct Config {
     pub profiles: Vec<AgentProfile>,
     /// Files that don't count as overlapping, instead of the default list.
     pub overlap_ignore: Option<Vec<String>>,
+    /// Let the daemon look for a newer release once a day (default on).
+    pub update_check: bool,
 }
 
 impl Default for Config {
@@ -45,6 +47,7 @@ impl Default for Config {
             icons: IconSet::default(),
             profiles: Vec::new(),
             overlap_ignore: None,
+            update_check: true,
         }
     }
 }
@@ -66,6 +69,7 @@ struct RawConfig {
     sidebar_order: Option<String>,
     theme: Option<String>,
     overlap_ignore: Option<Vec<String>>,
+    update_check: Option<bool>,
     #[serde(default, rename = "profile")]
     profiles: Vec<RawProfile>,
     icons: Option<String>,
@@ -252,6 +256,7 @@ fn parse(text: &str) -> Result<Config> {
         icons,
         profiles,
         overlap_ignore: raw.overlap_ignore,
+        update_check: raw.update_check.unwrap_or(true),
     })
 }
 
@@ -303,6 +308,7 @@ mod tests {
         assert_eq!(config.agent_hooks, None);
         assert!(config.mouse);
         assert!(!config.nerd_font);
+        assert!(config.update_check);
         assert_eq!(config.icons, IconSet::default());
         assert_eq!(config.icons.style, IconStyle::Unicode);
         assert!(config.profiles.is_empty());
@@ -319,6 +325,7 @@ mod tests {
             nerd_font = true
             layout = "zoomed"
             max_tiles = 6
+            update_check = false
 
             [[profile]]
             name = "claude"
@@ -338,6 +345,7 @@ mod tests {
         assert_eq!(config.agent_hooks, Some(false));
         assert!(!config.mouse);
         assert!(config.nerd_font);
+        assert!(!config.update_check);
         let [claude, aider] = config.profiles.as_slice() else {
             panic!("{:?}", config.profiles);
         };

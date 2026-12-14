@@ -3,6 +3,7 @@
 mod config;
 mod hook;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -499,6 +500,10 @@ async fn server(
         overlap_ignore: config
             .overlap_ignore
             .unwrap_or_else(octo_core::default_ignore),
+        update_cache: update_cache(
+            config.update_check,
+            std::env::var_os("OCTO_NO_UPDATE_CHECK"),
+        ),
     })
     .await?;
     Ok(())
@@ -520,6 +525,12 @@ fn hooks_setting(env: Option<&str>, config: Option<bool>) -> bool {
         Some(_) => hooks_enabled(env),
         None => config.unwrap_or(true),
     }
+}
+
+/// Where the daemon caches the release check, or `None` if the config file or
+/// `OCTO_NO_UPDATE_CHECK` (any value) turns the check off.
+fn update_cache(enabled: bool, no_check_env: Option<OsString>) -> Option<PathBuf> {
+    (enabled && no_check_env.is_none()).then(paths::update_cache_path)
 }
 
 /// `OCTO_NOTIFY_CMD` if set, else the config file's `notify_cmd`.
@@ -830,6 +841,15 @@ mod tests {
             todos: None,
             subagents: Vec::new(),
             queued: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn update_cache_is_off_when_opted_out() {
+        assert_eq!(update_cache(true, None), Some(paths::update_cache_path()));
+        assert_eq!(update_cache(false, None), None);
+        for value in ["1", "0", ""] {
+            assert_eq!(update_cache(true, Some(value.into())), None, "{value:?}");
         }
     }
 

@@ -5,12 +5,12 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use octo_client::Welcome;
-use octo_protocol::paths;
 use octo_protocol::{
     Activity, ActivityKind, AgentState, BaseStatus, ClientMsg, PaneId, PaneInfo, PaneSize,
     PrChecks, PrFeedback, PrState, PrTrouble, ServerMsg, Size, SpawnRequest, WorkspaceId,
     WorkspaceInfo,
 };
+use octo_protocol::{paths, version};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -642,6 +642,8 @@ pub struct App {
     pub help_bounds: (usize, usize),
     /// The daemon's version, as it announced it.
     pub server_version: String,
+    /// A release newer than this client, as the daemon announced it.
+    pub latest_version: Option<String>,
     pub pr_preview: Option<PrPreview>,
     flash: Option<(String, Instant)>,
     /// The size each pane was last asked to be.
@@ -718,6 +720,7 @@ impl App {
             preview_size: (80, 20),
             help_bounds: (usize::MAX, 1),
             server_version: welcome.server_version,
+            latest_version: None,
             pr_preview: None,
             flash: None,
             sent_sizes: HashMap::new(),
@@ -1289,6 +1292,12 @@ impl App {
             | ServerMsg::Ok
             | ServerMsg::Waited(_)
             | ServerMsg::Captured { .. } => {}
+            ServerMsg::UpdateAvailable { latest } => {
+                // This client may already be newer than the daemon.
+                if version::is_newer(&latest, env!("CARGO_PKG_VERSION")) {
+                    self.latest_version = Some(latest);
+                }
+            }
             ServerMsg::PrFeedback { pane, feedback } => self.open_pr_preview(pane, &feedback),
             ServerMsg::WorkspaceCreated { workspace } => {
                 if !std::mem::take(&mut self.awaiting_workspace) {
@@ -4317,6 +4326,21 @@ mod tests {
             message: "kept branch octo/x".into(),
         });
         assert_eq!(a.flash(), Some("kept branch octo/x"));
+    }
+
+    #[test]
+    fn update_available_keeps_only_a_newer_release() {
+        let mut a = app(vec![]);
+        for latest in [env!("CARGO_PKG_VERSION"), "0.0.1"] {
+            a.on_server(ServerMsg::UpdateAvailable {
+                latest: latest.into(),
+            });
+            assert_eq!(a.latest_version, None);
+        }
+        a.on_server(ServerMsg::UpdateAvailable {
+            latest: "999.0.0".into(),
+        });
+        assert_eq!(a.latest_version.as_deref(), Some("999.0.0"));
     }
 
     #[test]

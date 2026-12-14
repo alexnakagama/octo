@@ -29,6 +29,7 @@ async fn start_server_with(notifier: Notifier) -> (tempfile::TempDir, PathBuf) {
         state_path: None,
         profiles: profile::builtin(),
         overlap_ignore: octo_core::default_ignore(),
+        update_cache: None,
     };
     tokio::spawn(run(config));
     wait_for(&socket).await;
@@ -769,6 +770,7 @@ async fn restore_brings_panes_back_after_a_restart() {
         state_path: Some(dir.path().join("state/test.panes.json")),
         profiles: profile::builtin(),
         overlap_ignore: octo_core::default_ignore(),
+        update_cache: None,
     };
 
     let server = tokio::spawn(run(config.clone()));
@@ -990,6 +992,7 @@ async fn workspaces_survive_a_restart() {
         state_path: Some(dir.path().join("state/test.panes.json")),
         profiles: profile::builtin(),
         overlap_ignore: octo_core::default_ignore(),
+        update_cache: None,
     };
 
     let server = tokio::spawn(run(config.clone()));
@@ -1065,4 +1068,39 @@ async fn close_workspace_removes_its_panes() {
         .await
         .unwrap();
     assert!(matches!(reply, ServerMsg::Error { .. }), "{reply:?}");
+}
+
+#[tokio::test]
+async fn a_newer_release_sends_an_update_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("test.sock");
+    // Fresh, so the daemon answers from it without touching the network.
+    let cache = dir.path().join("update.json");
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    std::fs::write(
+        &cache,
+        format!(r#"{{"checked_at":{now},"latest":"999.0.0"}}"#),
+    )
+    .unwrap();
+    let config = ServerConfig {
+        socket_path: socket.clone(),
+        agent_hooks: None,
+        notifier: Notifier::Off,
+        state_path: None,
+        profiles: profile::builtin(),
+        overlap_ignore: octo_core::default_ignore(),
+        update_cache: Some(cache),
+    };
+    tokio::spawn(run(config));
+    wait_for(&socket).await;
+
+    // Once for a client present when the check finishes, once for a later one.
+    for _ in 0..2 {
+        let (mut conn, _welcome) = connect(&socket, ClientKind::Attach).await.unwrap();
+        recv_until(
+            &mut conn,
+            |msg| matches!(msg, ServerMsg::UpdateAvailable { latest } if latest == "999.0.0"),
+        )
+        .await;
+    }
 }

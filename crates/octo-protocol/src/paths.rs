@@ -1,4 +1,4 @@
-//! Where the daemon's socket, logs, saved state and config file live.
+//! Where the daemon's socket, logs, saved state, cache and config file live.
 
 use std::path::PathBuf;
 
@@ -52,6 +52,27 @@ fn state_dir(xdg_state: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
     }
 }
 
+/// Where the daemon remembers the last release check, shared by every session:
+/// `$XDG_CACHE_HOME/octo/update.json`, or under `~/.cache/octo`.
+pub fn update_cache_path() -> PathBuf {
+    cache_dir(
+        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
+    .join("update.json")
+}
+
+fn cache_dir(xdg_cache: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
+    // The XDG spec says relative paths must be ignored.
+    if let Some(dir) = xdg_cache.filter(|d| d.is_absolute()) {
+        return dir.join("octo");
+    }
+    match home.filter(|d| d.is_absolute()) {
+        Some(home) => home.join(".cache/octo"),
+        None => runtime_dir(),
+    }
+}
+
 /// The user's config file: `$XDG_CONFIG_HOME/octo/config.toml`, or
 /// `~/.config/octo/config.toml`.
 pub fn config_path() -> PathBuf {
@@ -95,6 +116,19 @@ mod tests {
         let fallback = PathBuf::from("/home/u/.local/state/octo");
         assert_eq!(state_dir(None, home.clone()), fallback);
         assert_eq!(state_dir(Some("".into()), home), fallback);
+    }
+
+    #[test]
+    fn cache_dir_prefers_xdg_then_home() {
+        let home = Some(PathBuf::from("/home/u"));
+        assert_eq!(
+            cache_dir(Some("/cache".into()), home.clone()),
+            PathBuf::from("/cache/octo")
+        );
+        let fallback = PathBuf::from("/home/u/.cache/octo");
+        assert_eq!(cache_dir(None, home.clone()), fallback);
+        assert_eq!(cache_dir(Some("relative".into()), home), fallback);
+        assert_eq!(cache_dir(None, None), runtime_dir());
     }
 
     #[test]
