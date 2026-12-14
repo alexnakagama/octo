@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "octo"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "octo-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "octo-protocol",
  "tempfile",
@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "octo-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "octo-protocol",
  "portable-pty",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "octo-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "nix 0.32.0",
  "postcard",
@@ -1036,7 +1036,7 @@ dependencies = [
 
 [[package]]
 name = "octo-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "octo-client",
  "octo-core",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "octo-tui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crossterm",
  "octo-client",
