@@ -26,6 +26,7 @@ use crate::diff;
 use crate::help;
 use crate::logo;
 use crate::palette::{PaletteLine, PaletteRow};
+use crate::phone;
 use crate::review::{self, Comment};
 use crate::spawn::{Field, SpawnForm, suggest_name};
 use crate::split::{Dir, Divider, MIN_TILE};
@@ -551,6 +552,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Mode::Help { scroll } = app.mode {
         draw_help(f, app, scroll);
     }
+    if app.mode == Mode::PhoneView {
+        draw_phone_view(f, app);
+    }
     if let Some((what, title)) = rename_target(app)
         && !renames_in_place(app, f.area(), what)
     {
@@ -647,6 +651,7 @@ fn fades_background(app: &App, screen: Rect) -> bool {
         | Mode::Overview { .. }
         | Mode::Navigator { .. }
         | Mode::PrPreview
+        | Mode::PhoneView
         | Mode::Help { .. }
         | Mode::Palette { .. } => true,
         _ => false,
@@ -2056,6 +2061,78 @@ fn draw_pr_preview(f: &mut Frame, app: &App) {
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+/// The phone view's QR code, address and state. The code is left out when the
+/// screen is too small for all of it.
+fn draw_phone_view(f: &mut Frame, app: &App) {
+    let theme = app.theme();
+    let screen = f.area();
+    let status = app.web.clone().unwrap_or_default();
+    // A border and a space on each side.
+    let room = usize::from(screen.width.saturating_sub(4)).max(1);
+    let chunks = |text: &str| -> Vec<String> {
+        let chars: Vec<char> = printable(text).chars().collect();
+        chars.chunks(room).map(|c| c.iter().collect()).collect()
+    };
+
+    let mut text: Vec<Line> = Vec::new();
+    match &status.url {
+        Some(url) => text.extend(chunks(url).into_iter().map(Line::from)),
+        None if !status.enabled => text.push("not being served".into()),
+        None => {}
+    }
+    if let Some(error) = &status.error {
+        let style = Style::default().fg(theme.warn);
+        text.extend(
+            chunks(error)
+                .into_iter()
+                .map(|l| Line::from(l).style(style)),
+        );
+    }
+    let keys = hints(&theme, &[("t", "toggle"), ("esc", "close")]);
+    text.push(Line::from(keys));
+
+    // The borders, above the status line.
+    let above = usize::from(screen.height.saturating_sub(1));
+    let code = status
+        .url
+        .as_deref()
+        .and_then(phone::qr_lines)
+        .filter(|code| {
+            let fits_width = code.first().is_some_and(|l| width(l) <= room);
+            fits_width && code.len() + text.len() + 2 <= above
+        })
+        .unwrap_or_default();
+    // Black on white whatever the theme, as cameras expect.
+    let ink = Style::default()
+        .fg(Color::Indexed(16))
+        .bg(Color::Indexed(231));
+    let mut lines: Vec<Line> = code
+        .into_iter()
+        .map(|l| Line::from(Span::styled(l, ink)))
+        .collect();
+    lines.extend(text);
+
+    let title = if status.enabled { "on" } else { "off" };
+    let title = format!(" phone view: {title} ");
+    let widest = lines.iter().map(Line::width).max().unwrap_or(0);
+    let columns = widest.max(width(&title)) + 4;
+    let columns = u16::try_from(columns).unwrap_or(u16::MAX).min(screen.width);
+    let height = u16::try_from(lines.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(screen.height.saturating_sub(1));
+    let area = Rect::new(
+        screen.x + (screen.width - columns) / 2,
+        screen.y + screen.height.saturating_sub(height + 1) / 2,
+        columns,
+        height,
+    );
+    let block = overlay_block(&theme)
+        .title(title)
+        .padding(Padding::horizontal(1));
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 /// The keys of the open reply.
 pub fn reply_keys(app: &App) -> Vec<Span<'static>> {
     let theme = app.theme();
@@ -3123,6 +3200,7 @@ mod tests {
 
     use super::*;
     use crate::app::PrPreview;
+    use octo_protocol::WebStatus;
 
     #[test]
     fn layout_slims_sidebar_when_narrow() {
@@ -3216,6 +3294,54 @@ mod tests {
         assert!(text.contains("claude"));
         assert!(text.contains("waiting"));
         assert!(text.contains("1 waiting"));
+    }
+
+    #[test]
+    fn phone_view_shows_the_code_only_where_it_fits() {
+        let url = "http://192.168.100.200:7878/?t=0123456789abcdef0123456789abcdef";
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.mode = Mode::PhoneView;
+        let draw_at = |app: &App, width, height| {
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            term.draw(|f| draw(f, app)).unwrap();
+            let buffer = term.backend().buffer();
+            buffer
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+        let off = draw_at(&app, 80, 24);
+        assert!(off.contains("phone view: off"), "{off}");
+        assert!(off.contains("t toggle"), "{off}");
+
+        app.on_server(ServerMsg::Web(WebStatus {
+            enabled: true,
+            url: Some(url.into()),
+            error: None,
+        }));
+        let on = draw_at(&app, 80, 24);
+        assert!(on.contains("phone view: on"), "{on}");
+        assert!(on.contains(url), "{on}");
+        assert!(on.contains("█▀▀▀▀▀█"), "{on}");
+
+        let short = draw_at(&app, 80, 15);
+        assert!(short.contains(url), "{short}");
+        assert!(!short.contains("█▀▀▀▀▀█"), "{short}");
+
+        // A narrow screen wraps the address instead of cutting it.
+        let narrow = draw_at(&app, 30, 24);
+        assert!(!narrow.contains("█▀▀▀▀▀█"), "{narrow}");
+        assert!(narrow.contains("0123456789"), "{narrow}");
+        assert!(narrow.contains("abcdef"), "{narrow}");
+
+        app.on_server(ServerMsg::Web(WebStatus {
+            enabled: false,
+            url: None,
+            error: Some("cannot listen on 0.0.0.0:7878".into()),
+        }));
+        let failed = draw_at(&app, 80, 24);
+        assert!(failed.contains("cannot listen on"), "{failed}");
     }
 
     /// An app with one pane that has a worktree.

@@ -1,5 +1,6 @@
+Status: done 2026-12-14
 # Phone view (read-only web status page)
-**Goal:** Check agents from a phone. The daemon serves a small, read-only HTTP page on the LAN, protected by a secret token. The TUI shows the URL and a QR code and can turn the page on or off.   **ADR:** to write (0051)
+**Goal:** Check agents from a phone. The daemon serves a small, read-only HTTP page on the LAN, protected by a secret token. The TUI shows the URL and a QR code and can turn the page on or off.   **ADR:** 0051
 
 ## Decisions
 - **Daemon serves it.** It's a new TCP listener in `octo-server`, next to the Unix socket. It reads `Engine::panes()`, `workspaces()` and `capture()` directly. The engine stays socket-free, and `octo-tui` still never touches `octo-core`.

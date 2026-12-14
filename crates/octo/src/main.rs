@@ -504,6 +504,13 @@ async fn server(
             config.update_check,
             std::env::var_os("OCTO_NO_UPDATE_CHECK"),
         ),
+        // Always set, so the palette can turn the page on later.
+        web: Some(octo_server::WebConfig {
+            enabled: config.web.enabled,
+            bind: config.web.bind,
+            port: config.web.port,
+            token_path: paths::web_token_path(session),
+        }),
     })
     .await?;
     Ok(())

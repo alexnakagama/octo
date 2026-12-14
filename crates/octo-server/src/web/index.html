@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#080d1c">
+<title>octo</title>
+<style>
+:root {
+  --base: #0d1428; --surface: #111a33; --border: #2a3660; --text: #d6def5;
+  --muted: #7682a8; --accent: #b79cff; --starting: #6cb6ff; --working: #5fd4c4;
+  --waiting: #ff8f70; --idle: #5f6b91; --error: #f2557a; --dark: #080d1c;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; padding: 12px; background: var(--base); color: var(--text);
+  font: 15px/1.4 system-ui, sans-serif;
+}
+h1 { margin: 0 0 8px; font-size: 18px; color: var(--accent); }
+h2 {
+  margin: 16px 0 6px; font-size: 12px; color: var(--muted);
+  text-transform: uppercase; letter-spacing: .08em;
+}
+#banner {
+  position: sticky; top: 0; padding: 8px 12px; border-radius: 8px;
+  background: var(--error); color: var(--dark); font-weight: 600;
+}
+#empty { color: var(--muted); }
+.pane {
+  margin-bottom: 8px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface); overflow: hidden;
+}
+.pane.waiting { border-color: var(--waiting); box-shadow: 0 0 0 1px var(--waiting); }
+.head {
+  display: block; width: 100%; padding: 10px 12px; border: 0; background: none;
+  color: inherit; font: inherit; text-align: left;
+}
+.line { display: flex; align-items: center; gap: 8px; }
+.dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--idle); }
+.name {
+  flex: 1; min-width: 0; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.state, .meta { color: var(--muted); font-size: 13px; }
+.starting .dot { background: var(--starting); }
+.working .dot { background: var(--working); }
+.waiting .dot { background: var(--waiting); }
+.waiting .state { color: var(--waiting); font-weight: 600; }
+.activity, .meta, .current { margin-top: 4px; overflow-wrap: anywhere; }
+.activity { font-size: 14px; }
+.current { color: var(--muted); font-size: 13px; }
+.bar { height: 6px; margin-top: 6px; border-radius: 3px; background: var(--border); }
+.fill { height: 100%; border-radius: 3px; background: var(--working); }
+pre {
+  margin: 0; padding: 8px 12px; overflow-x: auto; background: var(--dark);
+  font: 11px/1.35 ui-monospace, monospace;
+}
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>octo</h1>
+<div id="banner" hidden></div>
+<main id="list"></main>
+<p id="empty" hidden>No agents running.</p>
+<script>
+"use strict";
+const token = encodeURIComponent(new URLSearchParams(location.search).get("t") || "");
+const list = document.getElementById("list");
+const banner = document.getElementById("banner");
+const empty = document.getElementById("empty");
+const rows = new Map();
+const headings = new Map();
+let timer = 0;
+let polling = false;
+
+function el(tag, cls, parent) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (parent) parent.appendChild(node);
+  return node;
+}
+
+function setText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+  node.hidden = !text;
+}
+
+async function get(path) {
+  const stop = new AbortController();
+  const limit = setTimeout(() => stop.abort(), 5000);
+  try {
+    const res = await fetch(path + "?t=" + token, { cache: "no-store", signal: stop.signal });
+    if (!res.ok) throw Object.assign(new Error("refused"), { status: res.status });
+    return await res.text();
+  } finally {
+    clearTimeout(limit);
+  }
+}
+
+function elapsed(s) {
+  if (s < 60) return s + "s";
+  if (s < 3600) return Math.floor(s / 60) + "m";
+  return Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m";
+}
+
+function newRow(id) {
+  const root = el("section");
+  const head = el("button", "head", root);
+  head.type = "button";
+  const line = el("div", "line", head);
+  el("span", "dot", line);
+  const row = {
+    root,
+    name: el("span", "name", line),
+    state: el("span", "state", line),
+    activity: el("div", "activity", head),
+    meta: el("div", "meta", head),
+    bar: el("div", "bar", head),
+    current: el("div", "current", head),
+    tail: el("pre", "", root),
+  };
+  row.fill = el("div", "fill", row.bar);
+  row.tail.hidden = true;
+  head.addEventListener("click", () => {
+    row.tail.hidden = !row.tail.hidden;
+    if (!row.tail.hidden) loadTail(id, row);
+  });
+  return row;
+}
+
+async function loadTail(id, row) {
+  try {
+    const text = await get("/api/panes/" + id + "/tail");
+    if (row.tail.textContent !== text) row.tail.textContent = text;
+  } catch (e) {
+    // The next status poll reports a lost connection or a closed pane.
+  }
+}
+
+function fillRow(row, pane) {
+  row.root.className = "pane " + pane.state;
+  setText(row.name, pane.name);
+  setText(row.state, pane.state + " · " + elapsed(pane.since_s));
+  setText(row.activity, pane.activity || "");
+  const meta = [];
+  if (pane.branch) meta.push(pane.branch);
+  if (pane.pr) meta.push("PR #" + pane.pr.number);
+  const todos = pane.todos;
+  if (todos && todos.total) meta.push(todos.done + "/" + todos.total);
+  setText(row.meta, meta.join(" · "));
+  row.bar.hidden = !(todos && todos.total);
+  if (todos && todos.total) row.fill.style.width = (100 * todos.done / todos.total) + "%";
+  setText(row.current, (todos && todos.current) || "");
+}
+
+// Moves only what is out of place, so an open tail keeps its scroll position.
+function arrange(nodes) {
+  nodes.forEach((node, i) => {
+    if (list.children[i] !== node) list.insertBefore(node, list.children[i] || null);
+  });
+  while (list.children.length > nodes.length) list.lastChild.remove();
+}
+
+function render(status) {
+  const waiting = (pane) => (pane.state === "waiting" ? 0 : 1);
+  const groups = status.workspaces
+    .map((ws) => ({
+      ws,
+      panes: status.panes
+        .filter((p) => p.workspace === ws.id)
+        .sort((a, b) => waiting(a) - waiting(b) || a.id - b.id),
+    }))
+    .filter((g) => g.panes.length)
+    .sort((a, b) => waiting(a.panes[0]) - waiting(b.panes[0]) || a.ws.id - b.ws.id);
+  const nodes = [];
+  const seen = new Set();
+  for (const { ws, panes } of groups) {
+    if (!headings.has(ws.id)) headings.set(ws.id, el("h2"));
+    setText(headings.get(ws.id), ws.name);
+    nodes.push(headings.get(ws.id));
+    for (const pane of panes) {
+      if (!rows.has(pane.id)) rows.set(pane.id, newRow(pane.id));
+      const row = rows.get(pane.id);
+      fillRow(row, pane);
+      nodes.push(row.root);
+      seen.add(pane.id);
+      if (!row.tail.hidden) loadTail(pane.id, row);
+    }
+  }
+  for (const id of rows.keys()) {
+    if (!seen.has(id)) rows.delete(id);
+  }
+  arrange(nodes);
+  empty.hidden = seen.size > 0;
+  const count = status.panes.filter((p) => p.state === "waiting").length;
+  document.title = count ? "(" + count + ") octo" : "octo";
+}
+
+async function poll() {
+  clearTimeout(timer);
+  if (polling || document.hidden) return;
+  polling = true;
+  try {
+    render(JSON.parse(await get("/api/status")));
+    banner.hidden = true;
+  } catch (e) {
+    setText(banner, e.status === 403 ? "not allowed: open the link from octo again" : "offline");
+  } finally {
+    polling = false;
+    clearTimeout(timer);
+    if (!document.hidden) timer = setTimeout(poll, 2000);
+  }
+}
+
+document.addEventListener("visibilitychange", poll);
+poll();
+</script>
+</body>
+</html>

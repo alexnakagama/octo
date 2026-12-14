@@ -15,6 +15,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::wait::{Outcome, Waiter};
+use crate::web::WebHandle;
 
 pub(crate) async fn serve(
     engine: Engine,
@@ -22,6 +23,7 @@ pub(crate) async fn serve(
     shutdown: Arc<Notify>,
     attached: Arc<AtomicUsize>,
     updates: watch::Receiver<Option<String>>,
+    web: WebHandle,
 ) -> Result<(), FrameError> {
     let (mut rd, mut wr) = stream.into_split();
 
@@ -56,6 +58,12 @@ pub(crate) async fn serve(
                         until,
                         change,
                     } => wait(&engine, pane, until, change).await,
+                    ClientMsg::SetWeb { enabled } => match web.set(enabled).await {
+                        Some(status) => ServerMsg::Web(status),
+                        None => ServerMsg::Error {
+                            message: "server shutting down".to_owned(),
+                        },
+                    },
                     msg if waits_on_network(&msg) => {
                         let (tx, rx) = oneshot::channel();
                         let started = off_connection(&engine, msg, |reply| {
@@ -95,7 +103,9 @@ pub(crate) async fn serve(
                     }
                 }
             });
-            let result = Attached::new(engine, wr, shutdown, updates).run(rx).await;
+            let result = Attached::new(engine, wr, shutdown, updates, web)
+                .run(rx)
+                .await;
             reader.abort();
             result
         }
@@ -220,6 +230,7 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
         ClientMsg::CloseWorkspace { workspace } => {
             engine.close_workspace(workspace).map_err(|e| e.to_string())
         }
+        ClientMsg::SetWeb { .. } => Err(OFF_CONNECTION.to_owned()),
         ClientMsg::Shutdown => {
             shutdown.notify_one();
             Ok(())
@@ -347,6 +358,7 @@ struct Attached {
     seqs: HashMap<PaneId, u64>,
     /// The newest release, once one newer than the daemon is known.
     updates: watch::Receiver<Option<String>>,
+    web: WebHandle,
 }
 
 impl Attached {
@@ -355,6 +367,7 @@ impl Attached {
         wr: OwnedWriteHalf,
         shutdown: Arc<Notify>,
         updates: watch::Receiver<Option<String>>,
+        web: WebHandle,
     ) -> Self {
         Attached {
             engine,
@@ -362,6 +375,7 @@ impl Attached {
             shutdown,
             seqs: HashMap::new(),
             updates,
+            web,
         }
     }
 
@@ -372,6 +386,7 @@ impl Attached {
         self.send(&welcome).await?;
         self.send_all_snapshots().await?;
         self.send_update().await?;
+        self.send_web().await?;
         // Replies that arrive after later requests have been answered.
         let (late, mut replies) = mpsc::channel(8);
 
@@ -380,6 +395,13 @@ impl Attached {
                 msg = requests.recv() => {
                     let Some(msg) = msg else { return Ok(()) };
                     let reply = match msg {
+                        ClientMsg::SetWeb { enabled } => {
+                            // Sent even when nothing changed, as the answer.
+                            if self.web.set(enabled).await.is_some() {
+                                self.send_web().await?;
+                            }
+                            ServerMsg::Ok
+                        }
                         msg if waits_on_network(&msg) => {
                             let late = late.clone();
                             let started = off_connection(&self.engine, msg, move |reply| {
@@ -396,6 +418,7 @@ impl Attached {
                 }
                 Some(reply) = replies.recv() => self.send(&reply).await?,
                 Ok(()) = self.updates.changed() => self.send_update().await?,
+                Ok(()) = self.web.status.changed() => self.send_web().await?,
                 ev = events.recv() => match ev {
                     Ok(ev) => self.forward(ev).await?,
                     Err(RecvError::Lagged(n)) => {
@@ -415,6 +438,11 @@ impl Attached {
             Some(latest) => self.send(&ServerMsg::UpdateAvailable { latest }).await,
             None => Ok(()),
         }
+    }
+
+    async fn send_web(&mut self) -> Result<(), FrameError> {
+        let status = self.web.status.borrow_and_update().clone();
+        self.send(&ServerMsg::Web(status)).await
     }
 
     async fn forward(&mut self, ev: EngineEvent) -> Result<(), FrameError> {

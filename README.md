@@ -255,6 +255,11 @@ command = ["aider"]
 profile = "aider"
 glyph = "A"
 color = "#7aa2f7"             # optional; the theme's color without it
+
+[web]                         # read-only status page for your phone
+enabled = false               # serve it as soon as the daemon starts
+port = 7878                   # 0 picks a free port
+bind = "0.0.0.0"              # IP address to listen on
 ```
 
 Agents are marked `✻` (claude), `❂` (codex), `$` (shell) or `›` (any other).
@@ -273,6 +278,11 @@ status line shows `⬆ <version>` when there is a newer one. Nothing is download
 or installed. To turn the check off, set `update_check = false` or
 `OCTO_NO_UPDATE_CHECK`. The daemon reads both when it starts, so run
 `octo kill-server` for a change to apply.
+
+"Phone view" (prefix `W`) shows a QR code and URL for the status page, and turns it on
+or off. It is plain HTTP with the secret token in the URL, and it shows your agents'
+screens, so use it only on a network you trust or over Tailscale
+([ADR 0051](docs/decisions/0051-phone-view.md)).
 
 After an upgrade, a daemon that is still running the old version shows
 `daemon <version> · kill-server to upgrade`.

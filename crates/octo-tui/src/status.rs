@@ -94,6 +94,7 @@ fn mode_badge(app: &App) -> (String, Style) {
         Mode::ThemePick { .. } => ("THEME", typing),
         Mode::PrPreview => ("PR FOLLOW-UP", typing),
         Mode::Palette { .. } => ("COMMANDS", typing),
+        Mode::PhoneView => ("PHONE VIEW", typing),
         Mode::Help { .. } => ("HELP", typing),
         Mode::Confirm(_) => ("CONFIRM", filled(theme.error)),
         Mode::Scroll if app.search.as_ref().is_some_and(|s| s.typing) => {
@@ -204,6 +205,15 @@ fn search_input(app: &App, search: &Search, room: usize) -> Vec<Span<'static>> {
     ]
 }
 
+/// Shows that the phone view is being served, and its color.
+fn web_badge(app: &App) -> Option<(Vec<Span<'static>>, Color)> {
+    app.web.as_ref()?.url.as_ref()?;
+    let theme = app.theme();
+    let color = theme.accent;
+    let style = Style::default().bg(color).fg(theme.on_accent).bold();
+    Some((vec![Span::styled("web", style)], color))
+}
+
 /// What the status line says about versions, and its color. A daemon of
 /// another version comes before a newer release.
 fn version_notice(app: &App) -> Option<(Vec<Span<'static>>, Color)> {
@@ -271,14 +281,17 @@ fn right_side(app: &App, room: usize) -> Line<'static> {
             Span::raw(" menu").fg(theme.muted),
         ]
     };
-    let notice = version_notice(app);
+    let notices: Vec<_> = web_badge(app)
+        .into_iter()
+        .chain(version_notice(app))
+        .collect();
     // `words` is `None` in the form that lists only those waiting.
     let form = |words: Option<bool>, with_menu: bool, with_notice: bool| {
-        let notice = notice.clone().filter(|_| with_notice);
+        let notices = if with_notice { &notices[..] } else { &[] };
         let others = words.map(listed).unwrap_or_default();
         let mut spans: Vec<Span<'static>> = Vec::new();
         if app.nerd_font {
-            let mut run: Vec<_> = notice.into_iter().collect();
+            let mut run = notices.to_vec();
             if !others.is_empty() {
                 run.push((others, theme.surface));
             }
@@ -296,7 +309,10 @@ fn right_side(app: &App, room: usize) -> Line<'static> {
             }
             spans.extend(body);
         } else {
-            if let Some((content, _)) = notice {
+            for (content, _) in notices {
+                if !spans.is_empty() {
+                    spans.push(Span::raw(" "));
+                }
                 for span in content {
                     let text = format!(" {} ", span.content);
                     spans.push(Span::styled(text, span.style));
@@ -382,6 +398,7 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
             spans
         }
         Mode::Help { .. } => hints(theme, &[("j/k", "scroll"), ("esc", "close")]),
+        Mode::PhoneView => hints(theme, &[("t", "toggle"), ("esc", "close")]),
         Mode::PrPreview => hints(
             theme,
             &[("↑/↓", "scroll"), ("enter", "send"), ("esc", "cancel")],
@@ -954,6 +971,23 @@ mod tests {
             let line = status(&a, 120);
             assert!(line.contains("⬆ 999.0.0"), "{line}");
             assert!(line.contains("2 waiting"), "{line}");
+        }
+    }
+
+    #[test]
+    fn status_shows_that_the_phone_view_is_served() {
+        for nerd_font in [false, true] {
+            let mut a = busy_app();
+            a.nerd_font = nerd_font;
+            a.on_server(ServerMsg::Web(Default::default()));
+            assert!(!status(&a, 120).contains(" web "));
+            a.on_server(ServerMsg::Web(octo_protocol::WebStatus {
+                enabled: true,
+                url: Some("http://10.0.0.2:7878/?t=ab".into()),
+                error: None,
+            }));
+            let line = status(&a, 120);
+            assert!(line.contains(" web "), "{line}");
         }
     }
 

@@ -5,8 +5,10 @@ mod connection;
 mod notify;
 mod update;
 mod wait;
+mod web;
 
 pub use notify::Notifier;
+pub use web::WebConfig;
 
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -20,7 +22,7 @@ use octo_core::{Engine, EngineConfig, EngineEvent};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::broadcast::{self, error::RecvError};
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 
 /// How often time-based agent state is re-evaluated.
@@ -55,6 +57,8 @@ pub struct ServerConfig {
     /// Where the newest release is remembered; None disables the check, and
     /// with it all network access for it.
     pub update_cache: Option<PathBuf>,
+    /// The phone view; None leaves it unavailable.
+    pub web: Option<WebConfig>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -92,6 +96,15 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
     let persistence = match config.state_path {
         Some(state_path) => start_persistence(&engine, state_path).await,
         None => None,
+    };
+    let mut web = web::WebControl::new(config.web, engine.clone());
+    if web.wanted_at_start() {
+        web.set(true).await;
+    }
+    let (web_requests, mut web_wanted) = mpsc::channel::<web::WebRequest>(8);
+    let web_handle = web::WebHandle {
+        requests: web_requests,
+        status: web.subscribe(),
     };
     let shutdown = Arc::new(Notify::new());
     let attached = Arc::new(AtomicUsize::new(0));
@@ -151,9 +164,10 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
                     let shutdown = Arc::clone(&shutdown);
                     let attached = Arc::clone(&attached);
                     let updates = updates.clone();
+                    let web = web_handle.clone();
                     tokio::spawn(async move {
                         let served =
-                            connection::serve(engine, stream, shutdown, attached, updates);
+                            connection::serve(engine, stream, shutdown, attached, updates, web);
                         if let Err(e) = served.await {
                             tracing::debug!("connection ended: {e}");
                         }
@@ -161,6 +175,11 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
                 }
                 Err(e) => tracing::warn!("accept failed: {e}"),
             },
+            Some(request) = web_wanted.recv() => {
+                let status = web.set(request.enabled).await;
+                // Fails only if the connection is gone.
+                let _ = request.reply.send(status);
+            }
             () = shutdown.notified() => break,
             _ = sigterm.recv() => break,
             _ = sigint.recv() => break,
@@ -168,6 +187,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
     }
 
     tracing::info!("server shutting down");
+    drop(web);
     ticker.abort();
     changes.abort();
     pull_requests.abort();

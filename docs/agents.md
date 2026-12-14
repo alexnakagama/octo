@@ -561,6 +561,11 @@ env = { FOO = "bar" }
 [[profile]]
 name = "aider"              # new name: added to the end of the menu
 command = ["aider"]
+
+[web]                       # the phone view
+enabled = true              # default false: on as soon as the daemon starts
+port = 7878                 # default; 0 picks a free port
+bind = "0.0.0.0"            # default, every interface; must be an IP address
 ```
 
 - `layout` and `max_tiles` are still accepted but ignored; split with prefix `|` or `-`
@@ -605,6 +610,13 @@ command = ["aider"]
   There are no globs. The default is the lockfiles `Cargo.lock`, `package-lock.json`,
   `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `uv.lock`, `poetry.lock`,
   `Gemfile.lock`, `composer.lock` and `go.sum`. An empty entry is an error.
+- `[web]` serves a read-only page with every agent's state and the last lines of its
+  screen. Prefix `W` shows its URL and QR code, and `t` there turns it on or off until
+  the daemon restarts. It is plain HTTP and the token is in the URL: anyone who can read
+  the network's traffic can read both. Use it only on a network you trust, or set `bind`
+  to a Tailscale address. To replace the token, delete `<session>.web-token` from
+  `~/.local/state/octo/` (or `$XDG_STATE_HOME/octo/`), then turn the page off and on
+  ([ADR 0051](decisions/0051-phone-view.md)).
 - Profiles are added to the built-ins. A request's own `env` wins over a profile's.
 - Precedence: `OCTO_NOTIFY_CMD` and `OCTO_AGENT_HOOKS` win over the file.
 - `C-[`, `C-m` and `C-i` are not valid prefixes (they are Esc, Enter and Tab).
@@ -612,7 +624,7 @@ command = ["aider"]
   bad prefix, unknown theme) makes `octo` print the error and exit. `octo hook` and
   `octo kill-server` ignore the file.
 - Settings are read once at startup. The daemon uses the profiles, notifier,
-  hooks and `overlap_ignore` settings it started with, so after changing them run `octo kill-server`
+  hooks, `[web]` and `overlap_ignore` settings it started with, so after changing them run `octo kill-server`
   (the panes come back at the next start). A new `prefix` or `theme` edited by hand
   applies the next time you attach.
 - If a saved pane's profile is no longer in the file, that pane isn't restored (the

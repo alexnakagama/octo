@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -32,6 +33,28 @@ pub struct Config {
     pub overlap_ignore: Option<Vec<String>>,
     /// Let the daemon look for a newer release once a day (default on).
     pub update_check: bool,
+    /// The phone view, from the `[web]` section.
+    pub web: Web,
+}
+
+/// Where the daemon serves the phone view, and whether it does from the start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Web {
+    /// Default off.
+    pub enabled: bool,
+    pub bind: IpAddr,
+    /// 0 picks a free port.
+    pub port: u16,
+}
+
+impl Default for Web {
+    fn default() -> Self {
+        Web {
+            enabled: false,
+            bind: Ipv4Addr::UNSPECIFIED.into(),
+            port: 7878,
+        }
+    }
 }
 
 impl Default for Config {
@@ -48,6 +71,7 @@ impl Default for Config {
             profiles: Vec::new(),
             overlap_ignore: None,
             update_check: true,
+            web: Web::default(),
         }
     }
 }
@@ -75,6 +99,16 @@ struct RawConfig {
     icons: Option<String>,
     #[serde(default, rename = "icon")]
     icon: Vec<RawIcon>,
+    #[serde(default)]
+    web: RawWeb,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWeb {
+    enabled: Option<bool>,
+    port: Option<u16>,
+    bind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -245,6 +279,7 @@ fn parse(text: &str) -> Result<Config> {
         });
     }
     let icons = parse_icons(raw.icons.as_deref(), raw.icon)?;
+    let web = parse_web(raw.web)?;
     Ok(Config {
         prefix,
         notify_cmd: raw.notify_cmd,
@@ -257,6 +292,22 @@ fn parse(text: &str) -> Result<Config> {
         profiles,
         overlap_ignore: raw.overlap_ignore,
         update_check: raw.update_check.unwrap_or(true),
+        web,
+    })
+}
+
+fn parse_web(raw: RawWeb) -> Result<Web> {
+    let default = Web::default();
+    let bind = match raw.bind {
+        Some(text) => text
+            .parse()
+            .with_context(|| format!("invalid web bind `{text}`: expected an IP address"))?,
+        None => default.bind,
+    };
+    Ok(Web {
+        enabled: raw.enabled.unwrap_or(default.enabled),
+        bind,
+        port: raw.port.unwrap_or(default.port),
     })
 }
 
@@ -312,6 +363,30 @@ mod tests {
         assert_eq!(config.icons, IconSet::default());
         assert_eq!(config.icons.style, IconStyle::Unicode);
         assert!(config.profiles.is_empty());
+        assert_eq!(config.web, Web::default());
+    }
+
+    #[test]
+    fn the_web_section_is_read() {
+        let config = parse("[web]\nenabled = true\nport = 0\nbind = \"::1\"").unwrap();
+        assert_eq!(
+            config.web,
+            Web {
+                enabled: true,
+                bind: "::1".parse().unwrap(),
+                port: 0,
+            }
+        );
+        let config = parse("[web]\nenabled = true").unwrap();
+        assert_eq!(config.web.bind, Web::default().bind);
+        assert_eq!(config.web.port, 7878);
+    }
+
+    #[test]
+    fn a_bad_web_section_is_an_error() {
+        assert!(error("[web]\nbind = \"localhost\"").contains("invalid web bind `localhost`"));
+        assert!(error("[web]\nport = 70000").contains("port"));
+        assert!(error("[web]\ntoken = \"x\"").contains("token"));
     }
 
     #[test]

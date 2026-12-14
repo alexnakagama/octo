@@ -582,6 +582,21 @@ pub enum ClientMsg {
         pane: PaneId,
         name: String,
     },
+    /// Turn the phone view web page on or off; the reply is
+    /// [`ServerMsg::Web`].
+    SetWeb {
+        enabled: bool,
+    },
+}
+
+/// Whether the daemon is serving the phone view, and where.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebStatus {
+    pub enabled: bool,
+    /// The address to open, token included, while it is being served.
+    pub url: Option<String>,
+    /// Why the page could not be served.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -667,6 +682,9 @@ pub enum ServerMsg {
     UpdateAvailable {
         latest: String,
     },
+    /// The phone view's status, pushed to attached clients and sent in reply
+    /// to [`ClientMsg::SetWeb`].
+    Web(WebStatus),
 }
 
 #[cfg(test)]

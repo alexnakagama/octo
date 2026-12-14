@@ -4,7 +4,7 @@
 
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use octo_client::{ClientError, Connection, connect};
 use octo_core::profile;
@@ -13,13 +13,20 @@ use octo_protocol::{
     ServerMsg, Size, SpawnRequest, SubagentOp, TodoItem, TodoOp, TodoProgress, TodoStatus, WaitFor,
     WorkspaceId,
 };
-use octo_server::{Notifier, ServerConfig, run};
+use octo_server::{Notifier, ServerConfig, WebConfig, run};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 async fn start_server() -> (tempfile::TempDir, PathBuf) {
     start_server_with(Notifier::Off).await
 }
 
 async fn start_server_with(notifier: Notifier) -> (tempfile::TempDir, PathBuf) {
+    start(notifier, false).await
+}
+
+/// With `web`, the daemon can serve the phone view on a free local port.
+async fn start(notifier: Notifier, web: bool) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("test.sock");
     let config = ServerConfig {
@@ -30,6 +37,12 @@ async fn start_server_with(notifier: Notifier) -> (tempfile::TempDir, PathBuf) {
         profiles: profile::builtin(),
         overlap_ignore: octo_core::default_ignore(),
         update_cache: None,
+        web: web.then(|| WebConfig {
+            enabled: false,
+            bind: std::net::Ipv4Addr::LOCALHOST.into(),
+            port: 0,
+            token_path: dir.path().join("web-token"),
+        }),
     };
     tokio::spawn(run(config));
     wait_for(&socket).await;
@@ -771,6 +784,7 @@ async fn restore_brings_panes_back_after_a_restart() {
         profiles: profile::builtin(),
         overlap_ignore: octo_core::default_ignore(),
         update_cache: None,
+        web: None,
     };
 
     let server = tokio::spawn(run(config.clone()));
@@ -993,6 +1007,7 @@ async fn workspaces_survive_a_restart() {
         profiles: profile::builtin(),
         overlap_ignore: octo_core::default_ignore(),
         update_cache: None,
+        web: None,
     };
 
     let server = tokio::spawn(run(config.clone()));
@@ -1090,6 +1105,7 @@ async fn a_newer_release_sends_an_update_notice() {
         profiles: profile::builtin(),
         overlap_ignore: octo_core::default_ignore(),
         update_cache: Some(cache),
+        web: None,
     };
     tokio::spawn(run(config));
     wait_for(&socket).await;
@@ -1103,4 +1119,82 @@ async fn a_newer_release_sends_an_update_notice() {
         )
         .await;
     }
+}
+
+/// Waits for connections to `address` to be refused. A process that another
+/// test is starting holds the closed listener's socket until it execs.
+async fn refused(address: &str) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while TcpStream::connect(address).await.is_ok() {
+        assert!(Instant::now() < until, "{address} still accepts");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Sends one HTTP request line and returns the whole response.
+async fn http(address: &str, line: &str) -> String {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let request = format!("{line}\r\nHost: x\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await.unwrap();
+    reply
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_view_is_served_to_the_token_holder_until_turned_off() {
+    let (_dir, socket) = start(Notifier::Off, true).await;
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+    recv_until(
+        &mut attach,
+        |m| matches!(m, ServerMsg::Web(s) if !s.enabled),
+    )
+    .await;
+    let mut ctl = control(&socket).await;
+    let spawn = sh("echo web-$((40+2)); sleep 30");
+    let ServerMsg::Spawned { pane } = ctl.request(&spawn).await.unwrap() else {
+        panic!("not spawned");
+    };
+    capture_until(&mut ctl, pane, "web-42").await;
+
+    let on = ClientMsg::SetWeb { enabled: true };
+    let ServerMsg::Web(status) = ctl.request(&on).await.unwrap() else {
+        panic!("no web status");
+    };
+    assert!(status.enabled, "{status:?}");
+    recv_until(
+        &mut attach,
+        |m| matches!(m, ServerMsg::Web(s) if *s == status),
+    )
+    .await;
+    let url = status.url.unwrap();
+    let (address, token) = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split_once("/?t="))
+        .unwrap();
+
+    let denied = http(address, "GET /api/status HTTP/1.1").await;
+    assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+    let listed = http(address, &format!("GET /api/status?t={token} HTTP/1.1")).await;
+    assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
+    let (_, body) = listed.split_once("\r\n\r\n").unwrap();
+    let json: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(json["panes"][0]["id"], pane.0);
+    let line = format!("GET /api/panes/{pane}/tail?t={token} HTTP/1.1");
+    let tail = http(address, &line).await;
+    assert!(tail.contains("web-42"), "{tail}");
+    let posted = http(address, &format!("POST /?t={token} HTTP/1.1")).await;
+    assert!(posted.starts_with("HTTP/1.1 405"), "{posted}");
+
+    // Asked by the attached client itself, which is answered too.
+    attach
+        .send(&ClientMsg::SetWeb { enabled: false })
+        .await
+        .unwrap();
+    recv_until(
+        &mut attach,
+        |m| matches!(m, ServerMsg::Web(s) if !s.enabled),
+    )
+    .await;
+    refused(address).await;
 }

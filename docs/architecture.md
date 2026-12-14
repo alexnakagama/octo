@@ -38,7 +38,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0042](decisions/0042-todo-progress.md) (todo progress),
 [0043](decisions/0043-profile-icons.md) (profile icons),
 [0047](decisions/0047-codex-support.md) (Codex hook and resume),
-[0048](decisions/0048-codex-approvals.md) (Codex approval prompts and hooks).
+[0048](decisions/0048-codex-approvals.md) (Codex approval prompts and hooks),
+[0051](decisions/0051-phone-view.md) (phone view).
 
 ## Processes
 
@@ -64,6 +65,9 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
   read by the `octo` binary at startup ([ADR 0009](decisions/0009-config-file.md)).
   The binary writes back only `theme`, when the user applies one in the picker
   ([ADR 0020](decisions/0020-theme-picker.md)).
+- Phone view (off by default): the daemon can also serve a read-only status page over
+  plain HTTP on the LAN, protected by the token in `<session>.web-token`, next to the
+  saved panes ([ADR 0051](decisions/0051-phone-view.md)).
 - A client and daemon with different `PROTOCOL_VERSION`s refuse each other.
   `octo kill-server` still works then: it sends the daemon SIGTERM.
 
@@ -73,7 +77,7 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 |-----------------|-------------------------------------------------------------|--------------|
 | `octo-protocol` | `ClientMsg`/`ServerMsg`, framing, `PROTOCOL_VERSION`, paths | `src/messages.rs`, `src/frame.rs` |
 | `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state, git worktrees (diff, merge, update, discard, pull requests), the saved-panes file, workspaces | `src/engine.rs`, `src/pane.rs`, `src/worktree.rs`, `src/pr.rs`, `src/manifest.rs` |
-| `octo-server`   | Socket listener, one task per connection, resync, periodic tasks | `src/lib.rs` (`run`), `src/connection.rs` |
+| `octo-server`   | Socket listener, one task per connection, resync, periodic tasks, phone view | `src/lib.rs` (`run`), `src/connection.rs`, `src/web.rs` |
 | `octo-client`   | Connect + handshake, autostart, typed send/recv             | `src/lib.rs` |
 | `octo-tui`      | `App` state (pure), layout/drawing, diff view, key encoding, mirrors | `src/app.rs`, `src/view.rs`, `src/diff.rs`, `src/lib.rs` (`run`) |
 | `octo`          | CLI: attach, server, new, ls, send, wait, capture, diff, hook, kill-server | `src/main.rs`, `src/hook.rs` |
@@ -167,6 +171,12 @@ failing logs and review comments, which the client turns into a prompt, shows, a
 sends as `Input`. `CleanUpPr` removes a merged PR's pane, worktree and branch if
 nothing would be lost ([ADR 0028](decisions/0028-pr-tracking.md)).
 
+**Phone view.** `web.rs` answers `GET` requests from the engine's `panes()`,
+`workspaces()` and `capture()`. The daemon's main loop owns the listener: a
+connection's `SetWeb` goes to it over a channel, and the resulting `WebStatus` reaches
+every attached client through a `watch` channel
+([ADR 0051](decisions/0051-phone-view.md)).
+
 **Scripting.** `octo wait` sends `Wait` on a Control connection. The server subscribes
 to engine events before reading the pane's state, then answers `Waited` when the
 state matches (`--change` first requires leaving the starting state). `Capture`
@@ -182,7 +192,8 @@ running until the state matches or the pane goes away
   measures worktree changes on a blocking thread; one task that saves the panes;
   unless notifications are off, one task that watches for panes to notify about, plus
   a short-lived task per notifier process; one task that polls pull requests, on a new
-  thread each time. A resumed pane also gets a thread that watches it for 2 s, to start
+  thread each time. While the phone view is on, one task accepts its connections, with up
+  to 16 short-lived tasks serving them. A resumed pane also gets a thread that watches it for 2 s, to start
   it fresh if resuming fails. Each `OpenPr`, `PrFeedback` and `CleanUpPr` gets a thread
   of its own. Shutdown doesn't wait for these `gh` threads.
 - Client: one input thread (crossterm `read`), one server-reader task, and the main

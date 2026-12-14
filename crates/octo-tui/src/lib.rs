@@ -14,6 +14,7 @@ mod logo;
 mod mirror;
 mod notify;
 mod palette;
+mod phone;
 mod review;
 mod search;
 mod select;

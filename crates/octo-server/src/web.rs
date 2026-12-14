@@ -1,0 +1,661 @@
+//! The phone view: a read-only status page served over HTTP to whoever holds
+//! the session's token. Only `GET` is understood, and every connection closes
+//! after one response.
+
+use std::fs::{DirBuilder, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use octo_core::Engine;
+use octo_protocol::{PaneId, PaneInfo, WebStatus, now_ms};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::task::{JoinHandle, JoinSet};
+
+/// The page a phone opens.
+const PAGE: &str = include_str!("web/index.html");
+
+/// How many screen lines the page shows for a pane.
+const TAIL_LINES: usize = 30;
+
+/// The longest request head that is read.
+const MAX_HEAD: usize = 8 * 1024;
+
+/// How long a connection has to send its request and take the response.
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many connections are served at once; the rest wait to be accepted.
+const MAX_CONNECTIONS: usize = 16;
+
+/// Where and whether the phone view is served.
+#[derive(Debug, Clone)]
+pub struct WebConfig {
+    /// Serve it as soon as the daemon starts.
+    pub enabled: bool,
+    pub bind: IpAddr,
+    /// 0 picks a free port.
+    pub port: u16,
+    /// The file holding the secret that requests must carry.
+    pub token_path: PathBuf,
+}
+
+/// A connection asking to turn the phone view on or off.
+pub(crate) struct WebRequest {
+    pub(crate) enabled: bool,
+    pub(crate) reply: oneshot::Sender<WebStatus>,
+}
+
+/// What a client connection uses the phone view through; the daemon's main
+/// loop owns the [`WebControl`] that serves the requests.
+#[derive(Clone)]
+pub(crate) struct WebHandle {
+    pub(crate) requests: mpsc::Sender<WebRequest>,
+    pub(crate) status: watch::Receiver<WebStatus>,
+}
+
+impl WebHandle {
+    /// The status after turning the page on or off, or `None` if the daemon
+    /// is shutting down.
+    pub(crate) async fn set(&self, enabled: bool) -> Option<WebStatus> {
+        let (reply, status) = oneshot::channel();
+        let request = WebRequest { enabled, reply };
+        self.requests.send(request).await.ok()?;
+        status.await.ok()
+    }
+}
+
+/// Turns the phone view on and off, and tells subscribers where it is.
+pub(crate) struct WebControl {
+    config: Option<WebConfig>,
+    engine: Engine,
+    /// Accepts connections while the page is on; aborting it also aborts them.
+    listener: Option<JoinHandle<()>>,
+    status: watch::Sender<WebStatus>,
+}
+
+impl WebControl {
+    /// Off, whatever the config says, until [`WebControl::set`].
+    pub(crate) fn new(config: Option<WebConfig>, engine: Engine) -> Self {
+        WebControl {
+            config,
+            engine,
+            listener: None,
+            status: watch::channel(WebStatus::default()).0,
+        }
+    }
+
+    /// Whether the config asks for the page from the start.
+    pub(crate) fn wanted_at_start(&self) -> bool {
+        self.config.as_ref().is_some_and(|config| config.enabled)
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<WebStatus> {
+        self.status.subscribe()
+    }
+
+    /// Starts or stops serving, and returns the status that results. Failing
+    /// to start is reported in it.
+    pub(crate) async fn set(&mut self, on: bool) -> WebStatus {
+        let status = match (on, self.listener.is_some()) {
+            (true, true) => return self.status.borrow().clone(),
+            (true, false) => self.start().await.unwrap_or_else(|error| {
+                tracing::warn!("cannot serve the phone view: {error}");
+                WebStatus {
+                    error: Some(error),
+                    ..WebStatus::default()
+                }
+            }),
+            (false, _) => {
+                if let Some(task) = self.listener.take() {
+                    task.abort();
+                    // Awaited, so the port is closed before anyone is told.
+                    let _ = task.await;
+                }
+                WebStatus::default()
+            }
+        };
+        self.status.send_replace(status.clone());
+        status
+    }
+
+    async fn start(&mut self) -> Result<WebStatus, String> {
+        let config = self.config.as_ref().ok_or("the phone view is not set up")?;
+        let token = load_or_create_token(&config.token_path)
+            .map_err(|e| format!("cannot use {}: {e}", config.token_path.display()))?;
+        let address = SocketAddr::new(config.bind, config.port);
+        let cannot_listen = |e: io::Error| format!("cannot listen on {address}: {e}");
+        let listener = TcpListener::bind(address).await.map_err(cannot_listen)?;
+        let port = listener.local_addr().map_err(cannot_listen)?.port();
+
+        let mut error = None;
+        let host = if config.bind.is_unspecified() {
+            lan_ip().unwrap_or_else(|| {
+                error = Some("no LAN address found; use this computer's own".to_owned());
+                config.bind
+            })
+        } else {
+            config.bind
+        };
+        let url = format!("http://{}/?t={token}", SocketAddr::new(host, port));
+        tracing::info!(%address, port, "serving the phone view");
+        self.listener = Some(tokio::spawn(accept(
+            listener,
+            self.engine.clone(),
+            token.into(),
+        )));
+        Ok(WebStatus {
+            enabled: true,
+            url: Some(url),
+            error,
+        })
+    }
+}
+
+impl Drop for WebControl {
+    fn drop(&mut self) {
+        if let Some(task) = self.listener.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn accept(listener: TcpListener, engine: Engine, token: Arc<str>) {
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut connections = JoinSet::new();
+    loop {
+        // Fails only once the semaphore is closed, which never happens.
+        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+            return;
+        };
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let engine = engine.clone();
+                let token = Arc::clone(&token);
+                connections.spawn(async move {
+                    let _permit = permit;
+                    match tokio::time::timeout(TIMEOUT, serve(stream, &engine, &token)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => tracing::debug!("web connection ended: {e}"),
+                        Err(_) => tracing::debug!("web connection timed out"),
+                    }
+                });
+            }
+            Err(e) => {
+                tracing::warn!("web accept failed: {e}");
+                // Running out of descriptors would otherwise spin here.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        // Drops the finished ones.
+        while connections.try_join_next().is_some() {}
+    }
+}
+
+/// Answers the one request of a connection.
+async fn serve(mut stream: TcpStream, engine: &Engine, token: &str) -> io::Result<()> {
+    let mut head = Vec::new();
+    let mut chunk = [0; 1024];
+    // The whole head is read: closing with input unread would reset the
+    // connection and could lose the response.
+    let complete = loop {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            break false;
+        }
+        head.extend_from_slice(&chunk[..read]);
+        if head.len() > MAX_HEAD {
+            break false;
+        }
+        if head.windows(4).any(|w| w == b"\r\n\r\n") {
+            break true;
+        }
+    };
+    let reply = if complete {
+        answer(engine, &head, token, now_ms())
+    } else {
+        refusal(Reject::BadRequest.code())
+    };
+    stream.write_all(&reply).await?;
+    stream.shutdown().await
+}
+
+/// The address other machines on the network reach this one at. Connecting a
+/// UDP socket only picks a route: nothing is sent.
+fn lan_ip() -> Option<IpAddr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_unspecified()).then_some(ip)
+}
+
+/// The token saved at `path`, or a new one saved there for next time. Only its
+/// owner can read the file.
+fn load_or_create_token(path: &Path) -> io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(saved) => {
+            let saved = saved.trim();
+            if saved.len() == 32 && saved.bytes().all(|b| b.is_ascii_hexdigit()) {
+                std::fs::set_permissions(path, Permissions::from_mode(0o600))?;
+                return Ok(saved.to_owned());
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut secret = [0; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
+    let token = format!("{:032x}", u128::from_be_bytes(secret));
+    if let Some(dir) = path.parent() {
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // The mode above applies only to a file that did not exist.
+    file.set_permissions(Permissions::from_mode(0o600))?;
+    file.write_all(token.as_bytes())?;
+    Ok(token)
+}
+
+/// What a request asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Page,
+    Status,
+    Tail(PaneId),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Req {
+    route: Route,
+    token: Option<String>,
+}
+
+/// Why a request is not served, apart from its token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reject {
+    BadRequest,
+    NotFound,
+    Method,
+}
+
+impl Reject {
+    fn code(self) -> u16 {
+        match self {
+            Reject::BadRequest => 400,
+            Reject::NotFound => 404,
+            Reject::Method => 405,
+        }
+    }
+}
+
+/// Reads the request line; the headers after it are ignored.
+fn parse_head(head: &[u8]) -> Result<Req, Reject> {
+    let end = head.iter().position(|&b| b == b'\n');
+    let line = end.map(|end| &head[..end]).ok_or(Reject::BadRequest)?;
+    let line = std::str::from_utf8(line).map_err(|_| Reject::BadRequest)?;
+    let mut words = line.trim_end_matches('\r').split(' ');
+    let (Some(method), Some(target), Some(version), None) =
+        (words.next(), words.next(), words.next(), words.next())
+    else {
+        return Err(Reject::BadRequest);
+    };
+    if !version.starts_with("HTTP/1.") {
+        return Err(Reject::BadRequest);
+    }
+    if method != "GET" {
+        return Err(Reject::Method);
+    }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let route = match path {
+        "/" => Route::Page,
+        "/api/status" => Route::Status,
+        _ => path
+            .strip_prefix("/api/panes/")
+            .and_then(|rest| rest.strip_suffix("/tail"))
+            .and_then(|id| id.parse().ok())
+            .map(Route::Tail)
+            .ok_or(Reject::NotFound)?,
+    };
+    let token = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("t="))
+        .map(str::to_owned);
+    Ok(Req { route, token })
+}
+
+/// Compares in a time that depends only on the lengths, so a response's delay
+/// says nothing about how much of a guess was right.
+fn token_ok(given: &str, want: &str) -> bool {
+    if want.is_empty() || given.len() != want.len() {
+        return false;
+    }
+    let differing = given
+        .bytes()
+        .zip(want.bytes())
+        .fold(0, |acc, (a, b)| acc | (a ^ b));
+    std::hint::black_box(differing) == 0
+}
+
+/// The workspaces and panes as the page shows them.
+fn status_json(engine: &Engine, now_ms: u64) -> Value {
+    let workspaces: Vec<Value> = engine
+        .workspaces()
+        .iter()
+        .map(|ws| json!({ "id": ws.id.0, "name": ws.name }))
+        .collect();
+    let panes: Vec<Value> = engine
+        .panes()
+        .iter()
+        .map(|pane| pane_json(pane, now_ms))
+        .collect();
+    json!({ "workspaces": workspaces, "panes": panes })
+}
+
+fn pane_json(pane: &PaneInfo, now_ms: u64) -> Value {
+    let todos = pane
+        .todos
+        .as_ref()
+        .map(|todos| json!({ "done": todos.done, "total": todos.total, "current": todos.current }));
+    let pr = pane
+        .pr
+        .as_ref()
+        .map(|pr| json!({ "number": pr.number, "url": pr.url }));
+    json!({
+        "id": pane.id.0,
+        "name": pane.name,
+        "workspace": pane.workspace.0,
+        "profile": pane.profile,
+        "state": pane.state.label(),
+        "since_s": now_ms.saturating_sub(pane.state_since) / 1000,
+        "activity": pane.activity.as_ref().map(|a| &a.text),
+        "todos": todos,
+        "branch": pane.branch,
+        "pr": pr,
+    })
+}
+
+/// The last `lines` lines of the pane's screen, or `None` without such a pane.
+fn tail_text(engine: &Engine, pane: PaneId, lines: usize) -> Option<String> {
+    let text = engine.capture(pane, false)?;
+    let all: Vec<&str> = text.lines().collect();
+    Some(all[all.len().saturating_sub(lines)..].join("\n"))
+}
+
+/// A whole response, after which the connection is closed.
+fn response(code: u16, ctype: &str, body: &[u8]) -> Vec<u8> {
+    let reason = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Error",
+    };
+    let mut out = format!(
+        "HTTP/1.1 {code} {reason}\r\n\
+         Content-Type: {ctype}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+/// The response to the request starting with `head`, from someone who must
+/// know `token`.
+fn answer(engine: &Engine, head: &[u8], token: &str, now_ms: u64) -> Vec<u8> {
+    let req = match parse_head(head) {
+        Ok(req) => req,
+        Err(reject) => return refusal(reject.code()),
+    };
+    if !req.token.is_some_and(|given| token_ok(&given, token)) {
+        return refusal(403);
+    }
+    match req.route {
+        Route::Page => response(200, "text/html; charset=utf-8", PAGE.as_bytes()),
+        Route::Status => {
+            let body = status_json(engine, now_ms).to_string();
+            response(200, "application/json", body.as_bytes())
+        }
+        Route::Tail(pane) => match tail_text(engine, pane, TAIL_LINES) {
+            Some(text) => response(200, "text/plain; charset=utf-8", text.as_bytes()),
+            None => refusal(404),
+        },
+    }
+}
+
+/// A response that carries only its status code.
+fn refusal(code: u16) -> Vec<u8> {
+    response(code, "text/plain", b"")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use octo_core::EngineConfig;
+    use octo_protocol::SpawnRequest;
+
+    use super::*;
+
+    fn req(line: &str) -> Result<Req, Reject> {
+        parse_head(format!("{line}\r\nHost: x\r\n\r\n").as_bytes())
+    }
+
+    #[test]
+    fn parses_the_three_routes() {
+        let page = req("GET /?t=abc HTTP/1.1").unwrap();
+        assert_eq!(page.route, Route::Page);
+        assert_eq!(page.token.as_deref(), Some("abc"));
+        let status = req("GET /api/status?x=1&t=abc HTTP/1.0").unwrap();
+        assert_eq!(status.route, Route::Status);
+        assert_eq!(status.token.as_deref(), Some("abc"));
+        let tail = req("GET /api/panes/7/tail HTTP/1.1").unwrap();
+        assert_eq!(tail.route, Route::Tail(PaneId(7)));
+        assert_eq!(tail.token, None);
+    }
+
+    #[test]
+    fn refuses_what_it_does_not_serve() {
+        assert_eq!(req("POST /?t=abc HTTP/1.1"), Err(Reject::Method));
+        assert_eq!(req("GET /nope HTTP/1.1"), Err(Reject::NotFound));
+        assert_eq!(req("GET /api/panes/x/tail HTTP/1.1"), Err(Reject::NotFound));
+        assert_eq!(req("GET / SPDY/3"), Err(Reject::BadRequest));
+        assert_eq!(req("GET /"), Err(Reject::BadRequest));
+        assert_eq!(parse_head(b"GET / HTTP/1.1"), Err(Reject::BadRequest));
+        assert_eq!(parse_head(b"\xff\xfe\n"), Err(Reject::BadRequest));
+    }
+
+    #[test]
+    fn token_must_match_exactly() {
+        assert!(token_ok("abc", "abc"));
+        assert!(!token_ok("abd", "abc"));
+        assert!(!token_ok("ab", "abc"));
+        assert!(!token_ok("abcd", "abc"));
+        assert!(!token_ok("", ""));
+    }
+
+    #[test]
+    fn responses_are_not_cached_and_close() {
+        let text = String::from_utf8(response(403, "text/plain", b"no")).unwrap();
+        assert!(text.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+        assert!(text.contains("Content-Length: 2\r\n"));
+        assert!(text.contains("Cache-Control: no-store\r\n"));
+        assert!(text.contains("Connection: close\r\n"));
+        assert!(text.ends_with("\r\n\r\nno"));
+    }
+
+    fn control(dir: &Path, port: u16) -> WebControl {
+        let config = WebConfig {
+            enabled: false,
+            bind: Ipv4Addr::LOCALHOST.into(),
+            port,
+            token_path: dir.join("state/web-token"),
+        };
+        WebControl::new(Some(config), Engine::new(EngineConfig::default()))
+    }
+
+    /// The `host:port` and the token of an advertised URL.
+    fn split_url(url: &str) -> (&str, &str) {
+        url.strip_prefix("http://")
+            .and_then(|rest| rest.split_once("/?t="))
+            .unwrap()
+    }
+
+    async fn exchange(address: &str, request: &[u8]) -> String {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(request).await.unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        reply
+    }
+
+    /// Waits for connections to `address` to be refused. A process that another
+    /// test is starting holds the closed listener's socket until it execs.
+    async fn refused(address: &str) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while TcpStream::connect(address).await.is_ok() {
+            assert!(Instant::now() < until, "{address} still accepts");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn serves_until_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut web = control(dir.path(), 0);
+        let status = web.set(true).await;
+        assert!(status.enabled);
+        assert_eq!(status.error, None);
+        assert_eq!(*web.subscribe().borrow(), status);
+        assert_eq!(web.set(true).await, status);
+
+        let (address, token) = split_url(status.url.as_deref().unwrap());
+        assert!(!address.ends_with(":0"));
+        let request = format!("GET /api/status?t={token} HTTP/1.1\r\nHost: x\r\n\r\n");
+        let reply = exchange(address, request.as_bytes()).await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+
+        assert_eq!(web.set(false).await, WebStatus::default());
+        refused(address).await;
+    }
+
+    #[tokio::test]
+    async fn refuses_an_endless_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut web = control(dir.path(), 0);
+        let status = web.set(true).await;
+        let (address, _) = split_url(status.url.as_deref().unwrap());
+        let reply = exchange(address, &[b'a'; MAX_HEAD + 1]).await;
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn a_taken_port_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let status = control(dir.path(), port).set(true).await;
+        assert!(!status.enabled);
+        assert_eq!(status.url, None);
+        assert!(status.error.unwrap().contains("cannot listen"));
+    }
+
+    #[test]
+    fn the_token_is_kept_and_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state/web-token");
+        let token = load_or_create_token(&path).unwrap();
+        assert_eq!(token.len(), 32);
+        assert_eq!(load_or_create_token(&path).unwrap(), token);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        std::fs::write(&path, "guessable").unwrap();
+        assert_ne!(load_or_create_token(&path).unwrap(), "guessable");
+    }
+
+    #[test]
+    fn serves_the_page_only_with_the_token() {
+        let engine = Engine::new(EngineConfig::default());
+        let get = |line: &str| {
+            let head = format!("{line}\r\n\r\n");
+            String::from_utf8(answer(&engine, head.as_bytes(), "secret", 0)).unwrap()
+        };
+        let page = get("GET /?t=secret HTTP/1.1");
+        assert!(page.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(page.contains("Content-Type: text/html"));
+        assert!(page.ends_with(PAGE));
+        assert!(get("GET / HTTP/1.1").starts_with("HTTP/1.1 403"));
+        assert!(get("GET /?t=guess HTTP/1.1").starts_with("HTTP/1.1 403"));
+        assert!(get("GET /api/panes/9/tail?t=secret HTTP/1.1").starts_with("HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn page_never_parses_text_as_markup() {
+        for sink in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            assert!(!PAGE.contains(sink), "the page uses {sink}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_panes_and_their_screens() {
+        let engine = Engine::new(EngineConfig::default());
+        let ws = engine.create_workspace(Some("api".into()), None);
+        let id = engine
+            .spawn(SpawnRequest {
+                command: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "printf 'one\\ntwo\\nthree\\n'; sleep 30".into(),
+                ],
+                workspace: Some(ws),
+                ..SpawnRequest::profile("test")
+            })
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !tail_text(&engine, id, 30).is_some_and(|t| t.contains("three")) {
+            assert!(Instant::now() < until, "no output from the pane");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(tail_text(&engine, id, 2).as_deref(), Some("two\nthree"));
+        assert_eq!(tail_text(&engine, PaneId(999), 2), None);
+
+        let since = engine.panes()[0].state_since;
+        let status = status_json(&engine, since + 5_000);
+        let pane = &status["panes"][0];
+        assert_eq!(pane["id"], id.0);
+        assert_eq!(pane["workspace"], ws.0);
+        assert_eq!(pane["since_s"], 5);
+        assert_eq!(pane["todos"], Value::Null);
+        let names: Vec<&Value> = status["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| &w["name"])
+            .collect();
+        assert!(names.contains(&&json!("api")));
+        engine.shutdown();
+    }
+}

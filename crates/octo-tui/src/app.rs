@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use octo_client::Welcome;
 use octo_protocol::{
     Activity, ActivityKind, AgentState, BaseStatus, ClientMsg, PaneId, PaneInfo, PaneSize,
-    PrChecks, PrFeedback, PrState, PrTrouble, ServerMsg, Size, SpawnRequest, WorkspaceId,
-    WorkspaceInfo,
+    PrChecks, PrFeedback, PrState, PrTrouble, ServerMsg, Size, SpawnRequest, WebStatus,
+    WorkspaceId, WorkspaceInfo,
 };
 use octo_protocol::{paths, version};
 use ratatui::crossterm::event::{
@@ -174,6 +174,8 @@ pub enum Mode {
     /// Reading what would be sent about a pull request, held in
     /// [`App::pr_preview`].
     PrPreview,
+    /// Looking at how to open the phone view, held in [`App::web`].
+    PhoneView,
     /// Reading the help screen, `scroll` rows down.
     Help {
         scroll: usize,
@@ -644,6 +646,8 @@ pub struct App {
     pub server_version: String,
     /// A release newer than this client, as the daemon announced it.
     pub latest_version: Option<String>,
+    /// The phone view's status, once the daemon has sent it.
+    pub web: Option<WebStatus>,
     pub pr_preview: Option<PrPreview>,
     flash: Option<(String, Instant)>,
     /// The size each pane was last asked to be.
@@ -721,6 +725,7 @@ impl App {
             help_bounds: (usize::MAX, 1),
             server_version: welcome.server_version,
             latest_version: None,
+            web: None,
             pr_preview: None,
             flash: None,
             sent_sizes: HashMap::new(),
@@ -1292,6 +1297,7 @@ impl App {
             | ServerMsg::Ok
             | ServerMsg::Waited(_)
             | ServerMsg::Captured { .. } => {}
+            ServerMsg::Web(status) => self.web = Some(status),
             ServerMsg::UpdateAvailable { latest } => {
                 // This client may already be newer than the daemon.
                 if version::is_newer(&latest, env!("CARGO_PKG_VERSION")) {
@@ -1418,6 +1424,18 @@ impl App {
             KeyCode::PageUp => self.scroll_pr_preview(-page),
             KeyCode::Home | KeyCode::Char('g') => self.scroll_pr_preview(isize::MIN),
             KeyCode::End | KeyCode::Char('G') => self.scroll_pr_preview(isize::MAX),
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn on_key_phone_view(&mut self, key: KeyEvent) -> Vec<Action> {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
+            KeyCode::Char('t') => {
+                let on = self.web.as_ref().is_some_and(|w| w.enabled);
+                return vec![Action::Send(ClientMsg::SetWeb { enabled: !on })];
+            }
             _ => {}
         }
         Vec::new()
@@ -2288,6 +2306,7 @@ impl App {
             Mode::Menu { on, selected } => self.on_key_menu(key, on, selected),
             Mode::ThemePick { selected } => self.on_key_theme_pick(key, selected),
             Mode::PrPreview => self.on_key_pr_preview(key),
+            Mode::PhoneView => self.on_key_phone_view(key),
             Mode::Help { scroll } => self.on_key_help(key, scroll),
             Mode::Palette { selected } => self.on_key_palette(key, selected),
         }
@@ -3406,6 +3425,7 @@ impl App {
             }
             Command::Sidebar => self.wide_sidebar = !self.wide_sidebar,
             Command::Theme => self.open_theme_pick(),
+            Command::PhoneView => self.mode = Mode::PhoneView,
             Command::Help => self.mode = Mode::Help { scroll: 0 },
             Command::Zoom => self.zoomed = !self.zoomed,
             Command::Scroll => {
@@ -4341,6 +4361,31 @@ mod tests {
             latest: "999.0.0".into(),
         });
         assert_eq!(a.latest_version.as_deref(), Some("999.0.0"));
+    }
+
+    #[test]
+    fn phone_view_opens_toggles_and_closes() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('W')));
+        assert_eq!(a.mode, Mode::PhoneView);
+
+        let toggle = |a: &mut App| a.on_key(press(KeyCode::Char('t')));
+        let set = |enabled| vec![Action::Send(ClientMsg::SetWeb { enabled })];
+        assert_eq!(toggle(&mut a), set(true));
+        a.on_server(ServerMsg::Web(WebStatus {
+            enabled: true,
+            url: None,
+            error: None,
+        }));
+        assert_eq!(toggle(&mut a), set(false));
+        assert_eq!(a.mode, Mode::PhoneView);
+
+        for close in [KeyCode::Esc, KeyCode::Char('q')] {
+            a.mode = Mode::PhoneView;
+            assert!(a.on_key(press(close)).is_empty());
+            assert_eq!(a.mode, Mode::Normal);
+        }
     }
 
     #[test]

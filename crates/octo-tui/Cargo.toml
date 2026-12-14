@@ -12,6 +12,7 @@ publish.workspace = true
 crossterm.workspace = true
 octo-client.workspace = true
 octo-protocol.workspace = true
+qrcode = { version = "0.15", default-features = false }
 ratatui.workspace = true
 tokio.workspace = true
 vt100.workspace = true

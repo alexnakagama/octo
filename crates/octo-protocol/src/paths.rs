@@ -30,6 +30,12 @@ pub fn log_path(session: &str) -> PathBuf {
     runtime_dir().join(format!("{session}.log"))
 }
 
+/// Secret that a session's phone view asks for, kept beside its saved panes so
+/// a phone's bookmark survives daemon restarts.
+pub fn web_token_path(session: &str) -> PathBuf {
+    state_path(session).with_file_name(format!("{session}.web-token"))
+}
+
 /// File listing a session's panes, so they survive a daemon restart:
 /// `$XDG_STATE_HOME/octo/<session>.panes.json`, or under `~/.local/state/octo`.
 /// Unlike the runtime directory, it is kept across reboots.
