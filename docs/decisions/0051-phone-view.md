@@ -29,7 +29,7 @@ is accepted, and every connection closes after one response.
 |---|---|
 | `GET /?t=<token>` | The page, one self-contained HTML file built into the binary |
 | `GET /api/status?t=<token>` | JSON: workspaces, and each pane's state, activity, todos, branch and PR |
-| `GET /api/panes/<id>/tail?t=<token>` | The last 30 lines of the pane's screen, as text |
+| `GET /api/panes/<id>/tail?t=<token>` | The last 300 lines of the pane's history and screen, as text |
 
 A missing or wrong token gets 403, an unknown path or pane 404, another method 405 and a
 malformed or oversized request 400. A request head is limited to 8 KiB, a connection to

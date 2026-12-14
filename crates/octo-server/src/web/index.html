@@ -53,8 +53,9 @@ h2 {
 .bar { height: 6px; margin-top: 6px; border-radius: 3px; background: var(--border); }
 .fill { height: 100%; border-radius: 3px; background: var(--working); }
 pre {
-  margin: 0; padding: 8px 12px; overflow-x: auto; background: var(--dark);
-  font: 11px/1.35 ui-monospace, monospace;
+  margin: 0; padding: 8px 12px; max-height: 65vh; overflow-y: auto;
+  overscroll-behavior: contain; white-space: pre-wrap; overflow-wrap: anywhere;
+  background: var(--dark); font: 11px/1.35 ui-monospace, monospace;
 }
 .reply { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 12px; }
 .reply textarea, .reply button {
@@ -137,7 +138,7 @@ function newRow(id) {
   head.addEventListener("click", () => {
     row.tail.hidden = !row.tail.hidden;
     showReply(row);
-    if (!row.tail.hidden) loadTail(id, row);
+    if (!row.tail.hidden) loadTail(id, row, true);
   });
   return row;
 }
@@ -210,10 +211,15 @@ async function post(id, row, answer) {
   }
 }
 
-async function loadTail(id, row) {
+// Follows new output while the reader is at the bottom; leaves them be once
+// they scroll up to read history.
+async function loadTail(id, row, jump) {
   try {
     const text = await get("/api/panes/" + id + "/tail");
-    if (row.tail.textContent !== text) row.tail.textContent = text;
+    const tail = row.tail;
+    const atBottom = tail.scrollHeight - tail.scrollTop - tail.clientHeight < 24;
+    if (tail.textContent !== text) tail.textContent = text;
+    if (jump || atBottom) tail.scrollTop = tail.scrollHeight;
   } catch (e) {
     // The next status poll reports a lost connection or a closed pane.
   }

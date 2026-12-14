@@ -22,8 +22,8 @@ use tokio::task::{JoinHandle, JoinSet};
 /// The page a phone opens.
 const PAGE: &str = include_str!("web/index.html");
 
-/// How many screen lines the page shows for a pane.
-const TAIL_LINES: usize = 30;
+/// How many lines (history included) the page shows for a pane.
+const TAIL_LINES: usize = 300;
 
 /// The longest request head that is read.
 const MAX_HEAD: usize = 8 * 1024;
@@ -465,9 +465,10 @@ fn pane_json(pane: &PaneInfo, now_ms: u64) -> Value {
     })
 }
 
-/// The last `lines` lines of the pane's screen, or `None` without such a pane.
+/// The last `lines` lines of the pane's history and screen, or `None` without
+/// such a pane.
 fn tail_text(engine: &Engine, pane: PaneId, lines: usize) -> Option<String> {
-    let text = engine.capture(pane, false)?;
+    let text = engine.capture(pane, true)?;
     let all: Vec<&str> = text.lines().collect();
     Some(all[all.len().saturating_sub(lines)..].join("\n"))
 }
@@ -838,6 +839,24 @@ mod tests {
         ] {
             assert!(!PAGE.contains(sink), "the page uses {sink}");
         }
+    }
+
+    #[tokio::test]
+    async fn tail_reaches_into_history() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine
+            .spawn(SpawnRequest {
+                command: vec!["sh".into(), "-c".into(), "seq 1 200; sleep 30".into()],
+                ..SpawnRequest::profile("test")
+            })
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !tail_text(&engine, id, 300).is_some_and(|t| t.ends_with("\n200")) {
+            assert!(Instant::now() < until, "no output from the pane");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Line 1 scrolled off the screen long ago but is still in the tail.
+        assert!(tail_text(&engine, id, 300).unwrap().starts_with("1\n2\n"));
     }
 
     #[tokio::test]
