@@ -1,36 +1,64 @@
-//! Finds Codex's approval dialog on a pane's visible screen (ADR 0048). Codex
-//! words its dialogs as below; a reworded one is simply not found.
+//! Finds a Codex screen that waits for an answer on a pane's visible screen
+//! (ADR 0048): an approval dialog, or the review of untrusted hooks. Codex words
+//! them as below; a reworded one is simply not found.
 
-/// Title lines of the approval dialogs.
-const TITLES: [&str; 5] = [
-    "Would you like to run the following command?",
-    "Would you like to make the following edits?",
-    "Would you like to grant these permissions?",
-    "Would you like to send input to the existing terminal?",
-    "Do you want to approve network access to",
+/// A screen that waits for an answer: its title, and how its first choice starts.
+struct Dialog {
+    title: &'static str,
+    first_choice: &'static str,
+    /// What to report instead of the dialog's subject, if anything.
+    summary: Option<&'static str>,
+}
+
+const fn approval(title: &'static str) -> Dialog {
+    Dialog {
+        title,
+        first_choice: "1. Yes",
+        summary: None,
+    }
+}
+
+const DIALOGS: [Dialog; 6] = [
+    approval("Would you like to run the following command?"),
+    approval("Would you like to make the following edits?"),
+    approval("Would you like to grant these permissions?"),
+    approval("Would you like to send input to the existing terminal?"),
+    approval("Do you want to approve network access to"),
+    // Shown at startup when Codex doesn't trust a hook, including octo's own once
+    // it stops accepting their trust hashes. Typing into it would pick a choice.
+    Dialog {
+        title: "Hooks need review",
+        first_choice: "1. Review hooks",
+        summary: Some("Hooks need review"),
+    },
 ];
 
 /// Rows a title may be wrapped over in a narrow pane.
 const TITLE_ROWS: usize = 3;
 
-/// If `screen` shows an approval dialog, one line saying what it asks: the
-/// command, the file to be edited, or else the dialog's title.
+/// If `screen` shows an approval dialog or the hooks review, one line saying what
+/// it asks: the command, the file to be edited, or else the dialog's title.
 pub fn codex_approval(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().map(str::trim).collect();
-    let (at, title) = (0..lines.len()).rev().find_map(|at| {
+    let (at, dialog) = (0..lines.len()).rev().find_map(|at| {
         let rows = &lines[at..lines.len().min(at + TITLE_ROWS)];
         // The title must start on this row, not on a later one.
         let joined = rows.join(" ");
-        let title = TITLES
+        let dialog = DIALOGS
             .iter()
-            .find(|t| !lines[at].is_empty() && joined.starts_with(**t))?;
-        Some((at, *title))
+            .find(|d| !lines[at].is_empty() && joined.starts_with(d.title))?;
+        Some((at, dialog))
     })?;
     let body = &lines[at + 1..];
     // Without its choices it is only text that reads like a dialog.
-    let choices = body
-        .iter()
-        .position(|l| l.trim_start_matches('›').trim_start().starts_with("1. Yes"))?;
+    let choices = body.iter().position(|l| {
+        l.trim_start_matches('›')
+            .trim_start()
+            .starts_with(dialog.first_choice)
+    })?;
+    if let Some(summary) = dialog.summary {
+        return Some(summary.to_string());
+    }
     let body = &body[..choices];
     let subject = body
         .iter()
@@ -39,8 +67,8 @@ pub fn codex_approval(screen: &str) -> Option<String> {
     Some(match subject {
         Some(subject) => subject.to_string(),
         // The network title names the host, so keep the whole row.
-        None if lines[at].starts_with(title) => lines[at].to_string(),
-        None => title.to_string(),
+        None if lines[at].starts_with(dialog.title) => lines[at].to_string(),
+        None => dialog.title.to_string(),
     })
 }
 
@@ -91,6 +119,19 @@ mod tests {
         let screen = "  Would you like to run the\n  following command?\n\n  $ make\n\n  \
                       1. Yes, proceed (y)\n› 2. No (esc)\n";
         assert_eq!(codex_approval(screen).as_deref(), Some("make"));
+    }
+
+    #[test]
+    fn prompt_finds_the_hooks_review() {
+        let screen = include_str!("../tests/fixtures/codex/hooks_review.txt");
+        assert_eq!(codex_approval(screen).as_deref(), Some("Hooks need review"));
+    }
+
+    #[test]
+    fn prompt_ignores_hooks_review_text_in_a_reply() {
+        let screen = "• Codex shows Hooks need review when a hook changes.\n  \
+                      Hooks need review\n\n› 1. Yes, proceed (y)\n";
+        assert_eq!(codex_approval(screen), None);
     }
 
     #[test]

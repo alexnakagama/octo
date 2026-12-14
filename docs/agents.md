@@ -218,15 +218,17 @@ While in octo, the override hides a `notify` of your own in `config.toml`; your 
 isn't touched. Checked with codex-cli 0.177.4, whose `--help` marks `-c` as
 deprecated.
 
-**If Codex opens on `Hooks need review`**, it no longer accepts octo's trust hashes,
-probably after an update. Don't queue or send prompts to the pane: they would go to
-that screen. Set `OCTO_AGENT_HOOKS=off` and restart the daemon.
+**If Codex opens on `Hooks need review`**, either it no longer accepts octo's trust
+hashes (probably after an update) or a hook of your own is new or changed. The pane
+shows a `Hooks need review` permission prompt and queued prompts wait, but text you
+type or `octo send` still reaches the screen. If octo's hooks are the cause, set
+`OCTO_AGENT_HOOKS=off` and restart the daemon.
 
 ### Approval dialogs
 
 In every Codex pane, hooked or not, octo also looks for an approval dialog on the
 visible screen (run a command, edit files, grant permissions, network access, input to
-a terminal). While one is there, the pane shows a permission prompt and queued prompts
+a terminal), and for the `Hooks need review` screen. While one is there, the pane shows a permission prompt and queued prompts
 wait. A dialog Codex has reworded isn't found, and the network one has not been tested
 against a real screen. Other screens, such as a reply from the overview, are not
 guarded.

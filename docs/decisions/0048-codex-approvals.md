@@ -43,8 +43,9 @@ No new state or event and no protocol change.
 ## Consequences
 
 - If Codex changes how it hashes hooks, a hooked pane opens on `Hooks need review`.
-  The screen guard doesn't match that screen, so a prompt can be typed into it.
-  `OCTO_AGENT_HOOKS=off` avoids it.
+  The screen guard matches that screen too (title plus `1. Review hooks`) and reports it
+  as a `Hooks need review` permission prompt, so the queue waits. `OCTO_AGENT_HOOKS=off`
+  avoids the screen.
 - If the hooks don't run in a hooked pane but `notify` does (the user continues without
   trusting them, say), the first report turns the heuristics off and the pane shows
   waiting during later turns.

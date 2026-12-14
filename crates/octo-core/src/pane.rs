@@ -521,6 +521,21 @@ mod tests {
     }
 
     #[test]
+    fn the_hooks_review_holds_the_queue() {
+        let (mut st, now) = waiting(&["one"]);
+        st.scan_prompts = true;
+        let review = format!(
+            "\x1b[2J\x1b[H{}",
+            include_str!("../tests/fixtures/codex/hooks_review.txt")
+        );
+        let info = print(&mut st, &review, now).unwrap();
+        let activity = info.activity.unwrap();
+        assert_eq!(activity.kind, ActivityKind::Permission);
+        assert_eq!(activity.text, "Hooks need review");
+        assert_eq!(st.deliver(now), (None, false));
+    }
+
+    #[test]
     fn a_scan_that_comes_too_soon_is_made_later() {
         let (mut st, now) = waiting(&[]);
         st.scan_prompts = true;
