@@ -1,0 +1,14 @@
+{
+  "session_id": "01a2756d-a03d-74d0-b116-55638e2e4eef",
+  "turn_id": "01a2756d-a099-7072-8e1e-7c836b75885c",
+  "transcript_path": "/tmp/probe/home/sessions/2026/12/14/rollout-2026-12-14T13-40-48-01a2756d-a03d-74d0-b116-55638e2e4eef.jsonl",
+  "agent_transcript_path": "/tmp/probe/home/sessions/2026/12/14/rollout-2026-12-14T13-40-48-01a2756d-a08a-7160-85d6-19edc9b0b7b9.jsonl",
+  "cwd": "/tmp/probe/work",
+  "hook_event_name": "SubagentStop",
+  "model": "gpt-6.1-sol",
+  "permission_mode": "default",
+  "stop_hook_active": false,
+  "agent_id": "01a2756d-a08a-7160-85d6-19edc9b0b7b9",
+  "agent_type": "default",
+  "last_assistant_message": "child done"
+}

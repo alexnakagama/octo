@@ -1,0 +1,16 @@
+{
+  "session_id": "01a2756d-a03d-74d0-b116-55638e2e4eef",
+  "turn_id": "01a2756d-a049-77a3-a0f2-2bed6f2a561d",
+  "transcript_path": "/tmp/probe/home/sessions/2026/12/14/rollout-2026-12-14T13-40-48-01a2756d-a03d-74d0-b116-55638e2e4eef.jsonl",
+  "cwd": "/tmp/probe/work",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-6.1-sol",
+  "permission_mode": "default",
+  "tool_name": "collaborationspawn_agent",
+  "tool_input": {
+    "task_name": "probe_one",
+    "message": "SCRIPT:child2 do the thing"
+  },
+  "tool_response": "{\"task_name\":\"/root/probe_one\"}",
+  "tool_use_id": "call_32"
+}

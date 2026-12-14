@@ -68,6 +68,13 @@ fn thread_id(payload: &str) -> Option<String> {
     Some(id.as_str()?.to_owned())
 }
 
+/// Whether a payload comes from a Codex sub-agent's own hooks. They run with
+/// the parent's `session_id` and pane, so only `agent_id` tells them apart.
+fn from_codex_subagent(payload: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(payload)
+        .is_ok_and(|v| v.get("turn_id").is_some() && v.get("agent_id").is_some())
+}
+
 /// Where Codex saves its conversations.
 fn codex_sessions_dir() -> Option<PathBuf> {
     let set = |key| std::env::var_os(key).filter(|v| !v.is_empty());
@@ -219,6 +226,18 @@ fn todo_op(event: &str, payload: Option<&str>) -> Option<TodoOp> {
             });
             Some(TodoOp::Replace(items.collect()))
         }
+        // Codex's plan tool always sends the whole list.
+        "update_plan" if value.get("agent_id").is_none() => {
+            let items = input.get("plan")?.as_array()?;
+            let items = items.iter().enumerate().filter_map(|(n, step)| {
+                Some(TodoItem {
+                    id: n.to_string(),
+                    text: todo_text(step, "step")?,
+                    status: todo_status(step.get("status")?.as_str()?),
+                })
+            });
+            Some(TodoOp::Replace(items.collect()))
+        }
         // The new task's id is only in the response.
         "TaskCreate" => Some(TodoOp::Add(TodoItem {
             id: value
@@ -249,6 +268,10 @@ fn todo_op(event: &str, payload: Option<&str>) -> Option<TodoOp> {
 /// The change to the agent's running sub-agents, from the hook payload.
 /// A background sub-agent outlives its tool call and its turn, so its end is
 /// reported by `SubagentStop`, or by missing from a `Stop`'s task list.
+///
+/// Codex reports its agents with `SubagentStart` and `SubagentStop`. Its `Stop`
+/// lists no tasks, and stopping a running agent sends no `SubagentStop`, so
+/// `close_agent` ends one too.
 fn subagent_op(event: &str, payload: Option<&str>) -> Option<SubagentOp> {
     let value: serde_json::Value = serde_json::from_str(payload?).ok()?;
     let text = |v: &serde_json::Value, key: &str| {
@@ -258,11 +281,27 @@ fn subagent_op(event: &str, payload: Option<&str>) -> Option<SubagentOp> {
             .map(str::to_owned)
     };
     let norm = normalize(event);
+    let codex = value.get("turn_id").is_some();
     match norm.as_str() {
+        "subagentstart" if codex => Some(SubagentOp::Start {
+            id: text(&value, "agent_id")?,
+            kind: clip(
+                &text(&value, "agent_type").unwrap_or_else(|| "agent".to_owned()),
+                ACTIVITY_MAX,
+            ),
+            text: String::new(),
+        }),
+        // v2's `interrupt_agent` names a task, which no agent id matches.
+        "posttooluse" if codex && value.get("tool_name")?.as_str()?.ends_with("close_agent") => {
+            Some(SubagentOp::Stop {
+                id: text(value.get("tool_input")?, "target")?,
+            })
+        }
         "subagentstop" => Some(SubagentOp::Stop {
             id: text(&value, "agent_id")?,
         }),
-        "stop" => {
+        // Without a task list there's nothing to retain by.
+        "stop" if !codex => {
             let tasks = value.get("background_tasks").and_then(|t| t.as_array());
             let ids = tasks
                 .into_iter()
@@ -324,6 +363,22 @@ fn todo_status(status: &str) -> TodoStatus {
     }
 }
 
+/// The report for one hook call. A Codex sub-agent's hooks say nothing about
+/// its parent's state, except that its approval dialog opens in the parent's
+/// TUI.
+fn message(pane: PaneId, raw_event: &str, payload: Option<&str>) -> ClientMsg {
+    let child = payload.is_some_and(from_codex_subagent);
+    let own = !child || normalize(raw_event) == "permissionrequest";
+    ClientMsg::Hook {
+        pane,
+        event: parse_event(raw_event).filter(|_| own),
+        session: payload.filter(|_| !child).and_then(session_id),
+        activity: activity(raw_event, payload).filter(|_| own),
+        todo: todo_op(raw_event, payload).filter(|_| !child),
+        subagent: subagent_op(raw_event, payload),
+    }
+}
+
 /// What was piped to us, if anything arrives in time.
 async fn read_payload() -> Option<String> {
     if std::io::stdin().is_terminal() {
@@ -345,9 +400,12 @@ async fn read_payload() -> Option<String> {
 }
 
 pub async fn run(raw_event: &str, args: &[String]) {
-    let event = parse_event(raw_event);
-    // `SubagentStop` says nothing about the pane's own state.
-    if event.is_none() && normalize(raw_event) != "subagentstop" {
+    // The sub-agent events say nothing about the pane's own state.
+    let subagent = matches!(
+        normalize(raw_event).as_str(),
+        "subagentstart" | "subagentstop"
+    );
+    if parse_event(raw_event).is_none() && !subagent {
         eprintln!("octo hook: unknown event `{raw_event}`");
         return;
     }
@@ -368,20 +426,9 @@ pub async fn run(raw_event: &str, args: &[String]) {
     {
         return;
     }
-    let session = payload.as_deref().and_then(session_id);
-    let activity = activity(raw_event, payload.as_deref());
-    let todo = todo_op(raw_event, payload.as_deref());
-    let subagent = subagent_op(raw_event, payload.as_deref());
+    let hook = message(pane, raw_event, payload.as_deref());
     let send = async {
         let (mut conn, _) = connect(&socket, ClientKind::Control).await.ok()?;
-        let hook = ClientMsg::Hook {
-            pane,
-            event,
-            session,
-            activity,
-            todo,
-            subagent,
-        };
         conn.request(&hook).await.ok()
     };
     let _ = tokio::time::timeout(TIMEOUT, send).await;
@@ -453,6 +500,62 @@ mod tests {
         // Checked against the saved threads, like a `notify` payload.
         assert_eq!(thread_id(request).as_deref(), Some("abc"));
         assert_eq!(thread_id(r#"{"session_id":"abc"}"#), None);
+    }
+
+    #[test]
+    fn a_codex_subagents_hooks_leave_the_parent_alone() {
+        for (event, payload) in [
+            (
+                "PreToolUse",
+                include_str!("../tests/fixtures/codex/child_pre_tool_use.json"),
+            ),
+            (
+                "PostToolUse",
+                include_str!("../tests/fixtures/codex/child_post_tool_use.json"),
+            ),
+            (
+                "PostToolUse",
+                include_str!("../tests/fixtures/codex/child_post_update_plan.json"),
+            ),
+            (
+                "UserPromptSubmit",
+                include_str!("../tests/fixtures/codex/child_user_prompt_submit_v1.json"),
+            ),
+        ] {
+            let ClientMsg::Hook {
+                event,
+                session,
+                activity,
+                todo,
+                subagent,
+                ..
+            } = message(PaneId(1), event, Some(payload))
+            else {
+                panic!("not a hook message");
+            };
+            assert_eq!(
+                (event, session, activity, todo, subagent),
+                (None, None, None, None, None),
+                "{payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_codex_subagents_approval_request_marks_the_parent_waiting() {
+        let payload = include_str!("../tests/fixtures/codex/child_permission_request.json");
+        let ClientMsg::Hook {
+            event,
+            session,
+            activity,
+            ..
+        } = message(PaneId(1), "PermissionRequest", Some(payload))
+        else {
+            panic!("not a hook message");
+        };
+        assert_eq!(event, Some(HookEvent::Waiting));
+        assert_eq!(session, None);
+        assert_eq!(activity.map(|a| a.kind), Some(ActivityKind::Permission));
     }
 
     #[test]
@@ -602,6 +705,48 @@ mod tests {
     }
 
     #[test]
+    fn follows_a_codex_subagent() {
+        for (start, stop) in [
+            (
+                include_str!("../tests/fixtures/codex/subagent_start_v1.json"),
+                include_str!("../tests/fixtures/codex/subagent_stop_v1.json"),
+            ),
+            (
+                include_str!("../tests/fixtures/codex/subagent_start_v2.json"),
+                include_str!("../tests/fixtures/codex/subagent_stop_v2.json"),
+            ),
+        ] {
+            let Some(SubagentOp::Start { id, kind, text }) =
+                subagent_op("SubagentStart", Some(start))
+            else {
+                panic!("no start from {start}");
+            };
+            assert!(!id.is_empty() && !kind.is_empty() && text.is_empty());
+            assert!(matches!(
+                subagent_op("SubagentStop", Some(stop)),
+                Some(SubagentOp::Stop { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_closed_codex_subagent_stops() {
+        let closed = include_str!("../tests/fixtures/codex/post_close_agent_v1_running.json");
+        assert_eq!(
+            subagent_op("PostToolUse", Some(closed)),
+            Some(SubagentOp::Stop {
+                id: "01a2756d-e917-7b41-b3e2-82a06ba12c69".into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_codex_stop_keeps_the_subagents_left_running() {
+        let stop = include_str!("../tests/fixtures/codex/stop.json");
+        assert_eq!(subagent_op("Stop", Some(stop)), None);
+    }
+
+    #[test]
     fn ignores_calls_that_are_not_the_agents_own_subagents() {
         for payload in [
             r#"{"tool_name":"Agent","tool_use_id":"t1","agent_id":"a1","tool_input":{}}"#,
@@ -650,6 +795,27 @@ mod tests {
             })
         );
         assert_eq!(op(TASK_DELETED), Some(TodoOp::Remove { id: "3".into() }));
+    }
+
+    #[test]
+    fn todo_op_reads_a_codex_plan() {
+        let op = |payload| todo_op("PostToolUse", Some(payload));
+        assert_eq!(
+            op(include_str!(
+                "../tests/fixtures/codex/post_update_plan.json"
+            )),
+            Some(TodoOp::Replace(vec![
+                item("0", "Read code", TodoStatus::Completed),
+                item("1", "Write fix", TodoStatus::InProgress),
+                item("2", "Run tests", TodoStatus::Pending),
+            ]))
+        );
+        assert_eq!(
+            op(include_str!(
+                "../tests/fixtures/codex/child_post_update_plan.json"
+            )),
+            None
+        );
     }
 
     #[test]

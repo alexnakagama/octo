@@ -1,0 +1,16 @@
+{
+  "session_id": "01a2756e-fbc5-76c1-abd6-e524cf0630f3",
+  "turn_id": "01a2756e-fbce-7ca0-bff4-a66822d4b34d",
+  "transcript_path": "/tmp/probe/home/sessions/2026/12/14/rollout-2026-12-14T13-42-17-01a2756e-fbc5-76c1-abd6-e524cf0630f3.jsonl",
+  "cwd": "/tmp/probe/work",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-5-codex",
+  "permission_mode": "default",
+  "tool_name": "spawn_agent",
+  "tool_input": {
+    "message": "SCRIPT:child do the thing",
+    "agent_type": "explorer"
+  },
+  "tool_response": "{\"agent_id\":\"01a2756e-fc03-77e0-b882-2eb60be51793\",\"nickname\":\"Confucius\"}",
+  "tool_use_id": "call_79"
+}

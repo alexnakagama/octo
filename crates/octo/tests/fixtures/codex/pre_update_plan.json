@@ -1,0 +1,28 @@
+{
+  "session_id": "01a2756d-57e0-7c71-813c-6c84b7a86307",
+  "turn_id": "01a2756d-57ea-7712-99fb-94dcd68b66ab",
+  "transcript_path": "/tmp/probe/home/sessions/2026/12/14/rollout-2026-12-14T13-40-29-01a2756d-57e0-7c71-813c-6c84b7a86307.jsonl",
+  "cwd": "/tmp/probe/work",
+  "hook_event_name": "PreToolUse",
+  "model": "gpt-6.1-sol",
+  "permission_mode": "default",
+  "tool_name": "update_plan",
+  "tool_input": {
+    "explanation": "why",
+    "plan": [
+      {
+        "step": "Read code",
+        "status": "completed"
+      },
+      {
+        "step": "Write fix",
+        "status": "in_progress"
+      },
+      {
+        "step": "Run tests",
+        "status": "pending"
+      }
+    ]
+  },
+  "tool_use_id": "exec-9c4da7cd-8e96-4db3-b681-356384ab477c"
+}

@@ -20,7 +20,7 @@ const CLAUDE_EVENTS: [&str; 7] = [
 
 /// Codex events that octo listens to, each with the name Codex gives it in its
 /// hook trust state and the timeout in seconds Codex fills in for it.
-const CODEX_EVENTS: [(&str, &str, u32); 7] = [
+const CODEX_EVENTS: [(&str, &str, u32); 9] = [
     ("SessionStart", "session_start", 600),
     ("UserPromptSubmit", "user_prompt_submit", 600),
     ("PreToolUse", "pre_tool_use", 600),
@@ -28,6 +28,8 @@ const CODEX_EVENTS: [(&str, &str, u32); 7] = [
     ("PostToolUse", "post_tool_use", 600),
     ("Interrupt", "interrupt", 1),
     ("Stop", "stop", 600),
+    ("SubagentStart", "subagent_start", 600),
+    ("SubagentStop", "subagent_stop", 600),
 ];
 
 /// Which kind of state hooks octo can inject into an agent's command line.
@@ -352,6 +354,14 @@ mod tests {
             "sha256:fccdf005751381349cee9ac0d4a24e9f616fe824e4937c693c09891d3539179f"
         );
         assert!(CODEX_EVENTS.contains(&("Interrupt", "interrupt", 1)));
+        assert_eq!(
+            codex_hook_hash("subagent_start", "'/usr/bin/octo' hook subagent_start", 600),
+            "sha256:a2e261548f7e3d3a59907cc0feae3d59f5b776df5a3e8d3773771a7021dd3327"
+        );
+        assert_eq!(
+            codex_hook_hash("subagent_stop", "'/usr/bin/octo' hook subagent_stop", 600),
+            "sha256:8d81f26f383c58d739b24ff833adab6473e05ce960e6604fcdaa5e0f42cb2f50"
+        );
     }
 
     #[test]

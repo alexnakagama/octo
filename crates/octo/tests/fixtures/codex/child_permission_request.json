@@ -1,0 +1,16 @@
+{
+  "session_id": "01a2756e-b0d3-7363-aa14-0275cd992606",
+  "turn_id": "01a2756e-b133-75e3-9b12-a0592cbd0b1d",
+  "agent_id": "01a2756e-b130-76a3-826e-4b9eaab7092f",
+  "agent_type": "explorer",
+  "transcript_path": "/tmp/probe/home/sessions/2026/12/14/rollout-2026-12-14T13-41-58-01a2756e-b130-76a3-826e-4b9eaab7092f.jsonl",
+  "cwd": "/tmp/probe/work",
+  "hook_event_name": "PermissionRequest",
+  "model": "gpt-5-codex",
+  "permission_mode": "default",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "echo escalated",
+    "description": "probe"
+  }
+}

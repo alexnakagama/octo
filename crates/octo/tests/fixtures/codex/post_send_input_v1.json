@@ -1,0 +1,16 @@
+{
+  "session_id": "01a2756d-93bd-7f42-a052-a41c2a1fc623",
+  "turn_id": "01a2756d-93c7-7292-a0b2-fab32c661c44",
+  "transcript_path": "/tmp/probe/home/sessions/2026/12/14/rollout-2026-12-14T13-40-45-01a2756d-93bd-7f42-a052-a41c2a1fc623.jsonl",
+  "cwd": "/tmp/probe/work",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-5-codex",
+  "permission_mode": "default",
+  "tool_name": "multi_agent_v1send_input",
+  "tool_input": {
+    "target": "01a2756d-9404-7152-814b-00b068e5d8ab",
+    "message": "SCRIPT:child3 more"
+  },
+  "tool_response": "{\"submission_id\":\"01a2756d-9cf5-7d92-8209-4ff38ea8c2ae\"}",
+  "tool_use_id": "call_28"
+}

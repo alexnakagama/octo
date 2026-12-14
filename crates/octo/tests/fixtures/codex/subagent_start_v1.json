@@ -1,0 +1,11 @@
+{
+  "session_id": "01a2756e-fbc5-76c1-abd6-e524cf0630f3",
+  "turn_id": "01a2756e-fc06-7110-8cfa-73932b13bfd9",
+  "transcript_path": "/tmp/probe/home/sessions/2026/12/14/rollout-2026-12-14T13-42-17-01a2756e-fc03-77e0-b882-2eb60be51793.jsonl",
+  "cwd": "/tmp/probe/work",
+  "hook_event_name": "SubagentStart",
+  "model": "gpt-5-codex",
+  "permission_mode": "default",
+  "agent_id": "01a2756e-fc03-77e0-b882-2eb60be51793",
+  "agent_type": "explorer"
+}

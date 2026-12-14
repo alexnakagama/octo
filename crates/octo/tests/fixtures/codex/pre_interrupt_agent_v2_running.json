@@ -1,0 +1,14 @@
+{
+  "session_id": "01a2756d-f7b7-7780-bf0a-0ba4a32269e9",
+  "turn_id": "01a2756d-f7c0-79f2-a9e3-eccf19ac3c1c",
+  "transcript_path": "/tmp/probe/home/sessions/2026/12/14/rollout-2026-12-14T13-41-10-01a2756d-f7b7-7780-bf0a-0ba4a32269e9.jsonl",
+  "cwd": "/tmp/probe/work",
+  "hook_event_name": "PreToolUse",
+  "model": "gpt-6.1-sol",
+  "permission_mode": "default",
+  "tool_name": "collaborationinterrupt_agent",
+  "tool_input": {
+    "target": "probe_one"
+  },
+  "tool_use_id": "call_56"
+}

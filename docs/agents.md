@@ -14,8 +14,8 @@ Events octo understands (case and separators don't matter):
 | waiting    | `waiting`, `Notification`, `PermissionRequest`, `Stop`, `Interrupt`, `agent-turn-complete` |
 | idle       | `idle`, `SessionStart`                                       |
 
-`SubagentStop` is also accepted. It only updates the [sub-agent list](#sub-agents) and
-leaves the state as it is.
+`SubagentStart` (Codex) and `SubagentStop` are also accepted. They only update the
+[sub-agent list](#sub-agents) and leave the state as it is.
 
 The `shell` profile is the exception: it isn't an agent, so going quiet means
 idle, and output from full-screen programs (editors, pagers) is ignored. A bell
@@ -211,8 +211,27 @@ trust hashes that let those hooks run without a review. Your `config.toml` gets 
 hooks or trust entries from octo, and hooks of your own still run. `OCTO_AGENT_HOOKS=off`
 turns this off, as for Claude Code.
 
-The hooks report the start of a turn, tool calls, approval requests, and the end or
-interruption of a turn. There is no todo progress or sub-agent list.
+The hooks report the start of a turn, tool calls, approval requests, the end or
+interruption of a turn, and the start and end of sub-agents
+([ADR 0049](decisions/0049-codex-todos-subagents.md)).
+
+**[Todo progress](#todo-progress)** follows Codex's `update_plan` tool. The models tried
+don't offer it by default, and octo doesn't turn it on. To get progress, add this to
+`~/.codex/config.toml`:
+
+```toml
+[tools.update_plan]
+enabled = true
+```
+
+**[Sub-agents](#sub-agents)** are listed by their type only, such as `default`. One leaves
+the list when it finishes or is closed with `close_agent`; the end of the parent's turn
+drops none. One stopped with `interrupt_agent` stays listed until a new conversation or
+Codex exits, and a finished one that is given more work isn't listed again.
+
+A sub-agent's own tool calls and plan don't change its parent's pane. Its approval requests
+do, since the dialog opens there; after you answer, the pane can read waiting until the
+parent's next report, and a queued prompt may be sent then.
 
 While in octo, the override hides a `notify` of your own in `config.toml`; your file
 isn't touched. Checked with codex-cli 0.177.4, whose `--help` marks `-c` as

@@ -1,0 +1,7 @@
+{
+  "session_id": "01a2756d-57e0-7c71-813c-6c84b7a86307",
+  "transcript_path": "/tmp/probe/home/sessions/2026/12/14/rollout-2026-12-14T13-40-29-01a2756d-57e0-7c71-813c-6c84b7a86307.jsonl",
+  "cwd": "/tmp/probe/work",
+  "hook_event_name": "SessionEnd",
+  "reason": "other"
+}

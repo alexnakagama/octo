@@ -1,0 +1,15 @@
+{
+  "session_id": "01a2756d-a03d-74d0-b116-55638e2e4eef",
+  "turn_id": "01a2756d-a049-77a3-a0f2-2bed6f2a561d",
+  "transcript_path": "/tmp/probe/home/sessions/2026/12/14/rollout-2026-12-14T13-40-48-01a2756d-a03d-74d0-b116-55638e2e4eef.jsonl",
+  "cwd": "/tmp/probe/work",
+  "hook_event_name": "PreToolUse",
+  "model": "gpt-6.1-sol",
+  "permission_mode": "default",
+  "tool_name": "collaborationfollowup_task",
+  "tool_input": {
+    "target": "probe_one",
+    "message": "SCRIPT:child3 again"
+  },
+  "tool_use_id": "call_36"
+}

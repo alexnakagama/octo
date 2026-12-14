@@ -1,0 +1,14 @@
+{
+  "session_id": "01a2756d-e8d6-7201-a19d-9fbfa76b440f",
+  "turn_id": "01a2756d-e8e0-7ff2-9021-e1e09fc44903",
+  "transcript_path": "/tmp/probe/home/sessions/2026/12/14/rollout-2026-12-14T13-41-07-01a2756d-e8d6-7201-a19d-9fbfa76b440f.jsonl",
+  "cwd": "/tmp/probe/work",
+  "hook_event_name": "PreToolUse",
+  "model": "gpt-5-codex",
+  "permission_mode": "default",
+  "tool_name": "multi_agent_v1close_agent",
+  "tool_input": {
+    "target": "01a2756d-e917-7b41-b3e2-82a06ba12c69"
+  },
+  "tool_use_id": "call_50"
+}
