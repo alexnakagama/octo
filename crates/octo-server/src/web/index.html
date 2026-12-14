@@ -4,65 +4,108 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<meta name="theme-color" content="#080d1c">
+<meta name="theme-color" content="#0d1428">
 <title>octo</title>
 <style>
 :root {
-  --base: #0d1428; --surface: #111a33; --border: #2a3660; --text: #d6def5;
-  --muted: #7682a8; --accent: #b79cff; --starting: #6cb6ff; --working: #5fd4c4;
-  --waiting: #ff8f70; --idle: #5f6b91; --error: #f2557a; --dark: #080d1c;
+  --base: #0d1428; --surface: #111a33; --raised: #1a2547; --border: #232e55;
+  --text: #d6def5; --muted: #8591bb; --accent: #b79cff; --starting: #6cb6ff;
+  --working: #5fd4c4; --waiting: #ff8f70; --idle: #5f6b91; --error: #f2557a;
+  --dark: #080d1c;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", "Roboto Mono", Menlo, monospace;
 }
 * { box-sizing: border-box; }
 body {
-  margin: 0; padding: 12px; background: var(--base); color: var(--text);
-  font: 15px/1.4 system-ui, sans-serif;
+  max-width: 680px; margin: 0 auto;
+  padding: 0 12px calc(24px + env(safe-area-inset-bottom));
+  background: var(--base); color: var(--text);
+  font: 15px/1.45 system-ui, sans-serif;
+  -webkit-text-size-adjust: 100%; text-size-adjust: 100%;
 }
-h1 { margin: 0 0 8px; font-size: 18px; color: var(--accent); }
+header { display: flex; align-items: center; gap: 8px; padding: 14px 2px 4px; }
+header svg { flex: none; width: 30px; height: 30px; }
+h1 { flex: 1; margin: 0; font: 700 19px/1 var(--mono); letter-spacing: .04em; }
+#summary { display: flex; gap: 12px; color: var(--muted); font-size: 13px; }
+#summary .waiting { color: var(--waiting); font-weight: 600; }
+#summary .working { color: var(--working); }
 h2 {
-  margin: 16px 0 6px; font-size: 12px; color: var(--muted);
-  text-transform: uppercase; letter-spacing: .08em;
+  display: flex; align-items: center; gap: 10px; margin: 18px 2px 8px;
+  color: var(--muted); font: 600 13px var(--mono);
 }
+h2::after { content: ""; flex: 1; height: 1px; background: var(--border); }
 #banner {
-  position: sticky; top: 0; padding: 8px 12px; border-radius: 8px;
-  background: var(--error); color: var(--dark); font-weight: 600;
+  position: sticky; top: 8px; z-index: 1; margin-top: 8px; padding: 8px 12px;
+  border-radius: 8px; background: var(--error); color: var(--dark); font-weight: 600;
 }
-#empty { color: var(--muted); }
+#empty { margin: 48px 0; color: var(--muted); text-align: center; }
 .pane {
-  margin-bottom: 8px; border: 1px solid var(--border); border-radius: 10px;
+  --state: var(--idle);
+  margin-bottom: 8px; border: 1px solid var(--border); border-radius: 12px;
   background: var(--surface); overflow: hidden;
 }
-.pane.waiting { border-color: var(--waiting); box-shadow: 0 0 0 1px var(--waiting); }
+.starting { --state: var(--starting); }
+.working { --state: var(--working); }
+.pane.waiting {
+  --state: var(--waiting);
+  border-color: var(--waiting); background: #231d33;
+}
+button { cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+button:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
 .head {
-  display: block; width: 100%; padding: 10px 12px; border: 0; background: none;
+  display: block; width: 100%; padding: 12px 14px; border: 0; background: none;
   color: inherit; font: inherit; text-align: left;
 }
-.line { display: flex; align-items: center; gap: 8px; }
-.dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--idle); }
+.head:active { background: var(--raised); }
+.line { display: flex; align-items: center; gap: 10px; }
+.dot {
+  flex: none; width: 11px; height: 11px; border: 2px solid var(--state);
+  border-radius: 50%;
+}
+.starting .dot { border-style: dotted; }
+.working .dot { border-top-color: transparent; animation: spin .9s linear infinite; }
+.waiting .dot { background: var(--state); }
+.exited .dot { height: 2px; border-width: 1px; border-radius: 0; }
+@keyframes spin { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) { .dot { animation: none !important; } }
 .name {
-  flex: 1; min-width: 0; font-weight: 600;
+  flex: 1; min-width: 0; font: 600 15px var(--mono);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.state, .meta { color: var(--muted); font-size: 13px; }
-.starting .dot { background: var(--starting); }
-.working .dot { background: var(--working); }
-.waiting .dot { background: var(--waiting); }
+.exited .name { color: var(--muted); }
+.state { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
 .waiting .state { color: var(--waiting); font-weight: 600; }
+.activity, .meta, .current, .bar { margin-left: 21px; }
 .activity, .meta, .current { margin-top: 4px; overflow-wrap: anywhere; }
-.activity { font-size: 14px; }
-.current { color: var(--muted); font-size: 13px; }
-.bar { height: 6px; margin-top: 6px; border-radius: 3px; background: var(--border); }
-.fill { height: 100%; border-radius: 3px; background: var(--working); }
+.activity { font: 13px/1.45 var(--mono); }
+.idle .activity, .exited .activity { color: var(--muted); }
+.meta, .current { color: var(--muted); font-size: 13px; }
+.bar { height: 3px; margin-top: 8px; border-radius: 2px; background: var(--border); }
+.fill { height: 100%; border-radius: 2px; background: var(--working); }
 pre {
-  margin: 0; padding: 8px 12px; max-height: 65vh; overflow-y: auto;
+  margin: 0; padding: 10px 12px; max-height: 65vh; overflow-y: auto;
   overscroll-behavior: contain; white-space: pre-wrap; overflow-wrap: anywhere;
-  background: var(--dark); font: 11px/1.35 ui-monospace, monospace;
+  border-top: 1px solid var(--border); background: var(--dark);
+  font: 11px/1.4 var(--mono);
 }
-.reply { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 12px; }
+.reply {
+  display: flex; flex-wrap: wrap; gap: 8px; padding: 10px;
+  border-top: 1px solid var(--border);
+}
 .reply textarea, .reply button {
-  border: 1px solid var(--border); border-radius: 8px; background: var(--base);
-  color: var(--text); font: inherit; font-size: 16px; padding: 8px 12px;
+  min-height: 44px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--base); color: var(--text); font: inherit; font-size: 16px;
+  padding: 9px 12px;
 }
 .reply textarea { flex: 1; min-width: 0; resize: vertical; }
+.reply button { background: var(--raised); font-weight: 600; }
+.reply .send {
+  align-self: flex-end; border-color: var(--accent); background: var(--accent);
+  color: var(--dark);
+}
+.reply .deny { color: var(--error); }
+.reply button:active { filter: brightness(1.25); }
 .reply button:disabled { opacity: .5; }
 .keys { display: flex; flex: 1; gap: 8px; }
 .keys button { flex: 1; }
@@ -71,7 +114,11 @@ pre {
 </style>
 </head>
 <body>
+<header>
+<svg viewBox="60 8 200 136" aria-hidden="true"><path fill="#E4572E" d="M68 130V82C68 40 106 14 160 14S252 40 252 82V130Q252 136 246 136H74Q68 136 68 130Z"/><path fill="none" stroke="#FFF4E2" stroke-width="14" d="M116 66L138 83L116 100"/><path fill="#FFF4E2" d="M164 94h40v13h-40z"/></svg>
 <h1>octo</h1>
+<div id="summary"></div>
+</header>
 <div id="banner" hidden></div>
 <main id="list"></main>
 <p id="empty" hidden>No agents running.</p>
@@ -81,6 +128,9 @@ const token = encodeURIComponent(new URLSearchParams(location.search).get("t") |
 const list = document.getElementById("list");
 const banner = document.getElementById("banner");
 const empty = document.getElementById("empty");
+const summary = document.getElementById("summary");
+const counts = [["waiting", "waiting"], ["working", "working"], ["idle", "idle"]]
+  .map(([state, label]) => ({ state, label, node: el("span", state, summary) }));
 const rows = new Map();
 const headings = new Map();
 let timer = 0;
@@ -137,6 +187,7 @@ function newRow(id) {
   addReply(id, row);
   head.addEventListener("click", () => {
     row.tail.hidden = !row.tail.hidden;
+    head.setAttribute("aria-expanded", !row.tail.hidden);
     showReply(row);
     if (!row.tail.hidden) loadTail(id, row, true);
   });
@@ -148,7 +199,7 @@ function addReply(id, row) {
   row.input = el("textarea", "", row.reply);
   row.input.rows = 2;
   row.input.placeholder = "Reply to the agent";
-  row.send = el("button", "", row.reply);
+  row.send = el("button", "send", row.reply);
   row.send.type = "button";
   row.send.textContent = "Send";
   row.send.addEventListener("click", () => {
@@ -157,7 +208,7 @@ function addReply(id, row) {
   row.keys = el("div", "keys", row.reply);
   row.buttons = [row.send];
   for (const [key, label] of [["1", "1"], ["2", "2"], ["3", "3"], ["deny", "Deny"]]) {
-    const button = el("button", "", row.keys);
+    const button = el("button", key === "deny" ? "deny" : "", row.keys);
     button.type = "button";
     button.textContent = label;
     button.addEventListener("click", () => post(id, row, { key }));
@@ -284,6 +335,10 @@ function render(status) {
   }
   arrange(nodes);
   empty.hidden = seen.size > 0;
+  for (const { state, label, node } of counts) {
+    const n = status.panes.filter((p) => p.state === state).length;
+    setText(node, n ? n + " " + label : "");
+  }
   const count = status.panes.filter((p) => p.state === "waiting").length;
   document.title = count ? "(" + count + ") octo" : "octo";
 }
