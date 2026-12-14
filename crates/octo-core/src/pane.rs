@@ -13,13 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use octo_protocol::{
-    ActivityKind, AgentState, PaneId, PaneInfo, Size, TodoItem, TodoProgress, TodoStatus,
+    Activity, ActivityKind, AgentState, PaneId, PaneInfo, Size, TodoItem, TodoProgress, TodoStatus,
 };
 use portable_pty::{Child, ChildKiller, MasterPty, PtySize};
 use tokio::sync::broadcast;
 
 use crate::agent::AgentTracker;
-use crate::engine::{EngineEvent, Snapshot};
+use crate::engine::{EngineEvent, MAX_ACTIVITY_CHARS, Snapshot};
+use crate::prompt::codex_approval;
 use crate::sync::lock;
 use crate::term::Emulator;
 use crate::worktree::Worktree;
@@ -30,6 +31,9 @@ pub(crate) const INPUT_QUEUE: usize = 1024;
 /// Pause between pasting a queued prompt and submitting it, so the program
 /// doesn't take the Enter as part of the paste.
 const ENTER_DELAY: Duration = Duration::from_millis(250);
+
+/// Shortest time between two scans of a screen for an approval dialog.
+const SCAN_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(crate) struct PaneState {
     pub emulator: Emulator,
@@ -58,6 +62,14 @@ pub(crate) struct PaneState {
     /// Set after a delivery until the agent is seen working, so that each
     /// turn takes one prompt.
     pub awaiting_turn: bool,
+    /// The approval dialog on the screen, for an agent that reports none
+    /// (ADR 0048).
+    pub screen_prompt: Option<Activity>,
+    /// The pane runs Codex, the one agent whose dialogs are known.
+    pub scan_prompts: bool,
+    /// The screen has changed since it was last scanned.
+    pub unscanned: bool,
+    pub scanned_at: Option<Instant>,
 }
 
 /// Summary of a todo list; `None` if it is empty.
@@ -93,14 +105,43 @@ impl PaneState {
 
     /// Re-evaluates the agent state; returns updated info if it changed.
     pub fn refresh(&mut self, now: Instant) -> Option<PaneInfo> {
-        let state = self.tracker.evaluate(now)?;
-        self.info.state = state;
-        self.info.state_since = octo_protocol::now_ms();
-        self.info.activity = None;
-        if state == AgentState::Working {
-            self.awaiting_turn = false;
+        let prompted = self.scan_prompt(now);
+        let state = self.tracker.evaluate(now);
+        if let Some(state) = state {
+            self.info.state = state;
+            self.info.state_since = octo_protocol::now_ms();
+            if state == AgentState::Working {
+                self.awaiting_turn = false;
+            }
+            if matches!(state, AgentState::Exited { .. }) {
+                self.screen_prompt = None;
+                self.unscanned = false;
+            }
+        } else if !prompted {
+            return None;
         }
+        self.info.activity = self.screen_prompt.clone();
         Some(self.info.clone())
+    }
+
+    /// Looks for an approval dialog if the screen changed and a scan is due.
+    /// Returns whether the dialog appeared, changed or went away.
+    fn scan_prompt(&mut self, now: Instant) -> bool {
+        let due = self
+            .scanned_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= SCAN_INTERVAL);
+        if !self.unscanned || !due || !self.scan_prompts {
+            return false;
+        }
+        self.unscanned = false;
+        self.scanned_at = Some(now);
+        let prompt = codex_approval(&self.emulator.text(false)).map(|text| Activity {
+            kind: ActivityKind::Permission,
+            text: text.chars().take(MAX_ACTIVITY_CHARS).collect(),
+        });
+        let changed = self.screen_prompt != prompt;
+        self.screen_prompt = prompt;
+        changed
     }
 
     /// Moves the queue along. Returns the bytes to write to the PTY, if any,
@@ -265,6 +306,7 @@ fn read_loop(
         let mut st = lock(&pane.state);
         let signals = st.emulator.process(data);
         st.seq += 1;
+        st.unscanned = true;
         // In a shell pane, a full-screen program (an editor, a pager) redrawing
         // itself isn't work.
         if !(st.tracker.is_shell() && st.emulator.alternate_screen()) {
@@ -370,6 +412,10 @@ mod tests {
             todos: Vec::new(),
             enter_at: None,
             awaiting_turn: false,
+            screen_prompt: None,
+            scan_prompts: false,
+            unscanned: false,
+            scanned_at: None,
         };
         st.emulator.process(b"\x1b[?2004h");
         hook(&mut st, HookEvent::Waiting, now);
@@ -438,5 +484,58 @@ mod tests {
         st.refresh(now);
         assert_eq!(st.deliver(now), (None, true));
         assert!(st.queue.is_empty() && st.info.queued.is_empty());
+    }
+
+    /// Prints to a pane's screen, as the reader thread does.
+    fn print(st: &mut PaneState, data: &str, now: Instant) -> Option<PaneInfo> {
+        st.emulator.process(data.replace('\n', "\r\n").as_bytes());
+        st.unscanned = true;
+        st.refresh(now)
+    }
+
+    fn dialog() -> String {
+        format!(
+            "\x1b[2J\x1b[H{}",
+            include_str!("../tests/fixtures/codex/exec.txt")
+        )
+    }
+
+    #[test]
+    fn an_approval_dialog_is_reported_and_holds_the_queue() {
+        let (mut st, now) = waiting(&["one"]);
+        st.scan_prompts = true;
+        let info = print(&mut st, &dialog(), now).unwrap();
+        let activity = info.activity.unwrap();
+        assert_eq!(activity.kind, ActivityKind::Permission);
+        assert_eq!(activity.text, "curl -sS https://example.com -o page.html");
+
+        // A state change keeps it.
+        hook(&mut st, HookEvent::Idle, now);
+        assert!(st.info.activity.is_some());
+        assert_eq!(st.deliver(now), (None, false));
+
+        let later = now + SCAN_INTERVAL;
+        let info = print(&mut st, "\x1b[2J\x1b[Hdone", later).unwrap();
+        assert_eq!(info.activity, None);
+        assert_eq!(st.deliver(later), (paste("one"), true));
+    }
+
+    #[test]
+    fn a_scan_that_comes_too_soon_is_made_later() {
+        let (mut st, now) = waiting(&[]);
+        st.scan_prompts = true;
+        st.tracker.on_hook(HookEvent::Waiting);
+        st.refresh(now);
+        print(&mut st, "working", now);
+        assert_eq!(print(&mut st, &dialog(), now), None);
+        let info = st.refresh(now + SCAN_INTERVAL).unwrap();
+        assert!(info.activity.is_some());
+    }
+
+    #[test]
+    fn other_agents_screens_are_not_scanned() {
+        let (mut st, now) = waiting(&[]);
+        assert_eq!(print(&mut st, &dialog(), now), None);
+        assert_eq!(st.info.activity, None);
     }
 }

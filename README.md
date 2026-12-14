@@ -145,8 +145,8 @@ The panes come back at the next start.
 | exited  | The process ended                        |
 
 **Claude Code** and **Codex** need no setup: octo passes the hooks on the command
-line, and your settings files aren't touched. Codex only reports the end of a turn,
-so during one it is [judged by its output](docs/agents.md#codex).
+line, and your settings files aren't touched. See [Codex](docs/agents.md#codex) for
+what it reports.
 
 **Other agents** are judged by their output (recent output means
 working, quiet or a bell means waiting). For exact state, have them call

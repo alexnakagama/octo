@@ -25,7 +25,7 @@ use crate::worktree::{self, Cleanup, Worktree, WorktreeError};
 
 /// Largest diff handed out, well under the protocol's frame limit.
 /// Longest activity text kept, in chars.
-const MAX_ACTIVITY_CHARS: usize = 80;
+pub(crate) const MAX_ACTIVITY_CHARS: usize = 80;
 
 /// Most todo items kept per pane.
 const MAX_TODOS: usize = 100;
@@ -636,7 +636,14 @@ impl Engine {
             .take_writer()
             .map_err(|e| CoreError::Pty(e.to_string()))?;
 
-        let turn_end_only = reports_only_turn_ends(&self.inner.config.profiles, req, &command);
+        let config = &self.inner.config;
+        let scan_prompts = runs_codex(&config.profiles, req, &command);
+        let turn_end_only = reports_only_turn_ends(
+            &config.profiles,
+            req,
+            &command,
+            config.agent_hooks.is_some(),
+        );
         let info = PaneInfo {
             id,
             workspace,
@@ -681,6 +688,10 @@ impl Engine {
             queue: Default::default(),
             enter_at: None,
             awaiting_turn: false,
+            screen_prompt: None,
+            scan_prompts,
+            unscanned: false,
+            scanned_at: None,
         };
 
         // Register and announce before the reader starts, so PaneAdded
@@ -1134,7 +1145,8 @@ impl Engine {
 
     /// A state report from the agent's hooks. `session` is its conversation
     /// id, if the report carried one. `activity` replaces the current one, so
-    /// `None` clears it; a state change clears it first.
+    /// `None` clears it; a state change clears it first. An approval dialog
+    /// found on the screen outlasts a report without one.
     pub fn hook(
         &self,
         pane: PaneId,
@@ -1154,10 +1166,12 @@ impl Engine {
             st.info.subagents.clear();
             changed = Some(st.info.clone());
         }
-        let activity = activity.map(|a| Activity {
-            text: a.text.chars().take(MAX_ACTIVITY_CHARS).collect(),
-            ..a
-        });
+        let activity = activity
+            .map(|a| Activity {
+                text: a.text.chars().take(MAX_ACTIVITY_CHARS).collect(),
+                ..a
+            })
+            .or_else(|| st.screen_prompt.clone());
         if st.info.activity != activity {
             st.info.activity = activity;
             changed = Some(st.info.clone());
@@ -1398,13 +1412,24 @@ fn resume_command(saved: &SavedPane, profiles: &[AgentProfile], command: &[Strin
     profile::resume_args(profile.hooks, session)
 }
 
-/// Whether the pane runs Codex, which reports the end of a turn and nothing
-/// else. A `codex` run by hand may have `notify` set up, so it counts too.
+/// Whether all the pane will hear from its agent is that a turn ended: Codex
+/// without the hooks, which go on a profile's own command when `agent_hooks`
+/// is set. A `codex` run by hand may have `notify` set up, so it counts too.
 fn reports_only_turn_ends(
     profiles: &[AgentProfile],
     req: &SpawnRequest,
     command: &[String],
+    agent_hooks: bool,
 ) -> bool {
+    let hooked = agent_hooks
+        && req.command.is_empty()
+        && profile::resolve(profiles, &req.profile)
+            .is_some_and(|p| p.hooks == profile::AgentHooks::Codex);
+    !hooked && runs_codex(profiles, req, command)
+}
+
+/// Whether the pane runs Codex.
+fn runs_codex(profiles: &[AgentProfile], req: &SpawnRequest, command: &[String]) -> bool {
     program_name(command).is_some_and(|name| name == "codex")
         || (req.command.is_empty()
             && profile::resolve(profiles, &req.profile)
@@ -1642,22 +1667,16 @@ mod tests {
     }
 
     #[test]
-    fn resolve_command_adds_the_notify_hook_to_the_codex_profile_before_the_prompt() {
+    fn resolve_command_adds_the_codex_hooks_before_the_prompt() {
         let req = SpawnRequest {
             prompt: Some("fix it".into()),
             ..SpawnRequest::profile("codex")
         };
-        let command = resolve_builtin(&req, Some(Path::new("/usr/bin/octo")));
-        assert_eq!(
-            command,
-            [
-                "codex",
-                "-c",
-                r#"notify=["/usr/bin/octo","hook","agent-turn-complete"]"#,
-                "--",
-                "fix it"
-            ]
-        );
+        let octo = Path::new("/usr/bin/octo");
+        let mut expected = vec!["codex".to_owned()];
+        expected.extend(profile::hook_args(profile::AgentHooks::Codex, octo));
+        expected.extend(["--".to_owned(), "fix it".to_owned()]);
+        assert_eq!(resolve_builtin(&req, Some(octo)), expected);
     }
 
     #[test]
@@ -2299,22 +2318,30 @@ mod tests {
 
     #[test]
     fn codex_panes_are_the_ones_that_only_report_turn_ends() {
-        let only_turn_ends = |profile: &str, command: &[&str]| {
+        let judge = |profile: &str, command: &[&str], hooks: bool| {
             let req = SpawnRequest {
                 command: command.iter().map(|s| (*s).to_owned()).collect(),
                 ..SpawnRequest::profile(profile)
             };
-            let resolved = resolve_command(&req, &profile::builtin(), None).unwrap();
-            reports_only_turn_ends(&profile::builtin(), &req, &resolved.command)
+            let profiles = profile::builtin();
+            let octo = hooks.then(|| Path::new("/usr/bin/octo"));
+            let command = resolve_command(&req, &profiles, octo).unwrap().command;
+            (
+                runs_codex(&profiles, &req, &command),
+                reports_only_turn_ends(&profiles, &req, &command, hooks),
+            )
         };
-        assert!(only_turn_ends("codex", &[]));
-        assert!(only_turn_ends(
-            "shell",
-            &["/opt/bin/codex", "-c", "model=x"]
-        ));
-        assert!(!only_turn_ends("codex", &["claude"]));
-        assert!(!only_turn_ends("claude", &[]));
-        assert!(!only_turn_ends("shell", &[]));
+        let by_hand: &[&str] = &["/opt/bin/codex", "-c", "model=x"];
+        for hooks in [false, true] {
+            // A custom command gets no hooks.
+            assert_eq!(judge("shell", by_hand, hooks), (true, true));
+            assert_eq!(judge("codex", &["claude"], hooks), (false, false));
+            assert_eq!(judge("claude", &[], hooks), (false, false));
+            assert_eq!(judge("shell", &[], hooks), (false, false));
+        }
+        assert_eq!(judge("codex", &[], false), (true, true));
+        // With hooks it says more, but its dialogs are still looked for.
+        assert_eq!(judge("codex", &[], true), (true, false));
     }
 
     #[test]
@@ -2358,6 +2385,62 @@ mod tests {
         assert_eq!(queued(&engine), ["two"]);
         engine.hook(id, HookEvent::Waiting, None, None).unwrap();
         assert!(queued(&engine).is_empty());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn codex_queue_waits_out_an_approval_dialog() {
+        // Waits before printing, so the output isn't taken for echo.
+        let script = concat!(
+            "stty -echo; printf '\\033[?2004hready'; ",
+            "read -r go; sleep 0.6; printf '\\033[2J\\033[H'; cat '",
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/codex/exec.txt'; ",
+            "read -r answer; sleep 0.6; printf '\\033[2J\\033[Hdone'; sleep 30",
+        );
+        let mut codex = profile::resolve(&profile::builtin(), "codex").unwrap();
+        codex.command = vec!["sh".into(), "-c".into(), script.into()];
+        let engine = Engine::new(EngineConfig {
+            profiles: vec![codex],
+            ..EngineConfig::default()
+        });
+        let mut rx = engine.subscribe();
+        let id = engine.spawn(SpawnRequest::profile("codex")).unwrap();
+        let mut text = String::new();
+        wait_for(&mut rx, |ev| {
+            text.push_str(&output_text(std::slice::from_ref(ev), id));
+            text.contains("ready")
+        });
+        let info = || engine.panes()[0].clone();
+        let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "never {what}");
+                std::thread::sleep(Duration::from_millis(20));
+                engine.tick(Instant::now());
+            }
+        };
+        let permission = || {
+            info()
+                .activity
+                .is_some_and(|a| a.kind == ActivityKind::Permission)
+        };
+
+        engine.write(id, b"go\r".to_vec()).unwrap();
+        wait_until("asking", &|| {
+            permission() && info().state == AgentState::Waiting
+        });
+        engine.queue(id, "one".into()).unwrap();
+        engine.queue(id, "two".into()).unwrap();
+        engine.tick(Instant::now());
+        assert_eq!(queued(&engine), ["one", "two"]);
+        engine.hook(id, HookEvent::Waiting, None, None).unwrap();
+        assert!(permission());
+        assert_eq!(queued(&engine), ["one", "two"]);
+
+        engine.write(id, b"y\r".to_vec()).unwrap();
+        wait_until("delivering", &|| queued(&engine) == ["two"]);
+        assert_eq!(info().activity, None);
         engine.shutdown();
     }
 

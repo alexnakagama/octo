@@ -11,7 +11,7 @@ Events octo understands (case and separators don't matter):
 | octo state | Event names                                                  |
 |------------|--------------------------------------------------------------|
 | working    | `working`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`    |
-| waiting    | `waiting`, `Notification`, `Stop`, `agent-turn-complete`      |
+| waiting    | `waiting`, `Notification`, `PermissionRequest`, `Stop`, `Interrupt`, `agent-turn-complete` |
 | idle       | `idle`, `SessionStart`                                       |
 
 `SubagentStop` is also accepted. It only updates the [sub-agent list](#sub-agents) and
@@ -24,18 +24,20 @@ shell: without [hooks](#manual-setup) it never shows as waiting unless it rings
 the bell.
 
 Once a pane receives any hook event, hooks take over from the heuristics for that
-pane. [Codex](#codex) panes are the exception.
+pane. [Codex](#codex) panes without hooks are the exception.
 
 ## Activity detail
 
 Along with the state, `octo hook` sends one line about what the agent is doing, built
-from the payload Claude Code pipes to the hook:
+from the payload Claude Code or Codex pipes to the hook:
 
 | Event                                              | Activity                                    |
 |----------------------------------------------------|---------------------------------------------|
 | `PreToolUse`                                       | `Edit\|Write\|Read <file>`, `Bash: <cmd>`, `Agent: <description>`, else the tool name |
 | `Notification` (`permission_prompt`, or a message mentioning "permission") | the message, as a permission prompt |
 | other `Notification`                               | the message                                 |
+| `PermissionRequest` (Codex)                        | the command (else the description or tool name), as a permission prompt |
+| `Interrupt` (Codex)                                | `Turn interrupted`                          |
 | `Stop`, `agent-turn-complete`                      | `Turn finished`                             |
 | anything else                                      | none (clears it)                            |
 
@@ -121,8 +123,8 @@ When the daemon restarts, a Claude or Codex pane takes up its conversation again
 (`claude --resume <id>`, `codex resume <id>`). The id comes from the hooks. Claude
 Code pipes a JSON payload to each one, and `octo hook` forwards its `session_id`; it
 waits at most 200 ms for the payload, reads at most 64 KiB, and carries on without an
-id if there is none. Codex passes its payload as an argument, with a `thread-id`
-([Codex](#codex)).
+id if there is none. Codex's hooks do the same; its `notify` passes the payload as an
+argument, with a `thread-id` ([Codex](#codex)).
 
 A pane starts a new conversation instead if no hook has reported an id, or if the
 resumed agent fails within 2 seconds. A pane with a custom command is resumed only if
@@ -170,7 +172,8 @@ that takes bracketed paste; shells are refused. In the TUI, `r` in the overview 
 working agent or `Ctrl-B e` queues one, and `Ctrl-B E` clears the queue; `✉ N` counts
 what is waiting. The queue is lost if the daemon restarts. Agents without hooks don't
 report permission prompts, so a queued prompt could be typed into one
-([ADR 0046](decisions/0046-queued-prompts.md)).
+([ADR 0046](decisions/0046-queued-prompts.md)). Codex's approval dialogs are also
+[found on the screen](#codex).
 
 ### Manual setup
 
@@ -202,36 +205,50 @@ the parent's turn ends. `PreToolUse` and `PostToolUse` also have to cover `Agent
 
 ## Codex
 
-Nothing to set up. When octo starts a pane from the `codex` profile, it overrides
-Codex's `notify` setting on the command line
-(`codex -c 'notify=["<octo>","hook","agent-turn-complete"]'`), which calls `octo hook`
-at the end of each turn. `OCTO_AGENT_HOOKS=off` turns this off, as for Claude Code.
+Nothing to set up. When octo starts a pane from the `codex` profile, it passes Codex's
+hooks and the `notify` setting as `-c` overrides on the command line, along with the
+trust hashes that let those hooks run without a review. Your `config.toml` gets no
+hooks or trust entries from octo, and hooks of your own still run. `OCTO_AGENT_HOOKS=off`
+turns this off, as for Claude Code.
+
+The hooks report the start of a turn, tool calls, approval requests, and the end or
+interruption of a turn. There is no todo progress or sub-agent list.
 
 While in octo, the override hides a `notify` of your own in `config.toml`; your file
 isn't touched. Checked with codex-cli 0.177.4, whose `--help` marks `-c` as
 deprecated.
 
-Codex only reports that a turn ended, not that one started. So once you type after
+**If Codex opens on `Hooks need review`**, it no longer accepts octo's trust hashes,
+probably after an update. Don't queue or send prompts to the pane: they would go to
+that screen. Set `OCTO_AGENT_HOOKS=off` and restart the daemon.
+
+### Approval dialogs
+
+In every Codex pane, hooked or not, octo also looks for an approval dialog on the
+visible screen (run a command, edit files, grant permissions, network access, input to
+a terminal). While one is there, the pane shows a permission prompt and queued prompts
+wait. A dialog Codex has reworded isn't found, and the network one has not been tested
+against a real screen. Other screens, such as a reply from the overview, are not
+guarded.
+
+### Without hooks
+
+A `codex` you run as a custom command gets no hooks, only what you set up yourself.
+With `notify`, it reports the end of a turn but not the start. So once you type after
 such a report, octo judges the pane by its output again until the next one: working
-while it prints, waiting when it goes quiet. This also applies to a `codex` you run as
-a custom command. It means that:
-
-- A turn that stays quiet shows as waiting before it has ended.
-- There are no permission prompts, todo progress or sub-agents. An approval dialog is
-  just a quiet screen, so a queued prompt or a reply from the overview can be typed
-  into it: look at the screen first.
-
-Codex also calls `notify` for the request that names the conversation. `octo hook`
-ignores a `thread-id` with no `-<thread-id>.jsonl` file under
-`${CODEX_HOME:-~/.codex}/sessions`, so if Codex saves conversations elsewhere or under
-another name, every report is dropped and the pane stays on the heuristics.
-
-A pane with a custom command (`octo new -- codex …`) runs it unchanged. To have it
-report, add this to `~/.codex/config.toml`:
+while it prints, waiting when it goes quiet. A turn that stays quiet then shows as
+waiting before it has ended. To set it up, add this to `~/.codex/config.toml`:
 
 ```toml
 notify = ["octo", "hook", "agent-turn-complete"]
 ```
+
+### Ignored reports
+
+Codex also reports on the request that names the conversation. `octo hook` ignores a
+Codex payload whose conversation has no `-<id>.jsonl` file under
+`${CODEX_HOME:-~/.codex}/sessions`, so if Codex saves conversations elsewhere or under
+another name, every report is dropped.
 
 ## Other agents
 

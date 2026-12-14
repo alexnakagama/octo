@@ -5,6 +5,8 @@
 
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
+
 /// Claude Code events that octo listens to for pane state.
 const CLAUDE_EVENTS: [&str; 7] = [
     "SessionStart",
@@ -14,6 +16,18 @@ const CLAUDE_EVENTS: [&str; 7] = [
     "Notification",
     "Stop",
     "SubagentStop",
+];
+
+/// Codex events that octo listens to, each with the name Codex gives it in its
+/// hook trust state and the timeout in seconds Codex fills in for it.
+const CODEX_EVENTS: [(&str, &str, u32); 7] = [
+    ("SessionStart", "session_start", 600),
+    ("UserPromptSubmit", "user_prompt_submit", 600),
+    ("PreToolUse", "pre_tool_use", 600),
+    ("PermissionRequest", "permission_request", 600),
+    ("PostToolUse", "post_tool_use", 600),
+    ("Interrupt", "interrupt", 1),
+    ("Stop", "stop", 600),
 ];
 
 /// Which kind of state hooks octo can inject into an agent's command line.
@@ -114,11 +128,48 @@ pub fn hook_args(hooks: AgentHooks, octo: &Path) -> Vec<String> {
             // Codex runs `notify` without a shell, and appends its JSON payload
             // as one more argument. The value is a TOML array; a JSON string
             // literal is also a valid TOML basic string.
-            let octo = json_str(&octo.to_string_lossy());
-            let notify = format!(r#"notify=[{octo},"hook","agent-turn-complete"]"#);
-            vec!["-c".to_owned(), notify]
+            let exe = json_str(&octo.to_string_lossy());
+            let notify = format!(r#"notify=[{exe},"hook","agent-turn-complete"]"#);
+            let mut args = vec!["-c".to_owned(), notify];
+            args.extend(codex_hook_args(octo));
+            args
         }
     }
+}
+
+/// The overrides that turn on Codex's hooks for one run. Codex asks the user to
+/// review a hook it doesn't trust, so the trust goes on the command line too and
+/// their config is left alone.
+fn codex_hook_args(octo: &Path) -> Vec<String> {
+    let octo = shell_quote(&octo.to_string_lossy());
+    let mut args = Vec::new();
+    let mut trust = Vec::new();
+    for (event, label, timeout) in CODEX_EVENTS {
+        let command = format!("{octo} hook {event}");
+        let quoted = json_str(&command);
+        args.push("-c".to_owned());
+        args.push(format!(
+            r#"hooks.{event}=[{{hooks=[{{type="command",command={quoted}}}]}}]"#
+        ));
+        // The key Codex gives the first hook of an event set on the command line.
+        let hash = codex_hook_hash(label, &command, timeout);
+        trust.push(format!(
+            r#""/<session-flags>/config.toml:{label}:0:0"={{trusted_hash="{hash}"}}"#
+        ));
+    }
+    args.push("-c".to_owned());
+    args.push(format!("hooks.state={{{}}}", trust.join(",")));
+    args
+}
+
+/// The hash Codex trusts a command hook by: SHA-256 of its definition as compact
+/// JSON with sorted keys, defaults filled in. Codex doesn't document it.
+fn codex_hook_hash(label: &str, command: &str, timeout: u32) -> String {
+    let definition = serde_json::json!({
+        "event_name": label,
+        "hooks": [{"async": false, "command": command, "timeout": timeout, "type": "command"}],
+    });
+    format!("sha256:{:x}", Sha256::digest(definition.to_string()))
 }
 
 /// Extra arguments that make an agent take up its conversation `session`
@@ -260,12 +311,47 @@ mod tests {
     fn profile_codex_hook_is_a_notify_override() {
         let args = hook_args(AgentHooks::Codex, Path::new("/usr/bin/octo"));
         assert_eq!(
-            args,
+            args[..2],
             [
                 "-c",
                 r#"notify=["/usr/bin/octo","hook","agent-turn-complete"]"#
             ]
         );
+    }
+
+    #[test]
+    fn profile_codex_hooks_cover_turn_start() {
+        let args = hook_args(AgentHooks::Codex, Path::new("/usr/bin/octo"));
+        let state = args.last().unwrap();
+        for (event, label, timeout) in CODEX_EVENTS {
+            let command = format!("'/usr/bin/octo' hook {event}");
+            let entry =
+                format!(r#"hooks.{event}=[{{hooks=[{{type="command",command="{command}"}}]}}]"#);
+            assert!(args.contains(&entry), "{event} missing in {args:?}");
+            let trust = format!(
+                r#""/<session-flags>/config.toml:{label}:0:0"={{trusted_hash="{}"}}"#,
+                codex_hook_hash(label, &command, timeout)
+            );
+            assert!(state.contains(&trust), "{label} untrusted in {state}");
+        }
+        assert!(
+            args.iter()
+                .any(|a| a.starts_with("hooks.UserPromptSubmit="))
+        );
+    }
+
+    // Codex 0.177.4 accepted hashes made this way; `Interrupt` defaults to 1 s.
+    #[test]
+    fn profile_codex_hook_hash_is_the_one_codex_computes() {
+        assert_eq!(
+            codex_hook_hash("stop", "'/usr/bin/octo' hook stop", 600),
+            "sha256:148dd17f34a25f25c864ef28a8022c3fb8d14c2a2f65488d1382af8b321a9ddd"
+        );
+        assert_eq!(
+            codex_hook_hash("interrupt", "'/usr/bin/octo' hook interrupt", 1),
+            "sha256:fccdf005751381349cee9ac0d4a24e9f616fe824e4937c693c09891d3539179f"
+        );
+        assert!(CODEX_EVENTS.contains(&("Interrupt", "interrupt", 1)));
     }
 
     #[test]

@@ -31,7 +31,8 @@ pub fn parse_event(name: &str) -> Option<HookEvent> {
     match norm.as_str() {
         "working" | "userpromptsubmit" | "pretooluse" | "posttooluse" => Some(HookEvent::Working),
         // A finished turn or a permission prompt both mean "your move".
-        "waiting" | "notification" | "stop" | "agentturncomplete" => Some(HookEvent::Waiting),
+        "waiting" | "notification" | "permissionrequest" | "stop" | "interrupt"
+        | "agentturncomplete" => Some(HookEvent::Waiting),
         "idle" | "sessionstart" => Some(HookEvent::Idle),
         _ => None,
     }
@@ -55,10 +56,16 @@ fn payload_arg(args: &[String]) -> Option<&str> {
     value.is_object().then_some(last.as_str())
 }
 
-/// The Codex thread a payload is about, if it is a Codex payload.
+/// The Codex thread a payload is about, if it is a Codex payload: `thread-id`
+/// from `notify`, or `session_id` from a hook, told from Claude's by its
+/// `turn_id`.
 fn thread_id(payload: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(payload).ok()?;
-    Some(value.get("thread-id")?.as_str()?.to_owned())
+    let id = value.get("thread-id").or_else(|| {
+        value.get("turn_id")?;
+        value.get("session_id")
+    })?;
+    Some(id.as_str()?.to_owned())
 }
 
 /// Where Codex saves its conversations.
@@ -169,6 +176,23 @@ fn activity(event: &str, payload: Option<&str>) -> Option<Activity> {
             };
             Some(make(kind, message))
         }
+        // Codex's approval dialog.
+        "permissionrequest" => {
+            let input = |key: &str| {
+                value
+                    .as_ref()?
+                    .get("tool_input")?
+                    .get(key)?
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+            };
+            let text = input("command")
+                .or_else(|| input("description"))
+                .or_else(|| str_field("tool_name"))
+                .unwrap_or("Needs your approval");
+            Some(make(ActivityKind::Permission, text))
+        }
+        "interrupt" => Some(make(ActivityKind::TurnDone, "Turn interrupted")),
         "stop" | "agentturncomplete" => Some(make(ActivityKind::TurnDone, "Turn finished")),
         _ => None,
     }
@@ -398,6 +422,37 @@ mod tests {
             assert_eq!(payload_arg(&[arg.to_owned()]), None, "{arg}");
         }
         assert_eq!(payload_arg(&[]), None);
+    }
+
+    #[test]
+    fn maps_codex_hook_events_and_payloads() {
+        for (event, want) in [
+            ("SessionStart", HookEvent::Idle),
+            ("UserPromptSubmit", HookEvent::Working),
+            ("PreToolUse", HookEvent::Working),
+            ("PermissionRequest", HookEvent::Waiting),
+            ("PostToolUse", HookEvent::Working),
+            ("Interrupt", HookEvent::Waiting),
+            ("Stop", HookEvent::Waiting),
+        ] {
+            assert_eq!(parse_event(event), Some(want), "{event}");
+        }
+        let request = r#"{"session_id":"abc","turn_id":"1","tool_name":"Bash",
+            "tool_input":{"command":"rm -r build","description":"clean up"}}"#;
+        assert_eq!(
+            activity("PermissionRequest", Some(request)),
+            Some(Activity {
+                kind: ActivityKind::Permission,
+                text: "rm -r build".into()
+            })
+        );
+        assert_eq!(
+            activity("PermissionRequest", None).map(|a| a.kind),
+            Some(ActivityKind::Permission)
+        );
+        // Checked against the saved threads, like a `notify` payload.
+        assert_eq!(thread_id(request).as_deref(), Some("abc"));
+        assert_eq!(thread_id(r#"{"session_id":"abc"}"#), None);
     }
 
     #[test]
