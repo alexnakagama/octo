@@ -1289,7 +1289,7 @@ fn sidebar_entry(
     let muted = app.theme().muted;
     let (glyph, color) = sidebar_glyph(app, &p.info);
     let (mark, bar) = sidebar_marks(app, p.info.id);
-    let second = || sidebar_detail(app, &p.info, bar.clone(), total);
+    let second = || sidebar_line2(app, &p.info, bar.clone(), 4, total);
     let icon = profile_icon(app, &p.info);
     let icon_width = icon.as_ref().map_or(0, Span::width);
     if app.mode == Mode::Prompt(PromptFor::RenamePane(p.info.id)) {
@@ -1376,12 +1376,7 @@ fn grouped_entry(
     let mut lines = vec![first];
     if height > 1 {
         // Under the name.
-        let text = truncate(sidebar_status(&p.info), total.saturating_sub(3));
-        lines.push(Line::from(vec![
-            bar.clone(),
-            Span::raw("  "),
-            Span::raw(text).fg(theme.muted),
-        ]));
+        lines.push(sidebar_line2(app, &p.info, bar.clone(), 2, total));
     }
     if height > 2 {
         // Each badge brings its own leading space.
@@ -1399,14 +1394,29 @@ fn sidebar_status(info: &PaneInfo) -> &str {
     activity.or(info.title.as_deref()).unwrap_or_default()
 }
 
-/// A flat entry's second line: [`sidebar_status`].
-fn sidebar_detail(app: &App, info: &PaneInfo, bar: Span<'static>, total: usize) -> Line<'static> {
-    let text = truncate(sidebar_status(info), total.saturating_sub(5));
-    Line::from(vec![
-        bar,
-        Span::raw("    "),
-        Span::raw(text).fg(app.theme().muted),
-    ])
+/// An entry's second line, `indent` columns after the bar: the progress of an
+/// unfinished todo list, then [`sidebar_status`] in the room that is left.
+fn sidebar_line2(
+    app: &App,
+    info: &PaneInfo,
+    bar: Span<'static>,
+    indent: usize,
+    total: usize,
+) -> Line<'static> {
+    let theme = app.theme();
+    let mut room = total.saturating_sub(1 + indent);
+    let mut spans = vec![bar, Span::raw(" ".repeat(indent))];
+    if let Some(todos) = &info.todos {
+        let progress = todo::compact(todos, room, &theme);
+        if !progress.is_empty() {
+            let used: usize = progress.iter().map(Span::width).sum();
+            room = room.saturating_sub(used + 1);
+            spans.extend(progress);
+            spans.push(Span::raw(" "));
+        }
+    }
+    spans.push(Span::raw(truncate(sidebar_status(info), room)).fg(theme.muted));
+    Line::from(spans)
 }
 
 /// What an empty workspace shows: the logo, then either the agent list or how
@@ -5238,6 +5248,49 @@ mod tests {
         assert_eq!(line(&app).trim_start_matches('▌').trim(), "fixing");
         set_activity(&mut app, octo_protocol::ActivityKind::Tool, "Edit a.rs");
         assert_eq!(line(&app).trim_start_matches('▌').trim(), "Edit a.rs");
+    }
+
+    #[test]
+    fn sidebar_shows_todo_progress_before_the_status() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        set_todos(&mut app, 3, 5);
+        set_activity(&mut app, octo_protocol::ActivityKind::Tool, "Edit a.rs");
+        for order in [SidebarOrder::Created, SidebarOrder::Attention] {
+            app.sidebar_order = order;
+            let screen = render(&app);
+            assert!(screen.contains("▰▱▱ 3/5 Edit a.rs"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn sidebar_hides_a_finished_todo_list() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        set_todos(&mut app, 5, 5);
+        for order in [SidebarOrder::Created, SidebarOrder::Attention] {
+            app.sidebar_order = order;
+            let term = drawn(&app);
+            for y in 0..20 {
+                let row = sidebar_line(&term, y);
+                assert!(!row.contains("5/5"), "{row}");
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_cuts_the_status_before_the_progress() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        set_todos(&mut app, 3, 5);
+        set_activity(
+            &mut app,
+            octo_protocol::ActivityKind::Tool,
+            &"Edit a very long file name ".repeat(3),
+        );
+        for order in [SidebarOrder::Created, SidebarOrder::Attention] {
+            app.sidebar_order = order;
+            let screen = render(&app);
+            assert!(screen.contains("▰▱▱ 3/5 Edit"), "{screen}");
+            assert!(screen.contains('…'), "{screen}");
+        }
     }
 
     #[test]

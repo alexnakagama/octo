@@ -43,7 +43,8 @@ tool families:
 - **Shown in:** overview cards (`▰▰▰▱▱ 3/5 · Writing tests`, on its own row above the
   detail), tile headers (the count, before the activity), the status bar (focused pane,
   Normal mode) and a `TODO` column in `octo ls` (`3/5`, `✓5/5`, `-`; `--json` has the
-  field). Not in the sidebar. The drawing is one pure module, `octo-tui/src/todo.rs`.
+  field). The sidebar shows it too (see the sidebar amendment below). The drawing is one
+  pure module, `octo-tui/src/todo.rs`.
 
 ## Consequences
 
@@ -75,3 +76,20 @@ settings doesn't turn them off. Panes with a custom command are left alone and n
 variable set by hand. The variable is not part of a documented interface that octo
 relies on elsewhere; if Claude Code drops it, progress depends on its defaults again.
 
+
+## Amendment (2026-12-14): sidebar
+
+The wide sidebar shows the progress of an unfinished list (`▰▱▱ 2/5`) at the start of
+each agent's second line, in both sidebar orders, so agents can be compared without
+opening the overview. There is no protocol change.
+
+- The bar has 3 cells and the current item is left out, since the activity on the same
+  line already says it.
+- The progress takes its room first and the status text is cut to what is left. When
+  space is short the bar is dropped before the count.
+- A finished list is not shown, or every idle agent would keep a `✓ 5/5`. Cards and the
+  status line still show it.
+- The slim rail, tree rows and one-line entries are unchanged, so a list too long for
+  two-line entries shows no progress there.
+
+In a narrow sidebar (about 20 to 24 columns) little of the status text remains.

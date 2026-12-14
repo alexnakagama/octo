@@ -59,6 +59,23 @@ pub fn spans(p: &TodoProgress, room: usize, theme: &Theme) -> Vec<Span<'static>>
     spans
 }
 
+/// Short bar and count of an unfinished list in at most `room` columns. The bar
+/// goes first. Empty if the list is finished or not even the count fits.
+pub fn compact(p: &TodoProgress, room: usize, theme: &Theme) -> Vec<Span<'static>> {
+    let count = count(p);
+    if p.done >= p.total || width(&count) > room {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let bar = bar(p, 3);
+    if width(&bar) + 1 + width(&count) <= room {
+        spans.push(Span::raw(bar).fg(theme.accent));
+        spans.push(Span::raw(" "));
+    }
+    spans.push(Span::raw(count).fg(theme.muted));
+    spans
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +120,22 @@ mod tests {
         assert_eq!(text(&p, 8), "3/5");
         assert_eq!(text(&p, 3), "3/5");
         assert_eq!(text(&p, 2), "");
+    }
+
+    #[test]
+    fn compact_drops_the_bar_and_hides_a_finished_list() {
+        let text = |p: &TodoProgress, room| -> String {
+            compact(p, room, &Theme::default())
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect()
+        };
+        let p = progress(2, 5, Some("Writing tests"));
+        assert_eq!(text(&p, 40), "▰▱▱ 2/5");
+        assert_eq!(text(&p, 7), "▰▱▱ 2/5");
+        assert_eq!(text(&p, 6), "2/5");
+        assert_eq!(text(&p, 3), "2/5");
+        assert_eq!(text(&p, 2), "");
+        assert_eq!(text(&progress(5, 5, None), 40), "");
     }
 }

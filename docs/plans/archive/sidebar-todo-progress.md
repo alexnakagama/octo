@@ -1,3 +1,4 @@
+Status: done 2026-12-14
 # Todo progress in the sidebar
 **Goal:** Show an unfinished todo list's progress (`▰▰▱ 2/5`) on each agent's second line in the wide sidebar, so you can compare progress without opening the overview.   **ADR:** amends `docs/decisions/0042-todo-progress.md` ("Not in the sidebar")
 

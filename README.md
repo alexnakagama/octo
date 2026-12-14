@@ -53,6 +53,8 @@ so they don't overwrite each other's files.
 
 - Live state for every agent: working, waiting for you, idle or exited.
 - One line on what it is doing, such as `Edit src/pane.rs` or a permission prompt.
+- How far an agent is through its todo list, such as `2/5` (Claude Code), in the
+  sidebar and the overview.
 - An **attention queue**: one key jumps to whoever has waited longest.
 - An **overview** with a card per agent. Reply or answer a permission prompt from there.
 - Desktop notifications, also while you are detached.
