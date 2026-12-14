@@ -33,9 +33,9 @@ use crate::view::Target;
 const GROUP_HOLD_MS: u64 = 3_000;
 /// How long transient status messages stay visible.
 const FLASH_FOR: Duration = Duration::from_secs(4);
-/// How long after a pasted review its Enter goes, so the program doesn't take
-/// it as part of the paste.
-const ENTER_DELAY: Duration = Duration::from_millis(100);
+/// How long after a pasted review or a reply its Enter goes, so the program
+/// doesn't take it as part of a paste. Codex needs more than 100 ms.
+const ENTER_DELAY: Duration = Duration::from_millis(250);
 /// Programs that run what is pasted into them, so a review gets no Enter.
 const SHELLS: [&str; 5] = ["sh", "bash", "zsh", "fish", "dash"];
 /// Minimum gap between notifications for one pane; state heuristics can flap.

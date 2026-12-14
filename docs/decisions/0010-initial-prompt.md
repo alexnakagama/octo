@@ -39,7 +39,8 @@ restore would send the task again.
   spawn dialog sends `prompt: None`.
 - `octo send <pane> <text>` resolves the pane on the client from `Welcome.panes`: a
   number is a `PaneId`, otherwise the name must match exactly one pane. It sends the
-  text as one `Input`, then `\r` as a second `Input` 100 ms later so agent TUIs don't
+  text as one `Input`, then `\r` as a second `Input` 250 ms later (100 ms until Codex
+  support, which it was too short for) so agent TUIs don't
   treat the Enter as part of a paste. `--no-enter` skips it. It connects without
   autostarting the daemon.
 
@@ -50,5 +51,5 @@ restore would send the task again.
 - The `claude -- <prompt>` and `codex -- <prompt>` forms were not checked by hand
   against the real agents (manual check skipped). If an agent rejects `--`, change
   `prompt_args` in `octo-core`.
-- If 100 ms is too short for Enter to register in some agent, raise the delay rather
+- If 250 ms is too short for Enter to register in some agent, raise the delay rather
   than add protocol support.

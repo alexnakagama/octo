@@ -698,6 +698,10 @@ fn find_pane(panes: &[PaneInfo], target: &str) -> Result<PaneId> {
     }
 }
 
+/// How long after typed text its Enter goes. Codex takes an Enter that comes
+/// within about 100 ms as a line break of a paste.
+const ENTER_DELAY: Duration = Duration::from_millis(250);
+
 /// Types `text` into a pane. Enter goes as a separate input after a short
 /// pause, so agent TUIs don't take it as part of a paste.
 async fn send(socket: &Path, target: &str, text: &str, enter: bool) -> Result<()> {
@@ -712,7 +716,7 @@ async fn send(socket: &Path, target: &str, text: &str, enter: bool) -> Result<()
     };
     expect_ok(conn.request(&input(text.as_bytes())).await?)?;
     if enter {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(ENTER_DELAY).await;
         expect_ok(conn.request(&input(b"\r")).await?)?;
     }
     Ok(())

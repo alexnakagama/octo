@@ -30,7 +30,7 @@ takes every key, clicks and the wheel are ignored, and removing its pane drops i
   `d` sends Esc (deny). `Esc` only cancels the reply. Refused in the list layout,
   which doesn't show the prompt.
 - *Text*, otherwise: one line, without cursor movement, pasted and submitted with
-  Enter 100 ms later, as a review is. It has the same refusals as a review.
+  Enter 250 ms later (100 ms until Codex needed more), as a review is. It has the same refusals as a review.
 
 **Stale replies.** A reply remembers the pane's `state_since` and activity. *Keys*
 sends nothing and closes if either changed or the agent stopped waiting. *Text* sends
