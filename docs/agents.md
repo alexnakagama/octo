@@ -71,6 +71,12 @@ desktop notifications, `OCTO_NOTIFY_BODY` and `octo ls`.
 pane), as `3/5` in the tile header, and in the `TODO` column of `octo ls` (`todos` in
 `--json`). A finished list reads `✓ 5/5`. Parts that don't fit are left out.
 
+Claude Code may leave these tools off (2.1.346 does with the 5.5 models), so octo turns
+them on with `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` in the `--settings` it passes. That
+applies to every Claude session octo sets up, and overrides the same variable in your
+user or project settings. Claude decides when a task is worth a list, so short ones may
+show no progress; ask it to track its steps as tasks if you want one.
+
 The list is cleared by a new conversation (such as `/clear`) and when the agent exits.
 It isn't saved: after a daemon restart, updates to tasks created before it are ignored.
 Agents without hooks show no progress
@@ -183,6 +189,7 @@ only reports its state if you add the hooks yourself, in
 
 ```json
 {
+  "env": { "CLAUDE_CODE_ENABLE_TODO_TOOLS": "1" },
   "hooks": {
     "SessionStart":     [{ "hooks": [{ "type": "command", "command": "octo hook SessionStart" }] }],
     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "octo hook UserPromptSubmit" }] }],
@@ -196,7 +203,8 @@ only reports its state if you add the hooks yourself, in
 ```
 
 [Todo progress](#todo-progress) needs `PostToolUse` without a `matcher`, or with one
-that covers `TodoWrite`, `TaskCreate` and `TaskUpdate`.
+that covers `TodoWrite`, `TaskCreate` and `TaskUpdate`. It also needs the `env` entry
+above if your Claude Code [leaves those tools off](#todo-progress).
 
 The [sub-agent list](#sub-agents) needs `SubagentStop`, so add it if you set up the
 hooks before octo had the list; without it, a background sub-agent stays listed until

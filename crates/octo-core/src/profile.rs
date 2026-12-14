@@ -18,6 +18,10 @@ const CLAUDE_EVENTS: [&str; 7] = [
     "SubagentStop",
 ];
 
+/// Turns on Claude Code's todo tools, which it may leave off. Their calls are
+/// what todo progress is read from (ADR 0042).
+const CLAUDE_TODO_ENV: &str = "CLAUDE_CODE_ENABLE_TODO_TOOLS";
+
 /// Codex events that octo listens to, each with the name Codex gives it in its
 /// hook trust state and the timeout in seconds Codex fills in for it.
 const CODEX_EVENTS: [(&str, &str, u32); 9] = [
@@ -109,7 +113,8 @@ pub fn resolve(profiles: &[AgentProfile], name: &str) -> Option<AgentProfile> {
     profiles.iter().find(|p| p.name == name).cloned()
 }
 
-/// Extra arguments that make an agent report its state through `octo hook`.
+/// Extra arguments that make an agent report its state through `octo hook`,
+/// and for Claude Code also offer the todo tools those reports cover.
 /// `octo` is the executable the hooks call.
 pub fn hook_args(hooks: AgentHooks, octo: &Path) -> Vec<String> {
     match hooks {
@@ -123,7 +128,10 @@ pub fn hook_args(hooks: AgentHooks, octo: &Path) -> Vec<String> {
                     format!(r#""{event}":[{{"hooks":[{{"type":"command","command":{command}}}]}}]"#)
                 })
                 .collect();
-            let settings = format!(r#"{{"hooks":{{{}}}}}"#, events.join(","));
+            let settings = format!(
+                r#"{{"env":{{"{CLAUDE_TODO_ENV}":"1"}},"hooks":{{{}}}}}"#,
+                events.join(",")
+            );
             vec!["--settings".to_owned(), settings]
         }
         AgentHooks::Codex => {
@@ -268,6 +276,13 @@ mod tests {
             );
             assert!(args[1].contains(&entry), "{event} missing in {}", args[1]);
         }
+    }
+
+    #[test]
+    fn profile_claude_gets_the_todo_tools() {
+        let args = hook_args(AgentHooks::Claude, Path::new("/usr/bin/octo"));
+        let settings: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
+        assert_eq!(settings["env"][CLAUDE_TODO_ENV], "1");
     }
 
     #[test]

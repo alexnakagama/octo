@@ -61,3 +61,17 @@ tool families:
 In a narrow tile header the plan had the count dropped first. It is added whenever it
 fits whole after the state, and the activity gets what is left, so the activity is cut
 first.
+
+## Amendment (2026-12-14): octo turns the todo tools on
+
+The context above assumed Claude Code offers a todo tool. By default, 2.1.346 offers
+none with Sonnet, Opus or Haiku 5.5, so there was nothing to report and no progress
+showed. With `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`, Sonnet 5.5 gets the Task tools.
+
+`hook_args` now sets that variable in the `env` of the `--settings` it passes to Claude.
+It comes with the hooks, so it reaches exactly the sessions that can report progress.
+The cost: those sessions carry extra tools, and a `"0"` in the user's or project
+settings doesn't turn them off. Panes with a custom command are left alone and need the
+variable set by hand. The variable is not part of a documented interface that octo
+relies on elsewhere; if Claude Code drops it, progress depends on its defaults again.
+
