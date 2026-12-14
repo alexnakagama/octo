@@ -32,6 +32,10 @@ pub(crate) const INPUT_QUEUE: usize = 1024;
 /// doesn't take the Enter as part of the paste.
 const ENTER_DELAY: Duration = Duration::from_millis(250);
 
+/// How long a submitted prompt may take to start a turn before the queue
+/// stops waiting for it. A slash command such as `/clear` starts none.
+const TURN_START_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Shortest time between two scans of a screen for an approval dialog.
 const SCAN_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -62,6 +66,9 @@ pub(crate) struct PaneState {
     /// Set after a delivery until the agent is seen working, so that each
     /// turn takes one prompt.
     pub awaiting_turn: bool,
+    /// When a delivery that started no turn stops holding the queue; `None`
+    /// while the hold comes from a key typed at a permission prompt.
+    pub turn_deadline: Option<Instant>,
     /// The approval dialog on the screen, for an agent that reports none
     /// (ADR 0048).
     pub screen_prompt: Option<Activity>,
@@ -112,6 +119,7 @@ impl PaneState {
             self.info.state_since = octo_protocol::now_ms();
             if state == AgentState::Working {
                 self.awaiting_turn = false;
+                self.turn_deadline = None;
             }
             if matches!(state, AgentState::Exited { .. }) {
                 self.screen_prompt = None;
@@ -159,7 +167,12 @@ impl PaneState {
                 return (None, false);
             }
             self.enter_at = None;
+            self.turn_deadline = Some(now + TURN_START_TIMEOUT);
             return (Some(b"\r".to_vec()), false);
+        }
+        if self.turn_deadline.is_some_and(|at| at <= now) {
+            self.awaiting_turn = false;
+            self.turn_deadline = None;
         }
         let turn_over = matches!(self.info.state, AgentState::Waiting | AgentState::Idle);
         let permission = self
@@ -412,6 +425,7 @@ mod tests {
             todos: Vec::new(),
             enter_at: None,
             awaiting_turn: false,
+            turn_deadline: None,
             screen_prompt: None,
             scan_prompts: false,
             unscanned: false,
@@ -455,6 +469,28 @@ mod tests {
         assert_eq!(st.deliver(later), (None, false));
         hook(&mut st, HookEvent::Waiting, later);
         assert_eq!(st.deliver(later), (paste("two"), true));
+    }
+
+    #[test]
+    fn a_prompt_that_starts_no_turn_holds_the_queue_only_for_a_while() {
+        let (mut st, now) = waiting(&["/clear", "two"]);
+        assert_eq!(st.deliver(now), (paste("/clear"), true));
+        let entered = now + ENTER_DELAY;
+        assert!(st.deliver(entered).0.is_some());
+        // No turn starts; the agent stays at its prompt.
+        hook(&mut st, HookEvent::Idle, entered);
+        assert_eq!(st.deliver(entered + TURN_START_TIMEOUT / 2), (None, false));
+        let late = entered + TURN_START_TIMEOUT;
+        assert_eq!(st.deliver(late), (paste("two"), true));
+    }
+
+    #[test]
+    fn the_hold_after_a_permission_key_does_not_time_out() {
+        let (mut st, now) = waiting(&["one"]);
+        st.awaiting_turn = true;
+        st.turn_deadline = None;
+        let much_later = now + 100 * TURN_START_TIMEOUT;
+        assert_eq!(st.deliver(much_later), (None, false));
     }
 
     #[test]

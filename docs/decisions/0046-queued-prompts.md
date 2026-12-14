@@ -64,9 +64,13 @@ still be on screen.
   Enter could accept it.
 - Whatever is already typed in the agent's input box is submitted together with the
   queued prompt.
-- If a delivered prompt starts no turn that octo sees, or a permission prompt is
-  dismissed without the agent going back to work, the rest of the queue stays held.
-  "Clear queue" releases the hold and drops the queued prompts.
+- A delivered prompt that starts no turn octo sees, such as a slash command, holds the
+  rest of the queue for 5 s after its Enter (`TURN_START_TIMEOUT`, added 2026-12-14
+  after a phone reply stayed queued behind `/clear`). A turn that takes longer to
+  start could get the next prompt typed into it.
+- If a permission prompt is dismissed without the agent going back to work, the rest
+  of the queue stays held. "Clear queue" releases the hold and drops the queued
+  prompts.
 - There is no editing or removing of a single prompt.
 
 ## Deviations from the plan

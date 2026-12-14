@@ -691,6 +691,7 @@ impl Engine {
             queue: Default::default(),
             enter_at: None,
             awaiting_turn: false,
+            turn_deadline: None,
             screen_prompt: None,
             scan_prompts,
             unscanned: false,
@@ -765,6 +766,7 @@ impl Engine {
             .is_some_and(|a| a.kind == ActivityKind::Permission)
         {
             st.awaiting_turn = true;
+            st.turn_deadline = None;
         }
         st.tracker.on_input(now);
         let changed = st.refresh(now);
@@ -1246,8 +1248,9 @@ impl Engine {
     pub fn clear_queue(&self, pane: PaneId) -> Result<(), CoreError> {
         let pane = self.pane(pane)?;
         let mut st = lock(&pane.state);
-        // Also a way out if the last delivery never started a turn.
+        // Also a way out of the hold after a permission prompt.
         st.awaiting_turn = false;
+        st.turn_deadline = None;
         if st.queue.is_empty() {
             return Ok(());
         }
