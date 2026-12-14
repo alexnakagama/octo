@@ -56,6 +56,16 @@ pre {
   margin: 0; padding: 8px 12px; overflow-x: auto; background: var(--dark);
   font: 11px/1.35 ui-monospace, monospace;
 }
+.reply { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 12px; }
+.reply textarea, .reply button {
+  border: 1px solid var(--border); border-radius: 8px; background: var(--base);
+  color: var(--text); font: inherit; font-size: 16px; padding: 8px 12px;
+}
+.reply textarea { flex: 1; min-width: 0; resize: vertical; }
+.reply button:disabled { opacity: .5; }
+.keys { display: flex; flex: 1; gap: 8px; }
+.keys button { flex: 1; }
+.note { width: 100%; color: var(--waiting); font-size: 13px; overflow-wrap: anywhere; }
 [hidden] { display: none !important; }
 </style>
 </head>
@@ -123,11 +133,81 @@ function newRow(id) {
   };
   row.fill = el("div", "fill", row.bar);
   row.tail.hidden = true;
+  addReply(id, row);
   head.addEventListener("click", () => {
     row.tail.hidden = !row.tail.hidden;
+    showReply(row);
     if (!row.tail.hidden) loadTail(id, row);
   });
   return row;
+}
+
+function addReply(id, row) {
+  row.reply = el("div", "reply", row.root);
+  row.input = el("textarea", "", row.reply);
+  row.input.rows = 2;
+  row.input.placeholder = "Reply to the agent";
+  row.send = el("button", "", row.reply);
+  row.send.type = "button";
+  row.send.textContent = "Send";
+  row.send.addEventListener("click", () => {
+    if (row.input.value.trim()) post(id, row, { text: row.input.value });
+  });
+  row.keys = el("div", "keys", row.reply);
+  row.buttons = [row.send];
+  for (const [key, label] of [["1", "1"], ["2", "2"], ["3", "3"], ["deny", "Deny"]]) {
+    const button = el("button", "", row.keys);
+    button.type = "button";
+    button.textContent = label;
+    button.addEventListener("click", () => post(id, row, { key }));
+    row.buttons.push(button);
+  }
+  row.note = el("div", "note", row.reply);
+  row.note.hidden = true;
+  row.reply.hidden = true;
+}
+
+// The box goes with an open tail; a permission prompt takes keys, not text.
+function showReply(row) {
+  row.reply.hidden = row.tail.hidden || !row.canReply;
+  row.input.hidden = row.send.hidden = row.prompt;
+  row.keys.hidden = !row.prompt;
+}
+
+function setSending(row, sending) {
+  row.input.readOnly = sending;
+  for (const button of row.buttons) button.disabled = sending;
+}
+
+async function post(id, row, answer) {
+  setSending(row, true);
+  setText(row.note, "");
+  const stop = new AbortController();
+  const limit = setTimeout(() => stop.abort(), 5000);
+  try {
+    const res = await fetch("/api/panes/" + id + "/reply?t=" + token, {
+      method: "POST",
+      headers: { "X-Octo-Reply": "1" },
+      body: JSON.stringify({ since: row.since, ...answer }),
+      signal: stop.signal,
+    });
+    if (res.status === 204) {
+      if (answer.text !== undefined) row.input.value = "";
+      poll();
+    } else if (res.status === 409) {
+      setText(row.note, "moved on, check again");
+      poll();
+    } else if (res.status === 422) {
+      setText(row.note, await res.text());
+    } else {
+      setText(row.note, "not sent (" + res.status + ")");
+    }
+  } catch (e) {
+    setText(row.note, "no answer, check the screen before sending again");
+  } finally {
+    clearTimeout(limit);
+    setSending(row, false);
+  }
 }
 
 async function loadTail(id, row) {
@@ -139,7 +219,7 @@ async function loadTail(id, row) {
   }
 }
 
-function fillRow(row, pane) {
+function fillRow(row, pane, reply) {
   row.root.className = "pane " + pane.state;
   setText(row.name, pane.name);
   setText(row.state, pane.state + " · " + elapsed(pane.since_s));
@@ -153,6 +233,10 @@ function fillRow(row, pane) {
   row.bar.hidden = !(todos && todos.total);
   if (todos && todos.total) row.fill.style.width = (100 * todos.done / todos.total) + "%";
   setText(row.current, (todos && todos.current) || "");
+  row.since = pane.state_since;
+  row.canReply = reply && pane.profile !== "shell" && pane.state !== "exited";
+  row.prompt = pane.state === "waiting" && pane.activity_kind === "permission";
+  showReply(row);
 }
 
 // Moves only what is out of place, so an open tail keeps its scroll position.
@@ -183,7 +267,7 @@ function render(status) {
     for (const pane of panes) {
       if (!rows.has(pane.id)) rows.set(pane.id, newRow(pane.id));
       const row = rows.get(pane.id);
-      fillRow(row, pane);
+      fillRow(row, pane, status.reply);
       nodes.push(row.root);
       seen.add(pane.id);
       if (!row.tail.hidden) loadTail(pane.id, row);

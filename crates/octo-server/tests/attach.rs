@@ -22,11 +22,12 @@ async fn start_server() -> (tempfile::TempDir, PathBuf) {
 }
 
 async fn start_server_with(notifier: Notifier) -> (tempfile::TempDir, PathBuf) {
-    start(notifier, false).await
+    start(notifier, None).await
 }
 
-/// With `web`, the daemon can serve the phone view on a free local port.
-async fn start(notifier: Notifier, web: bool) -> (tempfile::TempDir, PathBuf) {
+/// With `web`, the daemon can serve the phone view on a free local port; the
+/// value says whether the page may type into agents.
+async fn start(notifier: Notifier, web: Option<bool>) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("test.sock");
     let config = ServerConfig {
@@ -37,10 +38,11 @@ async fn start(notifier: Notifier, web: bool) -> (tempfile::TempDir, PathBuf) {
         profiles: profile::builtin(),
         overlap_ignore: octo_core::default_ignore(),
         update_cache: None,
-        web: web.then(|| WebConfig {
+        web: web.map(|reply| WebConfig {
             enabled: false,
             bind: std::net::Ipv4Addr::LOCALHOST.into(),
             port: 0,
+            reply,
             token_path: dir.path().join("web-token"),
         }),
     };
@@ -1143,7 +1145,7 @@ async fn http(address: &str, line: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn web_view_is_served_to_the_token_holder_until_turned_off() {
-    let (_dir, socket) = start(Notifier::Off, true).await;
+    let (_dir, socket) = start(Notifier::Off, Some(false)).await;
     let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
     recv_until(
         &mut attach,
@@ -1197,4 +1199,109 @@ async fn web_view_is_served_to_the_token_holder_until_turned_off() {
     )
     .await;
     refused(address).await;
+}
+
+/// Turns the phone view on and returns its address and token.
+async fn web_on(ctl: &mut Connection) -> (String, String) {
+    let on = ClientMsg::SetWeb { enabled: true };
+    let ServerMsg::Web(status) = ctl.request(&on).await.unwrap() else {
+        panic!("no web status");
+    };
+    let url = status.url.unwrap();
+    let (address, token) = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split_once("/?t="))
+        .unwrap();
+    (address.to_owned(), token.to_owned())
+}
+
+/// Posts an answer for `pane` and returns the whole response.
+async fn post_reply(
+    (address, token): &(String, String),
+    pane: PaneId,
+    with_header: bool,
+    body: &serde_json::Value,
+) -> String {
+    let body = body.to_string();
+    let header = if with_header {
+        "X-Octo-Reply: 1\r\n"
+    } else {
+        ""
+    };
+    let request = format!(
+        "POST /api/panes/{pane}/reply?t={token} HTTP/1.1\r\nHost: x\r\n\
+         Content-Length: {}\r\n{header}\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await.unwrap();
+    reply
+}
+
+/// When the pane's state last changed, as the page is told.
+async fn shown_since((address, token): &(String, String), pane: PaneId) -> u64 {
+    let listed = http(address, &format!("GET /api/status?t={token} HTTP/1.1")).await;
+    let (_, body) = listed.split_once("\r\n\r\n").unwrap();
+    let json: serde_json::Value = serde_json::from_str(body).unwrap();
+    json["panes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == pane.0)
+        .and_then(|p| p["state_since"].as_u64())
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_reply_reaches_the_agent_only_when_enabled() {
+    let (_dir, socket) = start(Notifier::Off, Some(false)).await;
+    let mut ctl = control(&socket).await;
+    let web = web_on(&mut ctl).await;
+    let answer = serde_json::json!({ "since": 0, "text": "hello" });
+    let off = post_reply(&web, PaneId(1), true, &answer).await;
+    assert!(off.starts_with("HTTP/1.1 404"), "{off}");
+
+    let (_dir, socket) = start(Notifier::Off, Some(true)).await;
+    let mut ctl = control(&socket).await;
+    let web = web_on(&mut ctl).await;
+    // An agent that takes pasted text and echoes it.
+    let spawn = sh("printf '\\033[?2004hready\\n'; exec cat");
+    let ServerMsg::Spawned { pane } = ctl.request(&spawn).await.unwrap() else {
+        panic!("not spawned");
+    };
+    capture_until(&mut ctl, pane, "ready").await;
+    let hook = ClientMsg::Hook {
+        pane,
+        event: Some(HookEvent::Waiting),
+        session: None,
+        activity: None,
+        todo: None,
+        subagent: None,
+    };
+    assert_eq!(ctl.request(&hook).await.unwrap(), ServerMsg::Ok);
+    let since = shown_since(&web, pane).await;
+
+    let good = serde_json::json!({ "since": since, "text": "from-the-phone" });
+    let unmarked = post_reply(&web, pane, false, &good).await;
+    assert!(unmarked.starts_with("HTTP/1.1 403"), "{unmarked}");
+    let old = serde_json::json!({ "since": since - 1, "text": "too-late" });
+    let stale = post_reply(&web, pane, true, &old).await;
+    assert!(stale.starts_with("HTTP/1.1 409"), "{stale}");
+
+    let shell = ClientMsg::Spawn(SpawnRequest::profile("shell"));
+    let ServerMsg::Spawned { pane: shell } = ctl.request(&shell).await.unwrap() else {
+        panic!("not spawned");
+    };
+    let to_shell =
+        serde_json::json!({ "since": shown_since(&web, shell).await, "text": "echo no" });
+    let refused = post_reply(&web, shell, true, &to_shell).await;
+    assert!(refused.starts_with("HTTP/1.1 422"), "{refused}");
+    assert!(refused.ends_with("a shell has no turns"), "{refused}");
+
+    let sent = post_reply(&web, pane, true, &good).await;
+    assert!(sent.starts_with("HTTP/1.1 204"), "{sent}");
+    let screen = capture_until(&mut ctl, pane, "from-the-phone").await;
+    assert!(!screen.contains("too-late"), "{screen}");
 }

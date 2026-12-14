@@ -39,7 +39,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0043](decisions/0043-profile-icons.md) (profile icons),
 [0047](decisions/0047-codex-support.md) (Codex hook and resume),
 [0048](decisions/0048-codex-approvals.md) (Codex approval prompts and hooks),
-[0051](decisions/0051-phone-view.md) (phone view).
+[0051](decisions/0051-phone-view.md) (phone view),
+[0052](decisions/0052-phone-reply.md) (phone reply).
 
 ## Processes
 
@@ -65,9 +66,10 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
   read by the `octo` binary at startup ([ADR 0009](decisions/0009-config-file.md)).
   The binary writes back only `theme`, when the user applies one in the picker
   ([ADR 0020](decisions/0020-theme-picker.md)).
-- Phone view (off by default): the daemon can also serve a read-only status page over
+- Phone view (off by default): the daemon can also serve a status page over
   plain HTTP on the LAN, protected by the token in `<session>.web-token`, next to the
-  saved panes ([ADR 0051](decisions/0051-phone-view.md)).
+  saved panes ([ADR 0051](decisions/0051-phone-view.md)). It only reads unless
+  `[web] reply` is on ([ADR 0052](decisions/0052-phone-reply.md)).
 - A client and daemon with different `PROTOCOL_VERSION`s refuse each other.
   `octo kill-server` still works then: it sends the daemon SIGTERM.
 
@@ -172,7 +174,9 @@ sends as `Input`. `CleanUpPr` removes a merged PR's pane, worktree and branch if
 nothing would be lost ([ADR 0028](decisions/0028-pr-tracking.md)).
 
 **Phone view.** `web.rs` answers `GET` requests from the engine's `panes()`,
-`workspaces()` and `capture()`. The daemon's main loop owns the listener: a
+`workspaces()` and `capture()`. With `reply` on, `POST /api/panes/<id>/reply` types
+into a pane: text through `queue()`, a permission answer through `answer_prompt()`
+([ADR 0052](decisions/0052-phone-reply.md)). The daemon's main loop owns the listener: a
 connection's `SetWeb` goes to it over a channel, and the resulting `WebStatus` reaches
 every attached client through a `watch` channel
 ([ADR 0051](decisions/0051-phone-view.md)).

@@ -1,6 +1,6 @@
-//! The phone view: a read-only status page served over HTTP to whoever holds
-//! the session's token. Only `GET` is understood, and every connection closes
-//! after one response.
+//! The phone view: a status page served over HTTP to whoever holds the
+//! session's token. It only reads, apart from the reply route. Every
+//! connection closes after one response.
 
 use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use octo_core::Engine;
-use octo_protocol::{PaneId, PaneInfo, WebStatus, now_ms};
+use octo_core::{CoreError, Engine};
+use octo_protocol::{ActivityKind, PaneId, PaneInfo, WebStatus, now_ms};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -27,6 +28,9 @@ const TAIL_LINES: usize = 30;
 /// The longest request head that is read.
 const MAX_HEAD: usize = 8 * 1024;
 
+/// The longest request body that is read.
+const MAX_BODY: usize = 4096;
+
 /// How long a connection has to send its request and take the response.
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -41,6 +45,8 @@ pub struct WebConfig {
     pub bind: IpAddr,
     /// 0 picks a free port.
     pub port: u16,
+    /// Lets the page type into agents.
+    pub reply: bool,
     /// The file holding the secret that requests must carry.
     pub token_path: PathBuf,
 }
@@ -148,6 +154,7 @@ impl WebControl {
             listener,
             self.engine.clone(),
             token.into(),
+            config.reply,
         )));
         Ok(WebStatus {
             enabled: true,
@@ -165,7 +172,7 @@ impl Drop for WebControl {
     }
 }
 
-async fn accept(listener: TcpListener, engine: Engine, token: Arc<str>) {
+async fn accept(listener: TcpListener, engine: Engine, token: Arc<str>, reply_on: bool) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut connections = JoinSet::new();
     loop {
@@ -179,7 +186,8 @@ async fn accept(listener: TcpListener, engine: Engine, token: Arc<str>) {
                 let token = Arc::clone(&token);
                 connections.spawn(async move {
                     let _permit = permit;
-                    match tokio::time::timeout(TIMEOUT, serve(stream, &engine, &token)).await {
+                    let served = serve(stream, &engine, &token, reply_on);
+                    match tokio::time::timeout(TIMEOUT, served).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => tracing::debug!("web connection ended: {e}"),
                         Err(_) => tracing::debug!("web connection timed out"),
@@ -198,31 +206,50 @@ async fn accept(listener: TcpListener, engine: Engine, token: Arc<str>) {
 }
 
 /// Answers the one request of a connection.
-async fn serve(mut stream: TcpStream, engine: &Engine, token: &str) -> io::Result<()> {
+async fn serve(
+    mut stream: TcpStream,
+    engine: &Engine,
+    token: &str,
+    reply_on: bool,
+) -> io::Result<()> {
+    let response = match read_request(&mut stream).await? {
+        Some((head, body)) => answer(engine, &head, &body, token, reply_on, now_ms()),
+        None => refusal(Reject::BadRequest.code()),
+    };
+    stream.write_all(&response).await?;
+    stream.shutdown().await
+}
+
+/// The head and the body of the request, or `None` if it is cut short or too
+/// long. All that was announced is read: closing with input unread would reset
+/// the connection and could lose the response.
+async fn read_request(stream: &mut TcpStream) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
     let mut head = Vec::new();
     let mut chunk = [0; 1024];
-    // The whole head is read: closing with input unread would reset the
-    // connection and could lose the response.
-    let complete = loop {
+    let end = loop {
         let read = stream.read(&mut chunk).await?;
         if read == 0 {
-            break false;
+            return Ok(None);
         }
         head.extend_from_slice(&chunk[..read]);
-        if head.len() > MAX_HEAD {
-            break false;
-        }
-        if head.windows(4).any(|w| w == b"\r\n\r\n") {
-            break true;
+        match head.windows(4).position(|w| w == b"\r\n\r\n") {
+            Some(at) if at + 4 <= MAX_HEAD => break at + 4,
+            None if head.len() <= MAX_HEAD => {}
+            _ => return Ok(None),
         }
     };
-    let reply = if complete {
-        answer(engine, &head, token, now_ms())
-    } else {
-        refusal(Reject::BadRequest.code())
-    };
-    stream.write_all(&reply).await?;
-    stream.shutdown().await
+    // The start of the body may have arrived with the head.
+    let mut body = head.split_off(end);
+    let length = parse_head(&head).map_or(0, |req| req.body_len);
+    while body.len() < length {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(length);
+    Ok(Some((head, body)))
 }
 
 /// The address other machines on the network reach this one at. Connecting a
@@ -272,12 +299,18 @@ enum Route {
     Page,
     Status,
     Tail(PaneId),
+    Reply(PaneId),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct Req {
     route: Route,
     token: Option<String>,
+    /// How many bytes follow the head; 0 unless the route takes a body.
+    body_len: usize,
+    /// Whether it carries `X-Octo-Reply: 1`, which another site's page can't
+    /// send without asking first.
+    reply_header: bool,
 }
 
 /// Why a request is not served, apart from its token.
@@ -298,11 +331,11 @@ impl Reject {
     }
 }
 
-/// Reads the request line; the headers after it are ignored.
+/// Reads the request line and the few headers that matter.
 fn parse_head(head: &[u8]) -> Result<Req, Reject> {
     let end = head.iter().position(|&b| b == b'\n');
-    let line = end.map(|end| &head[..end]).ok_or(Reject::BadRequest)?;
-    let line = std::str::from_utf8(line).map_err(|_| Reject::BadRequest)?;
+    let end = end.ok_or(Reject::BadRequest)?;
+    let line = std::str::from_utf8(&head[..end]).map_err(|_| Reject::BadRequest)?;
     let mut words = line.trim_end_matches('\r').split(' ');
     let (Some(method), Some(target), Some(version), None) =
         (words.next(), words.next(), words.next(), words.next())
@@ -312,25 +345,66 @@ fn parse_head(head: &[u8]) -> Result<Req, Reject> {
     if !version.starts_with("HTTP/1.") {
         return Err(Reject::BadRequest);
     }
-    if method != "GET" {
+    if method != "GET" && method != "POST" {
         return Err(Reject::Method);
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let route = match path {
         "/" => Route::Page,
         "/api/status" => Route::Status,
-        _ => path
-            .strip_prefix("/api/panes/")
-            .and_then(|rest| rest.strip_suffix("/tail"))
-            .and_then(|id| id.parse().ok())
-            .map(Route::Tail)
-            .ok_or(Reject::NotFound)?,
+        _ => pane_route(path).ok_or(Reject::NotFound)?,
     };
+    if (method == "POST") != matches!(route, Route::Reply(_)) {
+        return Err(Reject::Method);
+    }
     let token = query
         .split('&')
         .find_map(|pair| pair.strip_prefix("t="))
         .map(str::to_owned);
-    Ok(Req { route, token })
+
+    let mut length = None;
+    let mut reply_header = false;
+    for line in head[end + 1..].split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let (name, value) = (&line[..colon], line[colon + 1..].trim_ascii());
+        if name.eq_ignore_ascii_case(b"content-length") {
+            length = Some(value);
+        } else if name.eq_ignore_ascii_case(b"x-octo-reply") {
+            reply_header = value == b"1";
+        }
+    }
+    let body_len = if method == "POST" {
+        length
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .and_then(|value| value.parse().ok())
+            .filter(|&length| length <= MAX_BODY)
+            .ok_or(Reject::BadRequest)?
+    } else {
+        0
+    };
+    Ok(Req {
+        route,
+        token,
+        body_len,
+        reply_header,
+    })
+}
+
+/// The route of a path under `/api/panes/`.
+fn pane_route(path: &str) -> Option<Route> {
+    let (id, what) = path.strip_prefix("/api/panes/")?.split_once('/')?;
+    let id = id.parse().ok()?;
+    match what {
+        "tail" => Some(Route::Tail(id)),
+        "reply" => Some(Route::Reply(id)),
+        _ => None,
+    }
 }
 
 /// Compares in a time that depends only on the lengths, so a response's delay
@@ -347,7 +421,7 @@ fn token_ok(given: &str, want: &str) -> bool {
 }
 
 /// The workspaces and panes as the page shows them.
-fn status_json(engine: &Engine, now_ms: u64) -> Value {
+fn status_json(engine: &Engine, reply_on: bool, now_ms: u64) -> Value {
     let workspaces: Vec<Value> = engine
         .workspaces()
         .iter()
@@ -358,7 +432,7 @@ fn status_json(engine: &Engine, now_ms: u64) -> Value {
         .iter()
         .map(|pane| pane_json(pane, now_ms))
         .collect();
-    json!({ "workspaces": workspaces, "panes": panes })
+    json!({ "workspaces": workspaces, "panes": panes, "reply": reply_on })
 }
 
 fn pane_json(pane: &PaneInfo, now_ms: u64) -> Value {
@@ -370,6 +444,11 @@ fn pane_json(pane: &PaneInfo, now_ms: u64) -> Value {
         .pr
         .as_ref()
         .map(|pr| json!({ "number": pr.number, "url": pr.url }));
+    let activity_kind = pane.activity.as_ref().map(|a| match a.kind {
+        ActivityKind::Tool => "tool",
+        ActivityKind::Permission => "permission",
+        ActivityKind::TurnDone => "turn_done",
+    });
     json!({
         "id": pane.id.0,
         "name": pane.name,
@@ -377,7 +456,9 @@ fn pane_json(pane: &PaneInfo, now_ms: u64) -> Value {
         "profile": pane.profile,
         "state": pane.state.label(),
         "since_s": now_ms.saturating_sub(pane.state_since) / 1000,
+        "state_since": pane.state_since,
         "activity": pane.activity.as_ref().map(|a| &a.text),
+        "activity_kind": activity_kind,
         "todos": todos,
         "branch": pane.branch,
         "pr": pr,
@@ -391,14 +472,59 @@ fn tail_text(engine: &Engine, pane: PaneId, lines: usize) -> Option<String> {
     Some(all[all.len().saturating_sub(lines)..].join("\n"))
 }
 
+/// What the page sends to the reply route: the `state_since` it showed, and
+/// either a line of text or a key.
+#[derive(Deserialize)]
+struct Answer {
+    since: u64,
+    text: Option<String>,
+    key: Option<String>,
+}
+
+/// Passes an answer on to the pane, unless it has moved on since the page
+/// looked.
+fn reply_to(engine: &Engine, pane: PaneId, body: &[u8]) -> Vec<u8> {
+    let Ok(answer) = serde_json::from_slice::<Answer>(body) else {
+        return refusal(400);
+    };
+    let sent = match (answer.text, answer.key.as_deref()) {
+        (Some(text), None) => match engine.panes().iter().find(|info| info.id == pane) {
+            Some(info) if info.state_since != answer.since => Err(CoreError::Stale),
+            Some(_) => engine.queue(pane, text),
+            None => Err(CoreError::NoSuchPane(pane)),
+        },
+        (None, Some(key)) => {
+            let key = match key {
+                "1" => b'1',
+                "2" => b'2',
+                "3" => b'3',
+                "deny" => 0x1b,
+                _ => return refusal(400),
+            };
+            engine.answer_prompt(pane, answer.since, key)
+        }
+        _ => return refusal(400),
+    };
+    match sent {
+        Ok(()) => refusal(204),
+        Err(CoreError::NoSuchPane(_)) => refusal(404),
+        Err(CoreError::Stale) => refusal(409),
+        Err(CoreError::Queue(why)) => response(422, "text/plain; charset=utf-8", why.as_bytes()),
+        Err(e) => response(422, "text/plain; charset=utf-8", e.to_string().as_bytes()),
+    }
+}
+
 /// A whole response, after which the connection is closed.
 fn response(code: u16, ctype: &str, body: &[u8]) -> Vec<u8> {
     let reason = match code {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
+        422 => "Unprocessable Content",
         _ => "Error",
     };
     let mut out = format!(
@@ -418,7 +544,14 @@ fn response(code: u16, ctype: &str, body: &[u8]) -> Vec<u8> {
 
 /// The response to the request starting with `head`, from someone who must
 /// know `token`.
-fn answer(engine: &Engine, head: &[u8], token: &str, now_ms: u64) -> Vec<u8> {
+fn answer(
+    engine: &Engine,
+    head: &[u8],
+    body: &[u8],
+    token: &str,
+    reply_on: bool,
+    now_ms: u64,
+) -> Vec<u8> {
     let req = match parse_head(head) {
         Ok(req) => req,
         Err(reject) => return refusal(reject.code()),
@@ -429,13 +562,16 @@ fn answer(engine: &Engine, head: &[u8], token: &str, now_ms: u64) -> Vec<u8> {
     match req.route {
         Route::Page => response(200, "text/html; charset=utf-8", PAGE.as_bytes()),
         Route::Status => {
-            let body = status_json(engine, now_ms).to_string();
+            let body = status_json(engine, reply_on, now_ms).to_string();
             response(200, "application/json", body.as_bytes())
         }
         Route::Tail(pane) => match tail_text(engine, pane, TAIL_LINES) {
             Some(text) => response(200, "text/plain; charset=utf-8", text.as_bytes()),
             None => refusal(404),
         },
+        Route::Reply(_) if !reply_on => refusal(404),
+        Route::Reply(_) if !req.reply_header => refusal(403),
+        Route::Reply(pane) => reply_to(engine, pane, body),
     }
 }
 
@@ -468,6 +604,26 @@ mod tests {
         let tail = req("GET /api/panes/7/tail HTTP/1.1").unwrap();
         assert_eq!(tail.route, Route::Tail(PaneId(7)));
         assert_eq!(tail.token, None);
+    }
+
+    #[test]
+    fn parses_the_reply_request() {
+        let post = |headers: &str| {
+            let head = format!("POST /api/panes/7/reply?t=abc HTTP/1.1\r\n{headers}\r\n");
+            parse_head(head.as_bytes())
+        };
+        let full = post("Content-Length: 12\r\nX-Octo-Reply: 1\r\n").unwrap();
+        assert_eq!(full.route, Route::Reply(PaneId(7)));
+        assert_eq!(full.token.as_deref(), Some("abc"));
+        assert_eq!((full.body_len, full.reply_header), (12, true));
+        let bare = post("content-length:4096\r\n").unwrap();
+        assert_eq!((bare.body_len, bare.reply_header), (MAX_BODY, false));
+
+        assert_eq!(post(""), Err(Reject::BadRequest));
+        assert_eq!(post("Content-Length: 4097\r\n"), Err(Reject::BadRequest));
+        assert_eq!(post("Content-Length: -1\r\n"), Err(Reject::BadRequest));
+        let get = req("GET /api/panes/7/reply HTTP/1.1");
+        assert_eq!(get, Err(Reject::Method));
     }
 
     #[test]
@@ -505,6 +661,7 @@ mod tests {
             enabled: false,
             bind: Ipv4Addr::LOCALHOST.into(),
             port,
+            reply: false,
             token_path: dir.join("state/web-token"),
         };
         WebControl::new(Some(config), Engine::new(EngineConfig::default()))
@@ -566,6 +723,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waits_for_the_whole_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut web = control(dir.path(), 0);
+        let status = web.set(true).await;
+        let (address, token) = split_url(status.url.as_deref().unwrap());
+        let head =
+            format!("POST /api/panes/1/reply?t={token} HTTP/1.1\r\nContent-Length: 4\r\n\r\n");
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let mut reply = [0; 1];
+        let early = tokio::time::timeout(Duration::from_millis(100), stream.read(&mut reply)).await;
+        assert!(early.is_err(), "answered before the body arrived");
+        stream.write_all(b"body").await.unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 404"), "{reply}");
+    }
+
+    #[tokio::test]
     async fn a_taken_port_is_reported() {
         let dir = tempfile::tempdir().unwrap();
         let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -595,7 +771,7 @@ mod tests {
         let engine = Engine::new(EngineConfig::default());
         let get = |line: &str| {
             let head = format!("{line}\r\n\r\n");
-            String::from_utf8(answer(&engine, head.as_bytes(), "secret", 0)).unwrap()
+            String::from_utf8(answer(&engine, head.as_bytes(), b"", "secret", false, 0)).unwrap()
         };
         let page = get("GET /?t=secret HTTP/1.1");
         assert!(page.starts_with("HTTP/1.1 200 OK\r\n"));
@@ -604,6 +780,52 @@ mod tests {
         assert!(get("GET / HTTP/1.1").starts_with("HTTP/1.1 403"));
         assert!(get("GET /?t=guess HTTP/1.1").starts_with("HTTP/1.1 403"));
         assert!(get("GET /api/panes/9/tail?t=secret HTTP/1.1").starts_with("HTTP/1.1 404"));
+    }
+
+    #[tokio::test]
+    async fn the_reply_route_checks_before_it_types() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine
+            .spawn(SpawnRequest {
+                command: vec!["sh".into(), "-c".into(), "sleep 30".into()],
+                ..SpawnRequest::profile("test")
+            })
+            .unwrap();
+        let since = engine.panes()[0].state_since;
+        let send = |pane: PaneId, on: bool, header: &str, body: &str| {
+            let head = format!(
+                "POST /api/panes/{pane}/reply?t=secret HTTP/1.1\r\n\
+                 Content-Length: {}\r\n{header}\r\n",
+                body.len()
+            );
+            let out = answer(&engine, head.as_bytes(), body.as_bytes(), "secret", on, 0);
+            String::from_utf8(out).unwrap()
+        };
+        let ok = "X-Octo-Reply: 1\r\n";
+        let text = format!(r#"{{"since":{since},"text":"hi"}}"#);
+        let code = |reply: String| reply[9..12].to_owned();
+
+        assert_eq!(code(send(id, false, ok, &text)), "404");
+        assert_eq!(code(send(id, true, "", &text)), "403");
+        assert_eq!(code(send(PaneId(999), true, ok, &text)), "404");
+        for bad in [
+            "nonsense".to_owned(),
+            format!(r#"{{"since":{since}}}"#),
+            format!(r#"{{"since":{since},"text":"a","key":"1"}}"#),
+            format!(r#"{{"since":{since},"key":"y"}}"#),
+        ] {
+            assert_eq!(code(send(id, true, ok, &bad)), "400", "{bad}");
+        }
+        let old = format!(r#"{{"since":{},"text":"hi"}}"#, since - 1);
+        assert_eq!(code(send(id, true, ok, &old)), "409");
+
+        let empty = send(id, true, ok, &format!(r#"{{"since":{since},"text":" "}}"#));
+        assert!(empty.starts_with("HTTP/1.1 422"), "{empty}");
+        assert!(empty.ends_with("\r\n\r\nit is empty"), "{empty}");
+        let key = format!(r#"{{"since":{since},"key":"deny"}}"#);
+        assert_eq!(code(send(id, true, ok, &key)), "422");
+        assert_eq!(code(send(id, true, ok, &text)), "204");
+        engine.shutdown();
     }
 
     #[test]
@@ -643,11 +865,14 @@ mod tests {
         assert_eq!(tail_text(&engine, PaneId(999), 2), None);
 
         let since = engine.panes()[0].state_since;
-        let status = status_json(&engine, since + 5_000);
+        let status = status_json(&engine, false, since + 5_000);
         let pane = &status["panes"][0];
         assert_eq!(pane["id"], id.0);
         assert_eq!(pane["workspace"], ws.0);
         assert_eq!(pane["since_s"], 5);
+        assert_eq!(pane["state_since"], since);
+        assert_eq!(pane["activity_kind"], Value::Null);
+        assert_eq!(status["reply"], false);
         assert_eq!(pane["todos"], Value::Null);
         let names: Vec<&Value> = status["workspaces"]
             .as_array()

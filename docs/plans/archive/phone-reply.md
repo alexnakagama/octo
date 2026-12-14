@@ -1,3 +1,4 @@
+Status: done 2026-12-14
 # Reply from the phone view
 **Goal:** On the home LAN, the phone page can answer a waiting agent: send a line of text, or press 1/2/3/deny on a permission prompt. Off unless `[web] reply = true`.
 **ADR:** amends `docs/decisions/0051-phone-view.md` (read-only) and reuses `0029-overview-reply.md`; new ADR 0052 is written at the end.

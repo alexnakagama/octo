@@ -256,10 +256,11 @@ profile = "aider"
 glyph = "A"
 color = "#7aa2f7"             # optional; the theme's color without it
 
-[web]                         # read-only status page for your phone
+[web]                         # status page for your phone
 enabled = false               # serve it as soon as the daemon starts
 port = 7878                   # 0 picks a free port
 bind = "0.0.0.0"              # IP address to listen on
+reply = false                 # let the page type into agents
 ```
 
 Agents are marked `✻` (claude), `❂` (codex), `$` (shell) or `›` (any other).
@@ -283,6 +284,13 @@ or installed. To turn the check off, set `update_check = false` or
 or off. It is plain HTTP with the secret token in the URL, and it shows your agents'
 screens, so use it only on a network you trust or over Tailscale
 ([ADR 0051](docs/decisions/0051-phone-view.md)).
+
+With `reply = true` the page can also send a prompt to an agent, or answer its
+permission prompt with 1, 2, 3 or Deny. **Warning:** anyone who gets the URL, from a
+screenshot or from the network's traffic, can then run commands on your computer
+through your agents. Turn it on only on a network you trust, and run
+`octo kill-server` to apply it
+([ADR 0052](docs/decisions/0052-phone-reply.md)).
 
 After an upgrade, a daemon that is still running the old version shows
 `daemon <version> · kill-server to upgrade`.

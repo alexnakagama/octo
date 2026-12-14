@@ -115,6 +115,9 @@ pub enum CoreError {
     EmptyName,
     #[error("cannot queue a prompt: {0}")]
     Queue(&'static str),
+    /// The answer was meant for a prompt that is gone.
+    #[error("the agent has moved on")]
+    Stale,
     #[error("cannot close the last workspace")]
     LastWorkspace,
     #[error("worktree error: {0}")]
@@ -720,8 +723,39 @@ impl Engine {
     pub fn write(&self, pane: PaneId, data: Vec<u8>) -> Result<(), CoreError> {
         let pane = self.pane(pane)?;
         pane.send_input(data);
+        let st = lock(&pane.state);
+        self.after_input(st);
+        Ok(())
+    }
+
+    /// Presses `key` (`1`, `2`, `3` or Esc) at the permission prompt that
+    /// appeared at `since`, and sends nothing if the pane has moved on.
+    pub fn answer_prompt(&self, pane: PaneId, since: u64, key: u8) -> Result<(), CoreError> {
+        let pane = self.pane(pane)?;
+        if !matches!(key, b'1'..=b'3' | 0x1b) {
+            return Err(CoreError::Queue("not an answer to a prompt"));
+        }
+        // Checked and sent under one lock, so a hook can't slip in between.
+        let st = lock(&pane.state);
+        if st.info.state_since != since {
+            return Err(CoreError::Stale);
+        }
+        let permission = st
+            .info
+            .activity
+            .as_ref()
+            .is_some_and(|a| a.kind == ActivityKind::Permission);
+        if st.info.state != AgentState::Waiting || !permission {
+            return Err(CoreError::Queue("there is no permission prompt"));
+        }
+        pane.send_input(vec![key]);
+        self.after_input(st);
+        Ok(())
+    }
+
+    /// Updates the pane's state after input was sent to it.
+    fn after_input(&self, mut st: MutexGuard<'_, PaneState>) {
         let now = Instant::now();
-        let mut st = lock(&pane.state);
         // The key that answers a permission prompt hides it from us; don't
         // let the queue type into what may still be on screen.
         if st
@@ -738,7 +772,6 @@ impl Engine {
         if let Some(info) = changed {
             let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
         }
-        Ok(())
     }
 
     /// Sets the size for new and restored panes and resizes the listed panes.
@@ -2313,6 +2346,39 @@ mod tests {
         engine.hook(id, HookEvent::Working, None, None).unwrap();
         engine.hook(id, HookEvent::Waiting, None, None).unwrap();
         assert!(queued(&engine).is_empty());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn answer_prompt_only_answers_the_prompt_it_was_shown() {
+        let engine = Engine::new(EngineConfig::default());
+        let (id, mut rx) = prompt_reader(&engine);
+        let since = || engine.panes()[0].state_since;
+        let refused = |since, key| engine.answer_prompt(id, since, key).unwrap_err();
+
+        let done = act(ActivityKind::TurnDone, "Turn finished");
+        engine.hook(id, HookEvent::Waiting, None, done).unwrap();
+        assert!(matches!(refused(since(), b'1'), CoreError::Queue(_)));
+
+        engine.hook(id, HookEvent::Working, None, None).unwrap();
+        let perm = act(ActivityKind::Permission, "needs permission");
+        engine.hook(id, HookEvent::Waiting, None, perm).unwrap();
+        assert!(matches!(refused(since() - 1, b'1'), CoreError::Stale));
+        assert!(matches!(refused(since(), b'y'), CoreError::Queue(_)));
+        assert_eq!(engine.panes()[0].state, AgentState::Waiting);
+
+        let shown = since();
+        engine.answer_prompt(id, shown, b'2').unwrap();
+        // A second tap must not type into whatever came next.
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(engine.answer_prompt(id, shown, b'2').is_err());
+        engine.write(id, b"\r".to_vec()).unwrap();
+        let mut out = String::new();
+        wait_for(&mut rx, |ev| {
+            out.push_str(&output_text(std::slice::from_ref(ev), id));
+            out.contains("2\r\n")
+        });
+        assert!(!out.contains("22"));
         engine.shutdown();
     }
 

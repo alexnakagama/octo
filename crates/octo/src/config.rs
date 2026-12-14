@@ -45,6 +45,8 @@ pub struct Web {
     pub bind: IpAddr,
     /// 0 picks a free port.
     pub port: u16,
+    /// Lets the page type into agents. Default off.
+    pub reply: bool,
 }
 
 impl Default for Web {
@@ -53,6 +55,7 @@ impl Default for Web {
             enabled: false,
             bind: Ipv4Addr::UNSPECIFIED.into(),
             port: 7878,
+            reply: false,
         }
     }
 }
@@ -109,6 +112,7 @@ struct RawWeb {
     enabled: Option<bool>,
     port: Option<u16>,
     bind: Option<String>,
+    reply: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -308,6 +312,7 @@ fn parse_web(raw: RawWeb) -> Result<Web> {
         enabled: raw.enabled.unwrap_or(default.enabled),
         bind,
         port: raw.port.unwrap_or(default.port),
+        reply: raw.reply.unwrap_or(default.reply),
     })
 }
 
@@ -368,18 +373,21 @@ mod tests {
 
     #[test]
     fn the_web_section_is_read() {
-        let config = parse("[web]\nenabled = true\nport = 0\nbind = \"::1\"").unwrap();
+        let config =
+            parse("[web]\nenabled = true\nport = 0\nbind = \"::1\"\nreply = true").unwrap();
         assert_eq!(
             config.web,
             Web {
                 enabled: true,
                 bind: "::1".parse().unwrap(),
                 port: 0,
+                reply: true,
             }
         );
         let config = parse("[web]\nenabled = true").unwrap();
         assert_eq!(config.web.bind, Web::default().bind);
         assert_eq!(config.web.port, 7878);
+        assert!(!config.web.reply);
     }
 
     #[test]

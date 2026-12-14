@@ -566,6 +566,7 @@ command = ["aider"]
 enabled = true              # default false: on as soon as the daemon starts
 port = 7878                 # default; 0 picks a free port
 bind = "0.0.0.0"            # default, every interface; must be an IP address
+reply = false               # default; true lets the page type into agents
 ```
 
 - `layout` and `max_tiles` are still accepted but ignored; split with prefix `|` or `-`
@@ -610,13 +611,18 @@ bind = "0.0.0.0"            # default, every interface; must be an IP address
   There are no globs. The default is the lockfiles `Cargo.lock`, `package-lock.json`,
   `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `uv.lock`, `poetry.lock`,
   `Gemfile.lock`, `composer.lock` and `go.sum`. An empty entry is an error.
-- `[web]` serves a read-only page with every agent's state and the last lines of its
+- `[web]` serves a page with every agent's state and the last lines of its
   screen. Prefix `W` shows its URL and QR code, and `t` there turns it on or off until
   the daemon restarts. It is plain HTTP and the token is in the URL: anyone who can read
   the network's traffic can read both. Use it only on a network you trust, or set `bind`
   to a Tailscale address. To replace the token, delete `<session>.web-token` from
   `~/.local/state/octo/` (or `$XDG_STATE_HOME/octo/`), then turn the page off and on
   ([ADR 0051](decisions/0051-phone-view.md)).
+- The page only reads unless `reply = true`. Then, under an agent's open screen tail,
+  you can send it a prompt (queued until its turn ends) or answer its permission prompt
+  with 1, 2, 3 or Deny. Shells and exited agents get no box. **Anyone with the URL can
+  then run commands on your computer through your agents**
+  ([ADR 0052](decisions/0052-phone-reply.md)).
 - Profiles are added to the built-ins. A request's own `env` wins over a profile's.
 - Precedence: `OCTO_NOTIFY_CMD` and `OCTO_AGENT_HOOKS` win over the file.
 - `C-[`, `C-m` and `C-i` are not valid prefixes (they are Esc, Enter and Tab).

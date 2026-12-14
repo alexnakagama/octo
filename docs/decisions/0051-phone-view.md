@@ -1,6 +1,6 @@
 # ADR 0051: Phone view
 
-Status: Accepted
+Status: Accepted. Amended by [ADR 0052](0052-phone-reply.md)
 Date: 2026-12-14
 Extends: [ADR 0001](0001-process-architecture.md) (client/server),
 [ADR 0009](0009-config-file.md) (config file),
@@ -15,7 +15,8 @@ notification there). We want to check them from a phone on the same network.
 ## Decision
 
 The daemon serves a small, **read-only** web page over plain HTTP, protected by a secret
-token. It is **off by default**.
+token. It is **off by default**. [ADR 0052](0052-phone-reply.md) lets it reply to
+agents when `[web] reply` is on.
 
 **The daemon serves it**, on a TCP listener in `octo-server` next to the Unix socket. It
 reads `Engine::panes()`, `workspaces()` and `capture()`, so the engine stays free of
@@ -72,6 +73,9 @@ for the whole code, only the URL is shown, wrapped if needed.
 - **The token is in the URL.** It stays in the phone's browser history and bookmarks, and
   is visible on screen (URL and QR code) while the overlay is open, so it can leak
   through a screenshot or screen share.
+- **With `reply` on, the token is write access** (off by default,
+  [ADR 0052](0052-phone-reply.md)). Whoever holds it can type into agents and approve
+  their permission prompts, so they can run commands as you.
 - **Read-only is not harmless.** Screen tails and activity lines can contain secrets. The
   token gives access to every pane of the session, in all workspaces.
 - **The default `bind` listens on every interface**, not only the LAN one.
@@ -92,4 +96,5 @@ for the whole code, only the URL is shown, wrapped if needed.
   the one the phone can reach.
 - The QR code's quiet zone is 2 modules, not the 4 the QR standard asks for, to save
   rows. A scanner could have trouble with it.
-- There is no CLI command for the URL, and the page can't answer or control an agent.
+- There is no CLI command for the URL, and the page can't answer or control an agent
+  unless `reply` is on ([ADR 0052](0052-phone-reply.md)).

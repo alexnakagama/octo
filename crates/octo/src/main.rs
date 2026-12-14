@@ -509,6 +509,7 @@ async fn server(
             enabled: config.web.enabled,
             bind: config.web.bind,
             port: config.web.port,
+            reply: config.web.reply,
             token_path: paths::web_token_path(session),
         }),
     })
