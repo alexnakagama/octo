@@ -28,6 +28,9 @@ Focusing a tile, picking a sidebar entry or a row of the waiting list needed key
 - Wheel: over a tile without a mouse mode it focuses the tile, enters scroll mode and
   scrolls 3 lines per notch; reaching offset 0 leaves scroll mode. In the diff view it
   scrolls the diff, in the overview it moves the selection.
+  A tile with no history stays live. A full-screen program (alternate screen) without a
+  mouse mode gets 3 arrow keys per notch, as most terminals do. A program with a mouse
+  mode gets the wheel even if its tile wasn't focused.
 - Passthrough: if the focused pane's program set a mouse protocol mode and the pane
   isn't in scroll mode, events in its terminal area go to it through the existing
   `ClientMsg::Input` (`keys::encode_mouse`, SGR or default encoding, coordinates

@@ -2907,7 +2907,18 @@ impl App {
             }
             self.show(pane);
         }
+        if self.mode == Mode::Normal
+            && let Some(Target::Term { col, row, .. }) = target
+            && let Some(data) = self.wheel_input(ev, dir, col, row)
+        {
+            actions.push(Action::Send(ClientMsg::Input { pane, data }));
+            return Some(actions);
+        }
         if dir > 0 {
+            let history = self.focused_mirror_mut().map_or(0, |m| m.scrollback_len());
+            if history == 0 {
+                return Some(actions);
+            }
             if self.mode != Mode::Scroll {
                 self.mode = Mode::Scroll;
                 if !self.mouse {
@@ -2931,6 +2942,24 @@ impl App {
             }
         }
         Some(actions)
+    }
+
+    /// What a wheel turn types into the focused pane's program, if it takes
+    /// the wheel itself: a mouse event if it asked for the mouse, else arrow
+    /// keys if it is full screen and so has no history to scroll.
+    fn wheel_input(&self, ev: &MouseEvent, dir: isize, col: u16, row: u16) -> Option<Vec<u8>> {
+        let screen = self.focused_entry()?.mirror.screen();
+        let mode = screen.mouse_protocol_mode();
+        if mode != vt100::MouseProtocolMode::None {
+            return keys::encode_mouse(ev, col, row, mode, screen.mouse_protocol_encoding());
+        }
+        if !screen.alternate_screen() {
+            return None;
+        }
+        let code = if dir > 0 { KeyCode::Up } else { KeyCode::Down };
+        let arrow = KeyEvent::new(code, KeyModifiers::NONE);
+        let bytes = keys::encode(arrow, screen.application_cursor())?;
+        Some(bytes.repeat(WHEEL_LINES.unsigned_abs()))
     }
 
     /// Scrolls the focused pane by `lines` (positive is older). Does nothing
@@ -6154,6 +6183,51 @@ mod tests {
         // A click on another pane only focuses it.
         assert!(a.on_mouse(click(), term(2)).is_empty());
         assert_eq!(a.focused(), Some(PaneId(2)));
+    }
+
+    #[test]
+    fn mouse_wheel_without_history_stays_live() {
+        let mut a = two_showing(b"hi");
+        a.mouse = true;
+        let up = wheel(MouseEventKind::ScrollUp);
+        assert!(a.on_mouse(up, term(1)).is_empty());
+        assert_eq!(a.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn mouse_wheel_reaches_an_unfocused_mouse_program() {
+        let mut a = two_showing(b"\x1b[?1000h\x1b[?1006h");
+        a.on_mouse(click(), Some(Target::Sidebar(PaneId(2))));
+        let up = wheel(MouseEventKind::ScrollUp);
+        assert_eq!(
+            a.on_mouse(up, term(1)),
+            vec![Action::Send(ClientMsg::Input {
+                pane: PaneId(1),
+                data: b"\x1b[<64;3;2M".to_vec(),
+            })]
+        );
+        assert_eq!(a.focused(), Some(PaneId(1)));
+        assert_eq!(a.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn mouse_wheel_sends_arrows_to_a_full_screen_program() {
+        for (data, arrow) in [
+            (&b"\x1b[?1049h"[..], &b"\x1b[A"[..]),
+            (b"\x1b[?1049h\x1b[?1h", b"\x1bOA"),
+        ] {
+            let mut a = two_showing(data);
+            a.mouse = true;
+            let up = wheel(MouseEventKind::ScrollUp);
+            assert_eq!(
+                a.on_mouse(up, term(1)),
+                vec![Action::Send(ClientMsg::Input {
+                    pane: PaneId(1),
+                    data: arrow.repeat(3),
+                })]
+            );
+            assert_eq!(a.mode, Mode::Normal);
+        }
     }
 
     fn mouse_at(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {

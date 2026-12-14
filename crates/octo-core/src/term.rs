@@ -134,6 +134,10 @@ impl Emulator {
     pub fn snapshot(&self) -> Vec<u8> {
         let screen = self.parser.screen();
         let mut data = history_formatted(screen);
+        // `state_formatted` draws the screen but doesn't say which one it is.
+        if screen.alternate_screen() {
+            data.extend_from_slice(b"\x1b[?1049h");
+        }
         data.extend_from_slice(screen.state_formatted().as_bytes());
         data
     }
@@ -235,6 +239,19 @@ mod tests {
             copy.screen().cell(0, 0).map(|c| c.fgcolor()),
             Some(vt100::Color::Idx(1))
         );
+    }
+
+    #[test]
+    fn snapshot_keeps_the_alternate_screen() {
+        let mut e = Emulator::new(Size { rows: 3, cols: 10 });
+        e.process(b"main\x1b[?1049h\x1b[Hfull");
+        let mut copy = vt100::Parser::new(nz(3), nz(10), SERVER_SCROLLBACK);
+        copy.process(&e.snapshot());
+        assert!(copy.screen().alternate_screen());
+        assert_eq!(copy.screen().contents(), "full");
+        // Scrolling a full-screen program leaves no history behind.
+        copy.process(b"\x1b[3;1H\n\n");
+        assert_eq!(copy.screen().scrollback_len(), 0);
     }
 
     /// Every history row (oldest first) with the color of its first cell.
