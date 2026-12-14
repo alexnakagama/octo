@@ -1,3 +1,4 @@
+Status: done 2026-12-14
 # Codex support (tier 1: state and resume)
 **Goal:** `codex` panes report turn ends through `octo hook` without user setup, and
 take up their conversation after a daemon restart, as `claude` panes do.
@@ -16,10 +17,21 @@ take up their conversation after a daemon restart, as `claude` panes do.
 - Activity line, todos, sub-agents, permission detection: out of scope (tiers 2–3).
 
 ## Assumptions
-- ⚠ Codex calls `notify` with one JSON argument `{"type":"agent-turn-complete","thread-id":…}`;
-  task 1 confirms the key names before any code is written.
-- ⚠ `-c` is a root-level Codex flag, valid before the `resume` subcommand.
-- ⚠ `codex resume <id>` accepts the `thread-id` from `notify` as the session id.
+Checked against codex-cli 0.177.4 (task 1, fake local model server, no login):
+- `notify` gets one JSON argument with keys `type` (`agent-turn-complete`), `thread-id`,
+  `turn-id`, `cwd`, `client`, `input-messages`, `last-assistant-message`.
+- `-c` is a root flag and `codex -c k=v resume <id> [prompt]` parses. `--help` marks `-c`
+  **deprecated**, but it works.
+- `codex resume <thread-id>` works; a resumed turn reports the same id. An unknown id
+  exits with code 1.
+- **Codex also calls `notify` for its own title-generation request**, under a throwaway
+  `thread-id` that can't be resumed. With a slow real turn it arrives *before* the real
+  one. A real thread has `$CODEX_HOME/sessions/**/rollout-*-<thread-id>.jsonl` when
+  `notify` fires (default `~/.codex`); the title thread has none. `octo hook` drops such
+  events entirely.
+- With `-c notify=…`, `notify` runs with the pane's environment even when Codex's shared
+  app-server daemon is running.
+- Codex also has a stable `hooks` feature (not explored: it needs persisted hook trust).
 - Overriding `notify` hides a user's own `notify` from config.toml while in octo (documented).
 
 ## Touches
@@ -28,7 +40,9 @@ take up their conversation after a daemon restart, as `claude` panes do.
 - `docs/agents.md`, `docs/architecture.md` (modify), `docs/decisions/0047-codex-support.md` (new)
 
 ## Risks
-- Codex isn't installed on the dev machine; formats come from memory until task 1.
+- The title-turn filter relies on Codex's on-disk rollout layout; if that changes, every
+  Codex event is dropped and the pane falls back to output heuristics.
+- `-c` is deprecated and may be removed in a later Codex.
 - `notify` fires only on turn end: Waiting vs Working still leans on output heuristics
   at turn start (no `UserPromptSubmit` analogue), and permission prompts look like turns
   that are still running or plain waits.

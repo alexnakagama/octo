@@ -144,10 +144,11 @@ The panes come back at the next start.
 | idle    | Nothing going on                         |
 | exited  | The process ended                        |
 
-**Claude Code** needs no setup: octo passes the hooks on the command line, and
-your settings files aren't touched.
+**Claude Code** and **Codex** need no setup: octo passes the hooks on the command
+line, and your settings files aren't touched. Codex only reports the end of a turn,
+so during one it is [judged by its output](docs/agents.md#codex).
 
-**Codex and other agents** are judged by their output (recent output means
+**Other agents** are judged by their output (recent output means
 working, quiet or a bell means waiting). For exact state, have them call
 `octo hook working|waiting|idle`. See [Agent setup](docs/agents.md).
 

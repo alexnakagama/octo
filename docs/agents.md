@@ -2,7 +2,7 @@
 
 octo detects agent state with heuristics out of the box (ADR 0003). For exact
 state, the agent reports it with `octo hook <event>`. octo sets this up itself for
-Claude Code; other agents need a line of config. Every octo pane sets
+Claude Code and [Codex](#codex); other agents need a line of config. Every octo pane sets
 `OCTO_PANE_ID` and `OCTO_SOCKET`. Outside octo the hook does nothing and exits 0,
 so it's safe to configure globally.
 
@@ -24,7 +24,7 @@ shell: without [hooks](#manual-setup) it never shows as waiting unless it rings
 the bell.
 
 Once a pane receives any hook event, hooks take over from the heuristics for that
-pane.
+pane. [Codex](#codex) panes are the exception.
 
 ## Activity detail
 
@@ -117,18 +117,20 @@ the heuristics.
 
 ### Resuming after a restart
 
-When the daemon restarts, a Claude pane takes up its conversation again
-(`claude --resume <id>`). The id comes from the hooks: Claude Code pipes a JSON
-payload to each one, and `octo hook` forwards its `session_id`. It waits at most
-200 ms for the payload, reads at most 64 KiB, and carries on without an id if there
-is none.
+When the daemon restarts, a Claude or Codex pane takes up its conversation again
+(`claude --resume <id>`, `codex resume <id>`). The id comes from the hooks. Claude
+Code pipes a JSON payload to each one, and `octo hook` forwards its `session_id`; it
+waits at most 200 ms for the payload, reads at most 64 KiB, and carries on without an
+id if there is none. Codex passes its payload as an argument, with a `thread-id`
+([Codex](#codex)).
 
 A pane starts a new conversation instead if no hook has reported an id, or if the
-resumed `claude` fails within 2 seconds. A pane with a custom command is resumed
-only if the command runs `claude` and has no `--resume`, `-r`, `--continue` or `-c`
-of its own.
+resumed agent fails within 2 seconds. A pane with a custom command is resumed only if
+the command runs the profile's program and doesn't already say which conversation to
+continue: `--resume`, `-r`, `--continue` or `-c` for `claude`, `resume` or `--last`
+for `codex`.
 
-Codex and shell panes are restarted in the same directory, without their history.
+Shell panes are restarted in the same directory, without their history.
 To start with no panes at all, stop the daemon with `octo kill-server --forget`.
 
 ### Initial prompt and `octo send`
@@ -200,8 +202,32 @@ the parent's turn ends. `PreToolUse` and `PostToolUse` also have to cover `Agent
 
 ## Codex
 
-In `~/.codex/config.toml` (TODO(verify): Codex passes a JSON argument, which
-`octo hook` ignores):
+Nothing to set up. When octo starts a pane from the `codex` profile, it overrides
+Codex's `notify` setting on the command line
+(`codex -c 'notify=["<octo>","hook","agent-turn-complete"]'`), which calls `octo hook`
+at the end of each turn. `OCTO_AGENT_HOOKS=off` turns this off, as for Claude Code.
+
+While in octo, the override hides a `notify` of your own in `config.toml`; your file
+isn't touched. Checked with codex-cli 0.177.4, whose `--help` marks `-c` as
+deprecated.
+
+Codex only reports that a turn ended, not that one started. So once you type after
+such a report, octo judges the pane by its output again until the next one: working
+while it prints, waiting when it goes quiet. This also applies to a `codex` you run as
+a custom command. It means that:
+
+- A turn that stays quiet shows as waiting before it has ended.
+- There are no permission prompts, todo progress or sub-agents. An approval dialog is
+  just a quiet screen, so a queued prompt or a reply from the overview can be typed
+  into it: look at the screen first.
+
+Codex also calls `notify` for the request that names the conversation. `octo hook`
+ignores a `thread-id` with no `-<thread-id>.jsonl` file under
+`${CODEX_HOME:-~/.codex}/sessions`, so if Codex saves conversations elsewhere or under
+another name, every report is dropped and the pane stays on the heuristics.
+
+A pane with a custom command (`octo new -- codex …`) runs it unchanged. To have it
+report, add this to `~/.codex/config.toml`:
 
 ```toml
 notify = ["octo", "hook", "agent-turn-complete"]
@@ -482,7 +508,7 @@ overlap_ignore = ["Cargo.lock", "dist/"]  # replaces the default list; [] ignore
 [[profile]]
 name = "claude"             # same name as a built-in: replaces it
 command = ["claude", "--model", "opus"]
-hooks = "claude"            # "none" (default) or "claude"
+hooks = "claude"            # "none" (default), "claude" or "codex"
 prompt = "argument"         # how `-p` is delivered: "argument" or "typed" (default)
 env = { FOO = "bar" }
 

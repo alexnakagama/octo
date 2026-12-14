@@ -21,6 +21,7 @@ const CLAUDE_EVENTS: [&str; 7] = [
 pub enum AgentHooks {
     None,
     Claude,
+    Codex,
 }
 
 /// How an initial prompt reaches the agent.
@@ -67,7 +68,7 @@ pub fn builtin() -> Vec<AgentProfile> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
     let mut claude = profile("claude", &["claude"], AgentHooks::Claude);
     claude.prompt = PromptMode::Argument;
-    let mut codex = profile("codex", &["codex"], AgentHooks::None);
+    let mut codex = profile("codex", &["codex"], AgentHooks::Codex);
     codex.prompt = PromptMode::Argument;
     vec![
         claude,
@@ -109,6 +110,14 @@ pub fn hook_args(hooks: AgentHooks, octo: &Path) -> Vec<String> {
             let settings = format!(r#"{{"hooks":{{{}}}}}"#, events.join(","));
             vec!["--settings".to_owned(), settings]
         }
+        AgentHooks::Codex => {
+            // Codex runs `notify` without a shell, and appends its JSON payload
+            // as one more argument. The value is a TOML array; a JSON string
+            // literal is also a valid TOML basic string.
+            let octo = json_str(&octo.to_string_lossy());
+            let notify = format!(r#"notify=[{octo},"hook","agent-turn-complete"]"#);
+            vec!["-c".to_owned(), notify]
+        }
     }
 }
 
@@ -118,7 +127,19 @@ pub fn resume_args(hooks: AgentHooks, session: &str) -> Vec<String> {
     match hooks {
         AgentHooks::None => Vec::new(),
         AgentHooks::Claude => vec!["--resume".to_owned(), session.to_owned()],
+        AgentHooks::Codex => vec!["resume".to_owned(), session.to_owned()],
     }
+}
+
+/// Whether `command` already says which conversation to continue.
+pub fn picks_own_session(hooks: AgentHooks, command: &[String]) -> bool {
+    let picks = |arg: &str| match hooks {
+        AgentHooks::None => false,
+        AgentHooks::Claude => matches!(arg, "--resume" | "-r" | "--continue" | "-c"),
+        // For Codex `-c` is a config override.
+        AgentHooks::Codex => matches!(arg, "resume" | "--last"),
+    };
+    command.iter().any(|arg| picks(arg))
 }
 
 /// Quotes `s` as a single POSIX shell word.
@@ -212,8 +233,9 @@ mod tests {
     }
 
     #[test]
-    fn profile_only_claude_can_resume() {
+    fn profile_agents_with_hooks_can_resume() {
         assert_eq!(resume_args(AgentHooks::Claude, "abc"), ["--resume", "abc"]);
+        assert_eq!(resume_args(AgentHooks::Codex, "abc"), ["resume", "abc"]);
         assert!(resume_args(AgentHooks::None, "abc").is_empty());
     }
 
@@ -232,6 +254,43 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8(output.stdout).unwrap(), path);
+    }
+
+    #[test]
+    fn profile_codex_hook_is_a_notify_override() {
+        let args = hook_args(AgentHooks::Codex, Path::new("/usr/bin/octo"));
+        assert_eq!(
+            args,
+            [
+                "-c",
+                r#"notify=["/usr/bin/octo","hook","agent-turn-complete"]"#
+            ]
+        );
+    }
+
+    #[test]
+    fn profile_codex_hook_path_survives_toml_quoting() {
+        let path = r#"/tmp/it's a "dir\"/octo"#;
+        let args = hook_args(AgentHooks::Codex, Path::new(path));
+
+        let start = r#"notify=[""#.len();
+        let end = args[1].find(r#"","hook""#).unwrap();
+        assert_eq!(unescape(&args[1][start..end]), path);
+    }
+
+    #[test]
+    fn profile_picks_own_session_depends_on_the_agent() {
+        let picks = |hooks, args: &[&str]| {
+            let command: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            picks_own_session(hooks, &command)
+        };
+        for flag in ["--resume", "-r", "--continue", "-c"] {
+            assert!(picks(AgentHooks::Claude, &["claude", flag]), "{flag}");
+        }
+        assert!(picks(AgentHooks::Codex, &["codex", "resume", "abc"]));
+        assert!(picks(AgentHooks::Codex, &["codex", "resume", "--last"]));
+        assert!(!picks(AgentHooks::Codex, &["codex", "-c", "model=x"]));
+        assert!(!picks(AgentHooks::None, &["aider", "--resume"]));
     }
 
     #[test]

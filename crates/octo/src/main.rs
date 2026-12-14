@@ -139,7 +139,8 @@ enum Cmd {
         /// working | waiting | idle, or an agent event name such as
         /// UserPromptSubmit, Notification or Stop.
         event: String,
-        /// Extra arguments passed by the agent; ignored.
+        /// Extra arguments passed by the agent. Codex puts its JSON payload
+        /// last; anything else is ignored.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
         rest: Vec<String>,
     },
@@ -263,8 +264,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         } => send(&socket, &pane, &text, !no_enter).await,
         Cmd::Send { pane, text, .. } => queue(&socket, &pane, text).await,
         Cmd::Rename { pane, name } => rename(&socket, &pane, name).await,
-        Cmd::Hook { event, .. } => {
-            hook::run(&event).await;
+        Cmd::Hook { event, rest } => {
+            hook::run(&event, &rest).await;
             Ok(())
         }
         Cmd::KillServer { forget } => {

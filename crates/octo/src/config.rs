@@ -115,6 +115,7 @@ enum RawHooks {
     #[default]
     None,
     Claude,
+    Codex,
 }
 
 /// Reads the config file at `path`. A missing file gives the defaults.
@@ -230,6 +231,7 @@ fn parse(text: &str) -> Result<Config> {
             hooks: match p.hooks {
                 RawHooks::None => AgentHooks::None,
                 RawHooks::Claude => AgentHooks::Claude,
+                RawHooks::Codex => AgentHooks::Codex,
             },
             env: p.env.into_iter().collect(),
             prompt: match p.prompt {
@@ -387,7 +389,7 @@ mod tests {
         assert!(error("prefx = \"C-a\"").contains("prefx"));
         let profile = "[[profile]]\nname = \"a\"\ncommand = [\"a\"]\n";
         assert!(error(&format!("{profile}cwd = \"/\"")).contains("cwd"));
-        assert!(error(&format!("{profile}hooks = \"codex\"")).contains("codex"));
+        assert!(error(&format!("{profile}hooks = \"gemini\"")).contains("gemini"));
         assert!(error("layout = \"grid\"").contains("grid"));
         assert!(error(&format!("{profile}prompt = \"pasted\"")).contains("pasted"));
     }

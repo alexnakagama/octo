@@ -3,6 +3,8 @@
 //!
 //! Priority: exit > hook events > heuristics. Once a pane has received any
 //! hook event, hooks are authoritative for that pane and heuristics are off.
+//! The exception is an agent that only reports the end of a turn (ADR 0047):
+//! input after such a report puts the heuristics back in charge.
 
 use std::time::{Duration, Instant};
 
@@ -37,6 +39,8 @@ pub struct AgentTracker {
     bell: bool,
     /// The pane runs a shell, not an agent: quiet output isn't a question.
     shell: bool,
+    /// The agent's hooks don't say when a turn starts.
+    turn_end_only: bool,
 }
 
 impl AgentTracker {
@@ -51,6 +55,7 @@ impl AgentTracker {
             worked_since_input: false,
             bell: false,
             shell: false,
+            turn_end_only: false,
         }
     }
 
@@ -58,6 +63,14 @@ impl AgentTracker {
     pub fn for_shell(heuristics: Heuristics) -> Self {
         AgentTracker {
             shell: true,
+            ..Self::new(heuristics)
+        }
+    }
+
+    /// A tracker for an agent whose hooks only report the end of a turn.
+    pub fn for_turn_end_hooks(heuristics: Heuristics) -> Self {
+        AgentTracker {
+            turn_end_only: true,
             ..Self::new(heuristics)
         }
     }
@@ -77,7 +90,14 @@ impl AgentTracker {
         self.bell = false;
         // Answering a waiting agent acknowledges it.
         if self.hook == Some(HookEvent::Waiting) {
-            self.hook = Some(HookEvent::Idle);
+            if self.turn_end_only {
+                // Nothing will say that the next turn started, so watch the
+                // output again, ignoring what the last turn printed.
+                self.hook = None;
+                self.last_output = None;
+            } else {
+                self.hook = Some(HookEvent::Idle);
+            }
         }
     }
 
@@ -200,6 +220,25 @@ mod tests {
         assert_eq!(t.evaluate(now), Some(AgentState::Waiting));
         t.on_input(now);
         assert_eq!(t.evaluate(now), Some(AgentState::Idle));
+    }
+
+    #[test]
+    fn turn_end_hooks_leave_the_next_turn_to_the_heuristics() {
+        let now = Instant::now();
+        let mut t = AgentTracker::for_turn_end_hooks(Heuristics::default());
+        t.on_output(now);
+        t.on_hook(HookEvent::Waiting);
+        assert_eq!(t.evaluate(now + 60_000 * MS), Some(AgentState::Waiting));
+
+        // The last turn's output is recent, but it isn't work on this input.
+        let typed = now + 100 * MS;
+        t.on_input(typed);
+        assert_eq!(t.evaluate(typed), Some(AgentState::Idle));
+
+        t.on_output(typed + 400 * MS);
+        assert_eq!(t.evaluate(typed + 410 * MS), Some(AgentState::Working));
+        t.on_hook(HookEvent::Waiting);
+        assert_eq!(t.evaluate(typed + 420 * MS), Some(AgentState::Waiting));
     }
 
     #[test]

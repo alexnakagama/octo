@@ -4,7 +4,7 @@
 //! quietly and quickly.
 
 use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use octo_client::connect;
@@ -37,11 +37,58 @@ pub fn parse_event(name: &str) -> Option<HookEvent> {
     }
 }
 
-/// The agent's conversation id, from the JSON payload of a Claude Code hook.
+/// The agent's conversation id, from the JSON payload of a Claude Code hook
+/// (`session_id`) or a Codex `notify` (`thread-id`).
 fn session_id(payload: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(payload).ok()?;
-    let id = value.get("session_id")?.as_str()?;
+    let id = value
+        .get("session_id")
+        .or_else(|| value.get("thread-id"))?
+        .as_str()?;
     (!id.is_empty()).then(|| id.to_owned())
+}
+
+/// The last argument if it is a JSON object: how Codex passes its payload.
+fn payload_arg(args: &[String]) -> Option<&str> {
+    let last = args.last()?;
+    let value: serde_json::Value = serde_json::from_str(last).ok()?;
+    value.is_object().then_some(last.as_str())
+}
+
+/// The Codex thread a payload is about, if it is a Codex payload.
+fn thread_id(payload: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    Some(value.get("thread-id")?.as_str()?.to_owned())
+}
+
+/// Where Codex saves its conversations.
+fn codex_sessions_dir() -> Option<PathBuf> {
+    let set = |key| std::env::var_os(key).filter(|v| !v.is_empty());
+    let home = set("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| set("HOME").map(|h| PathBuf::from(h).join(".codex")))?;
+    Some(home.join("sessions"))
+}
+
+/// Whether Codex saved a conversation for `thread` somewhere under `dir`.
+/// It also notifies for its own title-generation turn, whose thread is never
+/// saved and can't be resumed.
+fn has_rollout(dir: &Path, thread: &str) -> bool {
+    let suffix = format!("-{thread}.jsonl");
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(entry.path());
+            } else if entry.file_name().to_string_lossy().ends_with(&suffix) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Longest activity text we send, in chars.
@@ -273,7 +320,7 @@ async fn read_payload() -> Option<String> {
     tokio::time::timeout(PAYLOAD_TIMEOUT, rx).await.ok()?.ok()?
 }
 
-pub async fn run(raw_event: &str) {
+pub async fn run(raw_event: &str, args: &[String]) {
     let event = parse_event(raw_event);
     // `SubagentStop` says nothing about the pane's own state.
     if event.is_none() && normalize(raw_event) != "subagentstop" {
@@ -288,7 +335,15 @@ pub async fn run(raw_event: &str) {
     ) else {
         return; // Not running inside octo.
     };
-    let payload = read_payload().await;
+    let payload = match payload_arg(args) {
+        Some(payload) => Some(payload.to_owned()),
+        None => read_payload().await,
+    };
+    if let Some(thread) = payload.as_deref().and_then(thread_id)
+        && !codex_sessions_dir().is_some_and(|dir| has_rollout(&dir, &thread))
+    {
+        return;
+    }
     let session = payload.as_deref().and_then(session_id);
     let activity = activity(raw_event, payload.as_deref());
     let todo = todo_op(raw_event, payload.as_deref());
@@ -325,6 +380,35 @@ mod tests {
         ] {
             assert_eq!(session_id(payload), None, "{payload}");
         }
+    }
+
+    /// The keys Codex 0.177.4 passes to `notify`.
+    const CODEX_NOTIFY: &str = r#"{"type":"agent-turn-complete",
+        "thread-id":"019b2f4e-7c1a-7d32-9a41-5e0c8f1b2a63","turn-id":"1","cwd":"/repo",
+        "client":"codex-tui","input-messages":["hi"],"last-assistant-message":"hello"}"#;
+
+    #[test]
+    fn reads_the_payload_codex_passes_as_an_argument() {
+        let args = ["extra".to_owned(), CODEX_NOTIFY.to_owned()];
+        assert_eq!(payload_arg(&args), Some(CODEX_NOTIFY));
+        let id = "019b2f4e-7c1a-7d32-9a41-5e0c8f1b2a63";
+        assert_eq!(session_id(CODEX_NOTIFY).as_deref(), Some(id));
+        assert_eq!(thread_id(CODEX_NOTIFY).as_deref(), Some(id));
+        for arg in ["", "x", "7", "[1]", "{"] {
+            assert_eq!(payload_arg(&[arg.to_owned()]), None, "{arg}");
+        }
+        assert_eq!(payload_arg(&[]), None);
+    }
+
+    #[test]
+    fn finds_a_saved_codex_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let day = tmp.path().join("2026/12/14");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("rollout-2026-12-14T10-00-00-abc.jsonl"), "").unwrap();
+        assert!(has_rollout(tmp.path(), "abc"));
+        assert!(!has_rollout(tmp.path(), "title-thread"));
+        assert!(!has_rollout(&tmp.path().join("missing"), "abc"));
     }
 
     fn tool(text: &str) -> Option<Activity> {

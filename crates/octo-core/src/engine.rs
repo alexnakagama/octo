@@ -636,6 +636,7 @@ impl Engine {
             .take_writer()
             .map_err(|e| CoreError::Pty(e.to_string()))?;
 
+        let turn_end_only = reports_only_turn_ends(&self.inner.config.profiles, req, &command);
         let info = PaneInfo {
             id,
             workspace,
@@ -664,6 +665,8 @@ impl Engine {
             // A custom command may be an agent, whatever its profile says.
             tracker: if req.profile == "shell" && req.command.is_empty() {
                 AgentTracker::for_shell(self.inner.config.heuristics)
+            } else if turn_end_only {
+                AgentTracker::for_turn_end_hooks(self.inner.config.heuristics)
             } else {
                 AgentTracker::new(self.inner.config.heuristics)
             },
@@ -1386,15 +1389,26 @@ fn resume_command(saved: &SavedPane, profiles: &[AgentProfile], command: &[Strin
     };
     // A custom command is only resumed if it runs the profile's program and
     // doesn't already say which conversation to continue.
-    let chooses_its_own = command
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "--resume" | "-r" | "--continue" | "-c"));
     if !saved.command.is_empty()
-        && (chooses_its_own || program_name(&saved.command) != program_name(&profile.command))
+        && (profile::picks_own_session(profile.hooks, command)
+            || program_name(&saved.command) != program_name(&profile.command))
     {
         return Vec::new();
     }
     profile::resume_args(profile.hooks, session)
+}
+
+/// Whether the pane runs Codex, which reports the end of a turn and nothing
+/// else. A `codex` run by hand may have `notify` set up, so it counts too.
+fn reports_only_turn_ends(
+    profiles: &[AgentProfile],
+    req: &SpawnRequest,
+    command: &[String],
+) -> bool {
+    program_name(command).is_some_and(|name| name == "codex")
+        || (req.command.is_empty()
+            && profile::resolve(profiles, &req.profile)
+                .is_some_and(|p| p.hooks == profile::AgentHooks::Codex))
 }
 
 fn program_name(command: &[String]) -> Option<&std::ffi::OsStr> {
@@ -1625,6 +1639,45 @@ mod tests {
         };
         let command = resolve_builtin(&req, Some(Path::new("/usr/bin/octo")));
         assert_eq!(command, req.command);
+    }
+
+    #[test]
+    fn resolve_command_adds_the_notify_hook_to_the_codex_profile_before_the_prompt() {
+        let req = SpawnRequest {
+            prompt: Some("fix it".into()),
+            ..SpawnRequest::profile("codex")
+        };
+        let command = resolve_builtin(&req, Some(Path::new("/usr/bin/octo")));
+        assert_eq!(
+            command,
+            [
+                "codex",
+                "-c",
+                r#"notify=["/usr/bin/octo","hook","agent-turn-complete"]"#,
+                "--",
+                "fix it"
+            ]
+        );
+    }
+
+    #[test]
+    fn restore_resumes_a_custom_codex_command_with_config_overrides() {
+        let resume = |args: &[&str]| {
+            let command: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            let saved = SavedPane {
+                name: "codex".into(),
+                profile: "codex".into(),
+                command: command.clone(),
+                cwd: None,
+                worktree: None,
+                agent_session: Some("abc".into()),
+                workspace: 0,
+                pr: None,
+            };
+            resume_command(&saved, &profile::builtin(), &command)
+        };
+        assert_eq!(resume(&["codex", "-c", "model=x"]), ["resume", "abc"]);
+        assert!(resume(&["codex", "resume", "other"]).is_empty());
     }
 
     #[test]
@@ -2239,6 +2292,70 @@ mod tests {
         assert_eq!(queued(&engine), ["later"]);
 
         engine.hook(id, HookEvent::Working, None, None).unwrap();
+        engine.hook(id, HookEvent::Waiting, None, None).unwrap();
+        assert!(queued(&engine).is_empty());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn codex_panes_are_the_ones_that_only_report_turn_ends() {
+        let only_turn_ends = |profile: &str, command: &[&str]| {
+            let req = SpawnRequest {
+                command: command.iter().map(|s| (*s).to_owned()).collect(),
+                ..SpawnRequest::profile(profile)
+            };
+            let resolved = resolve_command(&req, &profile::builtin(), None).unwrap();
+            reports_only_turn_ends(&profile::builtin(), &req, &resolved.command)
+        };
+        assert!(only_turn_ends("codex", &[]));
+        assert!(only_turn_ends(
+            "shell",
+            &["/opt/bin/codex", "-c", "model=x"]
+        ));
+        assert!(!only_turn_ends("codex", &["claude"]));
+        assert!(!only_turn_ends("claude", &[]));
+        assert!(!only_turn_ends("shell", &[]));
+    }
+
+    #[test]
+    fn codex_works_again_after_its_first_turn_and_takes_one_prompt_per_turn() {
+        // Takes a while to answer, so the output isn't taken for echo.
+        let script = "stty -echo; printf '\\033[?2004hready'; \
+                      while read -r line; do sleep 0.6; printf busy; done";
+        let mut codex = profile::resolve(&profile::builtin(), "codex").unwrap();
+        codex.command = vec!["sh".into(), "-c".into(), script.into()];
+        let engine = Engine::new(EngineConfig {
+            profiles: vec![codex],
+            ..EngineConfig::default()
+        });
+        let mut rx = engine.subscribe();
+        let id = engine.spawn(SpawnRequest::profile("codex")).unwrap();
+        let mut text = String::new();
+        wait_for(&mut rx, |ev| {
+            text.push_str(&output_text(std::slice::from_ref(ev), id));
+            text.contains("ready")
+        });
+        let state = || engine.panes()[0].state;
+        let wait_until_working = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while state() != AgentState::Working {
+                assert!(Instant::now() < deadline, "never working");
+                std::thread::sleep(Duration::from_millis(20));
+                engine.tick(Instant::now());
+            }
+        };
+
+        engine.hook(id, HookEvent::Waiting, None, None).unwrap();
+        engine.queue(id, "one".into()).unwrap();
+        engine.queue(id, "two".into()).unwrap();
+        assert_eq!(queued(&engine), ["two"]);
+        // Sends the Enter; the next prompt must wait for this turn.
+        engine.tick(Instant::now() + Duration::from_secs(1));
+        assert_eq!(state(), AgentState::Idle);
+        assert_eq!(queued(&engine), ["two"]);
+
+        wait_until_working();
+        assert_eq!(queued(&engine), ["two"]);
         engine.hook(id, HookEvent::Waiting, None, None).unwrap();
         assert!(queued(&engine).is_empty());
         engine.shutdown();
