@@ -31,7 +31,7 @@ pub struct Config {
     pub profiles: Vec<AgentProfile>,
     /// Files that don't count as overlapping, instead of the default list.
     pub overlap_ignore: Option<Vec<String>>,
-    /// Let the daemon look for a newer release once a day (default on).
+    /// Let the daemon look for a newer release once an hour (default on).
     pub update_check: bool,
     /// The phone view, from the `[web]` section.
     pub web: Web,

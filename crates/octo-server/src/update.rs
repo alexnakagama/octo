@@ -1,4 +1,4 @@
-//! Asks GitHub for the newest octo release, at most once a day.
+//! Asks GitHub for the newest octo release, at most once an hour.
 
 use std::fs;
 use std::path::Path;
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 const RELEASE_URL: &str = "https://api.github.com/repos/alexnakagama/octo/releases/latest";
 
 /// How long an answer, or a failure to get one, is reused. In seconds.
-const MAX_AGE: u64 = 24 * 60 * 60;
+const MAX_AGE: u64 = 60 * 60;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -138,7 +138,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_fetch_keeps_the_old_answer_and_waits_a_day() {
+    fn a_failed_fetch_keeps_the_old_answer_and_waits_an_hour() {
         let (_dir, path) = cache_with(NOW - MAX_AGE, "0.4.0");
 
         let latest = check(&path, NOW, || Err("offline".to_string()));

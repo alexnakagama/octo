@@ -32,9 +32,10 @@ also newer than the client.
 unauthenticated, with `User-Agent: octo/<version>` and a 5 second timeout, using `ureq`
 with rustls. `/releases/latest` leaves out drafts and prereleases.
 
-**At most once a day.** The answer is cached in `$XDG_CACHE_HOME/octo/update.json`
+**At most once an hour.** The answer is cached in `$XDG_CACHE_HOME/octo/update.json`
 (`~/.cache/octo/update.json`), shared by all sessions. The daemon looks at the cache at
-start and every hour, and fetches only when it is 24 hours old. A failed fetch records the
+start and every 10 minutes, and fetches only when it is an hour old. It was once a day at
+first, which hid a new release for too long. A failed fetch records the
 attempt too and keeps the previous answer. Errors are only logged at debug level.
 
 **On by default, with an opt-out.** `update_check = false` in `config.toml`, or

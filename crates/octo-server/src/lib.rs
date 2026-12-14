@@ -35,7 +35,7 @@ const CHANGES_TICK: Duration = Duration::from_secs(2);
 const PR_TICK: Duration = Duration::from_secs(60);
 
 /// How often the daemon looks whether the release answer has gone stale.
-const UPDATE_TICK: Duration = Duration::from_secs(60 * 60);
+const UPDATE_TICK: Duration = Duration::from_secs(10 * 60);
 
 /// How long pane changes are collected before they are saved together.
 const SAVE_DELAY: Duration = Duration::from_millis(100);

@@ -242,7 +242,7 @@ theme = "tokyo-night"         # default, octo, catppuccin-mocha,
 sidebar_order = "attention"   # or "created"
 mouse = true
 nerd_font = false             # powerline status line; needs a Nerd Font
-update_check = true           # look for a newer release once a day
+update_check = true           # look for a newer release once an hour
 icons = "unicode"             # agent icons next to names, or "off"
 agent_hooks = true            # inject Claude Code hooks
 notify_cmd = "notify-send"    # used while detached; "off" disables it
@@ -274,7 +274,7 @@ Agents are marked `✻` (claude), `❂` (codex), `$` (shell) or `›` (any other
 | `OCTO_LOG`          | Daemon log filter                                         |
 | `OCTO_NO_UPDATE_CHECK` | Set to any value to stop the release check             |
 
-Once a day the daemon asks `api.github.com` for the latest octo release, and the
+Once an hour the daemon asks `api.github.com` for the latest octo release, and the
 status line shows `⬆ <version>` when there is a newer one. Nothing is downloaded
 or installed. To turn the check off, set `update_check = false` or
 `OCTO_NO_UPDATE_CHECK`. The daemon reads both when it starts, so run
