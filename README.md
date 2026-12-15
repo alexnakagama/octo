@@ -27,9 +27,9 @@ The UI shows what each one is doing, and each can work in its own git worktree,
 so they don't overwrite each other's files.
 
 <p align="center">
-  <video src="assets/brag.mp4" controls muted loop playsinline width="100%">
-    <a href="assets/brag.mp4">Watch the octo demo video</a>
-  </video>
+  <a href="assets/brag.mp4">
+    <img src="assets/brag-poster.jpg" alt="Watch the octo demo video" width="100%">
+  </a>
 </p>
 
 ## Contents
