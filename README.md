@@ -27,10 +27,10 @@ The UI shows what each one is doing, and each can work in its own git worktree,
 so they don't overwrite each other's files.
 
 <p align="center">
-  <img src="assets/demo.gif" alt="octo running three agents: one asks for permission, gets an answer from the overview, then its changes are reviewed" width="100%">
+  <video src="assets/brag.mp4" controls muted loop playsinline width="100%">
+    <a href="assets/brag.mp4">Watch the octo demo video</a>
+  </video>
 </p>
-
-<p align="center"><sub>Recorded in the real UI, with scripted stand-ins for the agents.</sub></p>
 
 ## Contents
 
