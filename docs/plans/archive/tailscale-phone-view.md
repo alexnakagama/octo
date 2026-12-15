@@ -1,3 +1,5 @@
+Status: done 2026-12-15
+
 # Tailscale-aware phone view
 **Goal:** Use the phone view away from home over Tailscale. The QR code points at this PC's Tailscale address, and `[web] bind = "tailscale"` listens only there.
 **ADR:** extends [0051](../../decisions/0051-phone-view.md) and [0052](../../decisions/0052-phone-reply.md); new 0053 at the end.

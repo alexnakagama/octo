@@ -4405,6 +4405,7 @@ mod tests {
         a.on_server(ServerMsg::Web(WebStatus {
             enabled: true,
             url: None,
+            alt_url: None,
             error: None,
         }));
         assert_eq!(toggle(&mut a), set(false));

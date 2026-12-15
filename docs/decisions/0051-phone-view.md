@@ -1,6 +1,7 @@
 # ADR 0051: Phone view
 
-Status: Accepted. Amended by [ADR 0052](0052-phone-reply.md)
+Status: Accepted. Amended by [ADR 0052](0052-phone-reply.md) and
+[ADR 0053](0053-tailscale-phone-view.md)
 Date: 2026-12-14
 Extends: [ADR 0001](0001-process-architecture.md) (client/server),
 [ADR 0009](0009-config-file.md) (config file),

@@ -37,12 +37,49 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// How many connections are served at once; the rest wait to be accepted.
 const MAX_CONNECTIONS: usize = 16;
 
+/// Which address the phone view listens on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebBind {
+    /// A given address; the unspecified one listens everywhere.
+    Ip(IpAddr),
+    /// This computer's Tailscale address only.
+    Tailscale,
+}
+
+/// The addresses to listen on and to show: `(listen, url host, alternative
+/// host, warning)`.
+type Addresses = (IpAddr, IpAddr, Option<IpAddr>, Option<String>);
+
+fn addresses(
+    bind: &WebBind,
+    tailscale: Option<IpAddr>,
+    lan: Option<IpAddr>,
+) -> Result<Addresses, String> {
+    match bind {
+        WebBind::Tailscale => {
+            let ip = tailscale.ok_or("no Tailscale address found; is tailscale up?")?;
+            Ok((ip, ip, None, None))
+        }
+        WebBind::Ip(ip) if !ip.is_unspecified() => Ok((*ip, *ip, None, None)),
+        WebBind::Ip(any) => match (tailscale, lan) {
+            (Some(t), lan) => Ok((*any, t, lan.filter(|l| *l != t), None)),
+            (None, Some(l)) => Ok((*any, l, None, None)),
+            (None, None) => Ok((
+                *any,
+                *any,
+                None,
+                Some("no LAN address found; use this computer's own".to_owned()),
+            )),
+        },
+    }
+}
+
 /// Where and whether the phone view is served.
 #[derive(Debug, Clone)]
 pub struct WebConfig {
     /// Serve it as soon as the daemon starts.
     pub enabled: bool,
-    pub bind: IpAddr,
+    pub bind: WebBind,
     /// 0 picks a free port.
     pub port: u16,
     /// Lets the page type into agents.
@@ -134,21 +171,19 @@ impl WebControl {
         let config = self.config.as_ref().ok_or("the phone view is not set up")?;
         let token = load_or_create_token(&config.token_path)
             .map_err(|e| format!("cannot use {}: {e}", config.token_path.display()))?;
-        let address = SocketAddr::new(config.bind, config.port);
+        let (listen, host, alt, error) = addresses(
+            &config.bind,
+            tailscale_ip(config.bind == WebBind::Tailscale),
+            lan_ip(),
+        )?;
+        let address = SocketAddr::new(listen, config.port);
         let cannot_listen = |e: io::Error| format!("cannot listen on {address}: {e}");
         let listener = TcpListener::bind(address).await.map_err(cannot_listen)?;
         let port = listener.local_addr().map_err(cannot_listen)?.port();
 
-        let mut error = None;
-        let host = if config.bind.is_unspecified() {
-            lan_ip().unwrap_or_else(|| {
-                error = Some("no LAN address found; use this computer's own".to_owned());
-                config.bind
-            })
-        } else {
-            config.bind
-        };
-        let url = format!("http://{}/?t={token}", SocketAddr::new(host, port));
+        let url_for = |host| format!("http://{}/?t={token}", SocketAddr::new(host, port));
+        let url = url_for(host);
+        let alt_url = alt.map(url_for);
         tracing::info!(%address, port, "serving the phone view");
         self.listener = Some(tokio::spawn(accept(
             listener,
@@ -159,6 +194,7 @@ impl WebControl {
         Ok(WebStatus {
             enabled: true,
             url: Some(url),
+            alt_url,
             error,
         })
     }
@@ -259,6 +295,44 @@ fn lan_ip() -> Option<IpAddr> {
     socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
     let ip = socket.local_addr().ok()?.ip();
     (!ip.is_unspecified()).then_some(ip)
+}
+
+/// The first address in 100.64.0.0/10 (Tailscale's range), preferring
+/// interfaces named `tailscale*` (Linux) or `utun*` (macOS).
+///
+/// With `strict`, only those interfaces count. The range is also used by
+/// carrier-grade NAT, so another interface may hold an address that other
+/// customers of the provider can reach.
+fn pick_tailscale<'a>(
+    addrs: impl IntoIterator<Item = (&'a str, Ipv4Addr)>,
+    strict: bool,
+) -> Option<Ipv4Addr> {
+    let mut fallback = None;
+    for (name, ip) in addrs {
+        let o = ip.octets();
+        if o[0] != 100 || !(64..128).contains(&o[1]) {
+            continue;
+        }
+        if name.starts_with("tailscale") || name.starts_with("utun") {
+            return Some(ip);
+        }
+        if !strict {
+            fallback.get_or_insert(ip);
+        }
+    }
+    fallback
+}
+
+/// This machine's Tailscale address, if it has one.
+fn tailscale_ip(strict: bool) -> Option<IpAddr> {
+    let addrs = nix::ifaddrs::getifaddrs().ok()?;
+    let found: Vec<(String, Ipv4Addr)> = addrs
+        .filter_map(|a| {
+            let ip = a.address?.as_sockaddr_in()?.ip();
+            Some((a.interface_name, ip))
+        })
+        .collect();
+    pick_tailscale(found.iter().map(|(n, ip)| (n.as_str(), *ip)), strict).map(IpAddr::V4)
 }
 
 /// The token saved at `path`, or a new one saved there for next time. Only its
@@ -590,6 +664,74 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn addresses_for_the_unspecified_bind() {
+        let any = WebBind::Ip(Ipv4Addr::UNSPECIFIED.into());
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let (listen, host, alt, warn) =
+            addresses(&any, Some(ip("100.64.0.1")), Some(ip("192.168.1.5"))).unwrap();
+        assert_eq!(listen, ip("0.0.0.0"));
+        assert_eq!(
+            (host, alt, warn),
+            (ip("100.64.0.1"), Some(ip("192.168.1.5")), None)
+        );
+        let (_, host, alt, _) = addresses(&any, None, Some(ip("192.168.1.5"))).unwrap();
+        assert_eq!((host, alt), (ip("192.168.1.5"), None));
+        let (_, host, alt, warn) = addresses(&any, None, None).unwrap();
+        assert_eq!((host, alt), (ip("0.0.0.0"), None));
+        assert!(warn.is_some());
+    }
+
+    #[test]
+    fn addresses_drop_an_alternative_equal_to_tailscale() {
+        let any = WebBind::Ip(Ipv4Addr::UNSPECIFIED.into());
+        let t = "100.64.0.1".parse::<IpAddr>().unwrap();
+        let (_, host, alt, _) = addresses(&any, Some(t), Some(t)).unwrap();
+        assert_eq!((host, alt), (t, None));
+    }
+
+    #[test]
+    fn addresses_for_an_explicit_ip_and_tailscale_bind() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let lo = WebBind::Ip(ip("127.0.0.1"));
+        let got = addresses(&lo, Some(ip("100.64.0.1")), Some(ip("192.168.1.5"))).unwrap();
+        assert_eq!(got, (ip("127.0.0.1"), ip("127.0.0.1"), None, None));
+        let got = addresses(
+            &WebBind::Tailscale,
+            Some(ip("100.64.0.1")),
+            Some(ip("192.168.1.5")),
+        );
+        assert_eq!(got, Ok((ip("100.64.0.1"), ip("100.64.0.1"), None, None)));
+        let err = addresses(&WebBind::Tailscale, None, Some(ip("192.168.1.5"))).unwrap_err();
+        assert_eq!(err, "no Tailscale address found; is tailscale up?");
+    }
+
+    #[test]
+    fn pick_tailscale_prefers_the_tailscale_interface() {
+        let ip = |a, b| Ipv4Addr::new(100, a, 0, b);
+        let got = pick_tailscale([("eth0", ip(70, 1)), ("tailscale0", ip(80, 2))], false);
+        assert_eq!(got, Some(ip(80, 2)));
+        let got = pick_tailscale([("eth0", ip(70, 1))], false);
+        assert_eq!(got, Some(ip(70, 1)));
+        // A strict pick never takes an address from another interface.
+        assert_eq!(pick_tailscale([("eth0", ip(70, 1))], true), None);
+        let got = pick_tailscale([("eth0", ip(70, 1)), ("utun3", ip(80, 2))], true);
+        assert_eq!(got, Some(ip(80, 2)));
+    }
+
+    #[test]
+    fn pick_tailscale_ignores_other_ranges() {
+        let got = pick_tailscale(
+            [
+                ("tailscale0", Ipv4Addr::new(100, 128, 0, 1)),
+                ("eth0", Ipv4Addr::new(192, 168, 1, 5)),
+            ],
+            false,
+        );
+        assert_eq!(got, None);
+        assert_eq!(pick_tailscale([], false), None);
+    }
+
     fn req(line: &str) -> Result<Req, Reject> {
         parse_head(format!("{line}\r\nHost: x\r\n\r\n").as_bytes())
     }
@@ -660,7 +802,7 @@ mod tests {
     fn control(dir: &Path, port: u16) -> WebControl {
         let config = WebConfig {
             enabled: false,
-            bind: Ipv4Addr::LOCALHOST.into(),
+            bind: WebBind::Ip(Ipv4Addr::LOCALHOST.into()),
             port,
             reply: false,
             token_path: dir.join("state/web-token"),

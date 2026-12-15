@@ -984,6 +984,7 @@ mod tests {
             a.on_server(ServerMsg::Web(octo_protocol::WebStatus {
                 enabled: true,
                 url: Some("http://10.0.0.2:7878/?t=ab".into()),
+                alt_url: None,
                 error: None,
             }));
             let line = status(&a, 120);

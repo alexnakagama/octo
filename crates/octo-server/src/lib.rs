@@ -8,7 +8,7 @@ mod wait;
 mod web;
 
 pub use notify::Notifier;
-pub use web::WebConfig;
+pub use web::{WebBind, WebConfig};
 
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};

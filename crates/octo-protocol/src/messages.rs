@@ -595,6 +595,9 @@ pub struct WebStatus {
     pub enabled: bool,
     /// The address to open, token included, while it is being served.
     pub url: Option<String>,
+    /// Another address that also works, such as the LAN one when `url` is the
+    /// Tailscale one.
+    pub alt_url: Option<String>,
     /// Why the page could not be served.
     pub error: Option<String>,
 }

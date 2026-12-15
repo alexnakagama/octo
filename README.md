@@ -259,7 +259,7 @@ color = "#7aa2f7"             # optional; the theme's color without it
 [web]                         # status page for your phone
 enabled = false               # serve it as soon as the daemon starts
 port = 7878                   # 0 picks a free port
-bind = "0.0.0.0"              # IP address to listen on
+bind = "0.0.0.0"              # IP address to listen on, or "tailscale"
 reply = false                 # let the page type into agents
 ```
 
@@ -291,6 +291,26 @@ screenshot or from the network's traffic, can then run commands on your computer
 through your agents. Turn it on only on a network you trust, and run
 `octo kill-server` to apply it
 ([ADR 0052](docs/decisions/0052-phone-reply.md)).
+
+**Away from home.** Phone view works over [Tailscale](https://tailscale.com):
+
+1. Install Tailscale on the computer and on the phone, and run `tailscale up` on both.
+2. Keep the computer awake; the daemon can't answer while it sleeps.
+3. Set `bind = "tailscale"` under `[web]` (best with `reply = true`). The page then
+   listens only on the Tailscale address, so the local network can't reach it. It
+   fails with `no Tailscale address found; is tailscale up?` when there is none.
+
+**The default `bind = "0.0.0.0"` listens on every network interface**, so the page is
+also reachable from the local Wi-Fi, in plain HTTP, with only the token protecting it.
+`bind = "tailscale"` listens on the Tailscale interface only. It accepts only an
+interface named `tailscale*` (Linux) or `utun*` (macOS), so a provider's carrier-grade
+NAT address is never used. Everyone on your tailnet, including devices shared into it,
+can reach the port unless your Tailscale ACLs say otherwise.
+
+With the default `bind = "0.0.0.0"`, the QR code and URL use the Tailscale address
+when there is one, and the dialog adds the Wi-Fi URL as `on the same Wi-Fi:`. The
+address is looked up each time the view starts, so turn it off and on after
+`tailscale up` ([ADR 0053](docs/decisions/0053-tailscale-phone-view.md)).
 
 After an upgrade, a daemon that is still running the old version shows
 `daemon <version> · kill-server to upgrade`.

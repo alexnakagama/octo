@@ -2074,34 +2074,55 @@ fn draw_phone_view(f: &mut Frame, app: &App) {
         chars.chunks(room).map(|c| c.iter().collect()).collect()
     };
 
-    let mut text: Vec<Line> = Vec::new();
-    match &status.url {
-        Some(url) => text.extend(chunks(url).into_iter().map(Line::from)),
-        None if !status.enabled => text.push("not being served".into()),
-        None => {}
-    }
-    if let Some(error) = &status.error {
-        let style = Style::default().fg(theme.warn);
-        text.extend(
-            chunks(error)
-                .into_iter()
-                .map(|l| Line::from(l).style(style)),
-        );
-    }
-    let keys = hints(&theme, &[("t", "toggle"), ("esc", "close")]);
-    text.push(Line::from(keys));
+    let build = |with_alt: bool| -> Vec<Line> {
+        let mut text: Vec<Line> = Vec::new();
+        match &status.url {
+            Some(url) => text.extend(chunks(url).into_iter().map(Line::from)),
+            None if !status.enabled => text.push("not being served".into()),
+            None => {}
+        }
+        if let Some(alt) = status.alt_url.as_deref().filter(|_| with_alt) {
+            let dim = Style::default().fg(theme.muted);
+            text.push(Line::from("on the same Wi-Fi:").style(dim));
+            text.extend(chunks(alt).into_iter().map(Line::from));
+        }
+        if let Some(error) = &status.error {
+            let style = Style::default().fg(theme.warn);
+            text.extend(
+                chunks(error)
+                    .into_iter()
+                    .map(|l| Line::from(l).style(style)),
+            );
+        }
+        text.push(Line::from(hints(
+            &theme,
+            &[("t", "toggle"), ("esc", "close")],
+        )));
+        text
+    };
 
     // The borders, above the status line.
     let above = usize::from(screen.height.saturating_sub(1));
-    let code = status
-        .url
-        .as_deref()
-        .and_then(phone::qr_lines)
-        .filter(|code| {
-            let fits_width = code.first().is_some_and(|l| width(l) <= room);
-            fits_width && code.len() + text.len() + 2 <= above
-        })
-        .unwrap_or_default();
+    let qr = status.url.as_deref().and_then(phone::qr_lines);
+    let fit = |text: &[Line]| -> Vec<String> {
+        qr.clone()
+            .filter(|code| {
+                let fits_width = code.first().is_some_and(|l| width(l) <= room);
+                fits_width && code.len() + text.len() + 2 <= above
+            })
+            .unwrap_or_default()
+    };
+    // Drop the second address before the code.
+    let mut text = build(true);
+    let mut code = fit(&text);
+    if code.is_empty() && status.alt_url.is_some() {
+        let short = build(false);
+        let short_code = fit(&short);
+        if !short_code.is_empty() {
+            text = short;
+            code = short_code;
+        }
+    }
     // Black on white whatever the theme, as cameras expect.
     let ink = Style::default()
         .fg(Color::Indexed(16))
@@ -3318,6 +3339,7 @@ mod tests {
         app.on_server(ServerMsg::Web(WebStatus {
             enabled: true,
             url: Some(url.into()),
+            alt_url: None,
             error: None,
         }));
         let on = draw_at(&app, 80, 24);
@@ -3338,10 +3360,22 @@ mod tests {
         app.on_server(ServerMsg::Web(WebStatus {
             enabled: false,
             url: None,
+            alt_url: None,
             error: Some("cannot listen on 0.0.0.0:7878".into()),
         }));
         let failed = draw_at(&app, 80, 24);
         assert!(failed.contains("cannot listen on"), "{failed}");
+
+        app.on_server(ServerMsg::Web(WebStatus {
+            enabled: true,
+            url: Some(url.into()),
+            alt_url: Some("http://192.168.1.5:7878/?t=zz".into()),
+            error: None,
+        }));
+        let both = draw_at(&app, 80, 30);
+        assert!(both.contains("on the same Wi-Fi:"), "{both}");
+        assert!(both.contains("192.168.1.5"), "{both}");
+        assert!(both.contains("█▀▀▀▀▀█"), "{both}");
     }
 
     /// An app with one pane that has a worktree.

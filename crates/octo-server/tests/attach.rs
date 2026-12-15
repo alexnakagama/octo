@@ -13,7 +13,7 @@ use octo_protocol::{
     ServerMsg, Size, SpawnRequest, SubagentOp, TodoItem, TodoOp, TodoProgress, TodoStatus, WaitFor,
     WorkspaceId,
 };
-use octo_server::{Notifier, ServerConfig, WebConfig, run};
+use octo_server::{Notifier, ServerConfig, WebBind, WebConfig, run};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -40,7 +40,7 @@ async fn start(notifier: Notifier, web: Option<bool>) -> (tempfile::TempDir, Pat
         update_cache: None,
         web: web.map(|reply| WebConfig {
             enabled: false,
-            bind: std::net::Ipv4Addr::LOCALHOST.into(),
+            bind: WebBind::Ip(std::net::Ipv4Addr::LOCALHOST.into()),
             port: 0,
             reply,
             token_path: dir.path().join("web-token"),

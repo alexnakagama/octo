@@ -1120,6 +1120,7 @@ dependencies = [
 name = "octo-server"
 version = "0.5.3"
 dependencies = [
+ "nix 0.32.0",
  "octo-client",
  "octo-core",
  "octo-protocol",

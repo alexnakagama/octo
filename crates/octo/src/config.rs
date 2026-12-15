@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use octo_core::profile::{AgentHooks, AgentProfile, PromptMode};
+use octo_server::WebBind;
 use octo_tui::{Color, IconSet, IconStyle, Prefix, ProfileIcon, SidebarOrder, Theme};
 use serde::Deserialize;
 use toml_edit::{DocumentMut, Item};
@@ -42,7 +43,7 @@ pub struct Config {
 pub struct Web {
     /// Default off.
     pub enabled: bool,
-    pub bind: IpAddr,
+    pub bind: WebBind,
     /// 0 picks a free port.
     pub port: u16,
     /// Lets the page type into agents. Default off.
@@ -53,7 +54,7 @@ impl Default for Web {
     fn default() -> Self {
         Web {
             enabled: false,
-            bind: Ipv4Addr::UNSPECIFIED.into(),
+            bind: WebBind::Ip(Ipv4Addr::UNSPECIFIED.into()),
             port: 7878,
             reply: false,
         }
@@ -303,9 +304,10 @@ fn parse(text: &str) -> Result<Config> {
 fn parse_web(raw: RawWeb) -> Result<Web> {
     let default = Web::default();
     let bind = match raw.bind {
-        Some(text) => text
-            .parse()
-            .with_context(|| format!("invalid web bind `{text}`: expected an IP address"))?,
+        Some(text) if text.eq_ignore_ascii_case("tailscale") => WebBind::Tailscale,
+        Some(text) => WebBind::Ip(text.parse().with_context(|| {
+            format!("invalid web bind `{text}`: expected an IP address or `tailscale`")
+        })?),
         None => default.bind,
     };
     Ok(Web {
@@ -379,7 +381,7 @@ mod tests {
             config.web,
             Web {
                 enabled: true,
-                bind: "::1".parse().unwrap(),
+                bind: WebBind::Ip("::1".parse().unwrap()),
                 port: 0,
                 reply: true,
             }
@@ -388,6 +390,8 @@ mod tests {
         assert_eq!(config.web.bind, Web::default().bind);
         assert_eq!(config.web.port, 7878);
         assert!(!config.web.reply);
+        let config = parse("[web]\nbind = \"Tailscale\"").unwrap();
+        assert_eq!(config.web.bind, WebBind::Tailscale);
     }
 
     #[test]
