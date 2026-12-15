@@ -1,7 +1,3 @@
-
-
-https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
-
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
@@ -30,7 +26,7 @@ Agents run in a background daemon, so closing the terminal doesn't stop them.
 The UI shows what each one is doing, and each can work in its own git worktree,
 so they don't overwrite each other's files.
 
-https://github.com/user-attachments/assets/58b00633-c65b-461d-a54f-9f2ac3c387d8
+https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 
 ## Contents
 
