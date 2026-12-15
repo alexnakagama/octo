@@ -27,9 +27,11 @@ The UI shows what each one is doing, and each can work in its own git worktree,
 so they don't overwrite each other's files.
 
 <p align="center">
-  <a href="assets/brag.mp4">
-    <img src="assets/brag-poster.jpg" alt="Watch the octo demo video" width="100%">
-  </a>
+  <video src="https://github.com/alexnakagama/octo/raw/master/assets/brag.mp4" poster="assets/brag-poster.jpg" controls muted loop playsinline width="100%">
+    <a href="assets/brag.mp4">
+      <img src="assets/brag-poster.jpg" alt="Watch the octo demo video" width="100%">
+    </a>
+  </video>
 </p>
 
 ## Contents
