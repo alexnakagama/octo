@@ -1,7 +1,3 @@
-
-
-https://github.com/user-attachments/assets/58b00633-c65b-461d-a54f-9f2ac3c387d8
-
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
@@ -30,13 +26,7 @@ Agents run in a background daemon, so closing the terminal doesn't stop them.
 The UI shows what each one is doing, and each can work in its own git worktree,
 so they don't overwrite each other's files.
 
-<p align="center">
-  <video src="https://github.com/alexnakagama/octo/raw/master/assets/brag.mp4" poster="assets/brag-poster.jpg" controls muted loop playsinline width="100%">
-    <a href="assets/brag.mp4">
-      <img src="assets/brag-poster.jpg" alt="Watch the octo demo video" width="100%">
-    </a>
-  </video>
-</p>
+https://github.com/user-attachments/assets/58b00633-c65b-461d-a54f-9f2ac3c387d8
 
 ## Contents
 
