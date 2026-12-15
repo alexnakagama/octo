@@ -124,7 +124,6 @@ pre {
 <p id="empty" hidden>No agents running.</p>
 <script>
 "use strict";
-const token = encodeURIComponent(new URLSearchParams(location.search).get("t") || "");
 const list = document.getElementById("list");
 const banner = document.getElementById("banner");
 const empty = document.getElementById("empty");
@@ -135,6 +134,9 @@ const rows = new Map();
 const headings = new Map();
 let timer = 0;
 let polling = false;
+// Set when the server says this phone is not paired: polling stops until the
+// page is shown again.
+let unpaired = false;
 
 function el(tag, cls, parent) {
   const node = document.createElement(tag);
@@ -152,7 +154,7 @@ async function get(path) {
   const stop = new AbortController();
   const limit = setTimeout(() => stop.abort(), 5000);
   try {
-    const res = await fetch(path + "?t=" + token, { cache: "no-store", signal: stop.signal });
+    const res = await fetch(path, { cache: "no-store", signal: stop.signal });
     if (!res.ok) throw Object.assign(new Error("refused"), { status: res.status });
     return await res.text();
   } finally {
@@ -237,7 +239,7 @@ async function post(id, row, answer) {
   const stop = new AbortController();
   const limit = setTimeout(() => stop.abort(), 5000);
   try {
-    const res = await fetch("/api/panes/" + id + "/reply?t=" + token, {
+    const res = await fetch("/api/panes/" + id + "/reply", {
       method: "POST",
       headers: { "X-Octo-Reply": "1" },
       body: JSON.stringify({ since: row.since, ...answer }),
@@ -347,15 +349,19 @@ async function poll() {
   clearTimeout(timer);
   if (polling || document.hidden) return;
   polling = true;
+  unpaired = false;
   try {
     render(JSON.parse(await get("/api/status")));
     banner.hidden = true;
   } catch (e) {
-    setText(banner, e.status === 403 ? "not allowed: open the link from octo again" : "offline");
+    unpaired = e.status === 403;
+    setText(banner, unpaired
+      ? "This phone isn't paired. In octo, open Phone view (prefix W) and scan the code."
+      : "offline");
   } finally {
     polling = false;
     clearTimeout(timer);
-    if (!document.hidden) timer = setTimeout(poll, 2000);
+    if (!document.hidden && !unpaired) timer = setTimeout(poll, 2000);
   }
 }
 

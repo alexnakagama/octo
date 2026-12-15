@@ -1,6 +1,8 @@
 # ADR 0052: Reply from the phone view
 
-Status: Accepted (amended by [ADR 0054](0054-reply-needs-tailscale.md))
+Status: Accepted (amended by [ADR 0054](0054-reply-needs-tailscale.md) and
+[ADR 0055](0055-device-pairing.md): the reply route takes a device cookie, not `?t=`,
+and a device may be read-only)
 Date: 2026-12-14
 Amends: [ADR 0051](0051-phone-view.md) (phone view)
 Extends: [ADR 0029](0029-overview-reply.md) (reply from the overview),

@@ -278,12 +278,23 @@ or installed. To turn the check off, set `update_check = false` or
 `octo kill-server` for a change to apply.
 
 "Phone view" (prefix `W`) shows a QR code and URL for the status page, and turns it on
-or off. It is plain HTTP with the secret token in the URL, and it shows your agents'
+or off. It is plain HTTP, and it shows your agents'
 screens, so use it only on a network you trust or over Tailscale
 ([ADR 0051](docs/decisions/0051-phone-view.md)).
 
+**Pairing.** The QR code holds a single-use code that expires after 2 minutes. Scanning
+it makes the phone a paired device: the daemon sets a cookie, and the URL in the
+address bar carries no secret. Press `n` for a new code. `r` switches the next code
+between read-only and can-reply (it only applies when `reply = true`). Press `d` to
+list devices; `x` revokes the selected one and `X` revokes all. A revoked phone shows
+"not paired" on its next refresh. A device not seen for 30 days is dropped. Devices live
+in `<session>.web-devices`. The old `.web-token` file is no longer read and can be
+deleted; old `?t=` bookmarks stop working. The cookie still travels over plain HTTP, so
+pairing limits how long a leaked credential lasts, not who can read the traffic; use
+Tailscale ([ADR 0055](docs/decisions/0055-device-pairing.md)).
+
 With `reply = true` the page can also send a prompt to an agent, or answer its
-permission prompt with 1, 2, 3 or Deny. **Warning:** anyone who gets the URL, from a
+permission prompt with 1, 2, 3 or Deny, on devices paired as can-reply. **Warning:** anyone who gets a pairing code or a device cookie, from a
 screenshot or from the network's traffic, can then run commands on your computer
 through your agents. Replies are served only with `bind = "tailscale"` or a loopback
 address (`127.0.0.1`, `::1`). On any other bind the page does not start, and the
@@ -306,7 +317,7 @@ Run `octo kill-server` to apply a change
    fails with `no Tailscale address found; is tailscale up?` when there is none.
 
 **The default `bind = "0.0.0.0"` listens on every network interface**, so the page is
-also reachable from the local Wi-Fi, in plain HTTP, with only the token protecting it.
+also reachable from the local Wi-Fi, in plain HTTP, with only pairing protecting it.
 `bind = "tailscale"` listens on the Tailscale interface only. It accepts only an
 interface named `tailscale*` (Linux) or `utun*` (macOS), so a provider's carrier-grade
 NAT address is never used. Everyone on your tailnet, including devices shared into it,

@@ -95,6 +95,7 @@ fn mode_badge(app: &App) -> (String, Style) {
         Mode::PrPreview => ("PR FOLLOW-UP", typing),
         Mode::Palette { .. } => ("COMMANDS", typing),
         Mode::PhoneView => ("PHONE VIEW", typing),
+        Mode::PhoneDevices { .. } => ("DEVICES", typing),
         Mode::Help { .. } => ("HELP", typing),
         Mode::Confirm(_) => ("CONFIRM", filled(theme.error)),
         Mode::Scroll if app.search.as_ref().is_some_and(|s| s.typing) => {
@@ -398,7 +399,25 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
             spans
         }
         Mode::Help { .. } => hints(theme, &[("j/k", "scroll"), ("esc", "close")]),
-        Mode::PhoneView => hints(theme, &[("t", "toggle"), ("esc", "close")]),
+        Mode::PhoneView => hints(
+            theme,
+            &[
+                ("t", "toggle"),
+                ("n", "new code"),
+                ("r", "read/reply"),
+                ("d", "devices"),
+                ("esc", "close"),
+            ],
+        ),
+        Mode::PhoneDevices { .. } => hints(
+            theme,
+            &[
+                ("j/k", "move"),
+                ("x", "revoke"),
+                ("X", "revoke all"),
+                ("esc", "back"),
+            ],
+        ),
         Mode::PrPreview => hints(
             theme,
             &[("↑/↓", "scroll"), ("enter", "send"), ("esc", "cancel")],
@@ -986,6 +1005,7 @@ mod tests {
                 url: Some("http://10.0.0.2:7878/?t=ab".into()),
                 alt_url: None,
                 error: None,
+                ..Default::default()
             }));
             let line = status(&a, 120);
             assert!(line.contains(" web "), "{line}");

@@ -1,23 +1,25 @@
-//! The phone view: a status page served over HTTP to whoever holds the
-//! session's token. It only reads, apart from the reply route. Every
+//! The phone view: a status page served over HTTP to the devices paired with
+//! the session. It only reads, apart from the reply route. Every
 //! connection closes after one response.
 
-use std::fs::{DirBuilder, OpenOptions, Permissions};
-use std::io::{self, Read, Write};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use octo_core::{CoreError, Engine};
-use octo_protocol::{ActivityKind, PaneId, PaneInfo, WebStatus, now_ms};
+use octo_protocol::{ActivityKind, ClientMsg, PaneId, PaneInfo, WebPairCode, WebStatus, now_ms};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
+
+mod devices;
+
+use devices::Devices;
 
 /// The page a phone opens.
 const PAGE: &str = include_str!("web/index.html");
@@ -104,13 +106,39 @@ pub struct WebConfig {
     pub reply: bool,
     /// Allows replies on a bind the local network can reach.
     pub allow_lan_reply: bool,
-    /// The file holding the secret that requests must carry.
-    pub token_path: PathBuf,
+    /// The file the paired devices are saved in.
+    pub devices_path: PathBuf,
 }
 
-/// A connection asking to turn the phone view on or off.
+/// What a connection asks of the phone view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WebOp {
+    /// Turn the page on or off.
+    Set(bool),
+    /// Mint a pairing code; the device that redeems it may reply if `true`.
+    Pair(bool),
+    /// Drop the pending code.
+    CancelPair,
+    /// Revoke one device, or all of them for `None`.
+    Revoke(Option<String>),
+}
+
+impl WebOp {
+    /// The operation a client message asks for, if it is about the phone view.
+    pub(crate) fn from_msg(msg: &ClientMsg) -> Option<WebOp> {
+        match msg {
+            ClientMsg::SetWeb { enabled } => Some(WebOp::Set(*enabled)),
+            ClientMsg::WebPair { reply } => Some(WebOp::Pair(*reply)),
+            ClientMsg::WebCancelPair => Some(WebOp::CancelPair),
+            ClientMsg::WebRevoke { id } => Some(WebOp::Revoke(id.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// A connection asking something of the phone view.
 pub(crate) struct WebRequest {
-    pub(crate) enabled: bool,
+    pub(crate) op: WebOp,
     pub(crate) reply: oneshot::Sender<WebStatus>,
 }
 
@@ -123,11 +151,10 @@ pub(crate) struct WebHandle {
 }
 
 impl WebHandle {
-    /// The status after turning the page on or off, or `None` if the daemon
-    /// is shutting down.
-    pub(crate) async fn set(&self, enabled: bool) -> Option<WebStatus> {
+    /// The status after `op`, or `None` if the daemon is shutting down.
+    pub(crate) async fn request(&self, op: WebOp) -> Option<WebStatus> {
         let (reply, status) = oneshot::channel();
-        let request = WebRequest { enabled, reply };
+        let request = WebRequest { op, reply };
         self.requests.send(request).await.ok()?;
         status.await.ok()
     }
@@ -139,7 +166,11 @@ pub(crate) struct WebControl {
     engine: Engine,
     /// Accepts connections while the page is on; aborting it also aborts them.
     listener: Option<JoinHandle<()>>,
-    status: watch::Sender<WebStatus>,
+    /// The paired devices while the page is on.
+    devices: Option<Arc<Mutex<Devices>>>,
+    /// The address (and the other one) of the page while it is on.
+    base_urls: Option<(String, Option<String>)>,
+    status: Arc<watch::Sender<WebStatus>>,
 }
 
 impl WebControl {
@@ -149,7 +180,9 @@ impl WebControl {
             config,
             engine,
             listener: None,
-            status: watch::channel(WebStatus::default()).0,
+            devices: None,
+            base_urls: None,
+            status: Arc::new(watch::channel(WebStatus::default()).0),
         }
     }
 
@@ -175,6 +208,8 @@ impl WebControl {
                 }
             }),
             (false, _) => {
+                self.devices = None;
+                self.base_urls = None;
                 if let Some(task) = self.listener.take() {
                     task.abort();
                     // Awaited, so the port is closed before anyone is told.
@@ -187,11 +222,54 @@ impl WebControl {
         status
     }
 
+    /// Carries out `op` and returns the status that results.
+    pub(crate) async fn apply(&mut self, op: WebOp) -> WebStatus {
+        let op = match op {
+            WebOp::Set(on) => return self.set(on).await,
+            op => op,
+        };
+        let (Some(devices), Some((url, alt_url))) = (&self.devices, &self.base_urls) else {
+            // Off: there is nothing to pair with or revoke.
+            return self.status.borrow().clone();
+        };
+        let mut devices = lock(devices);
+        match op {
+            WebOp::Set(_) => {}
+            WebOp::Pair(reply) => {
+                let now = now_ms();
+                match devices.new_code(reply, now) {
+                    Ok(code) => {
+                        let pair = WebPairCode {
+                            url: format!("{url}pair?c={code}"),
+                            alt_url: alt_url.as_ref().map(|alt| format!("{alt}pair?c={code}")),
+                            reply,
+                            expires_ms: devices.pending(now).map_or(now, |(_, _, at)| at),
+                        };
+                        self.status.send_modify(|s| s.pair = Some(pair));
+                    }
+                    Err(e) => tracing::warn!("cannot make a pairing code: {e}"),
+                }
+            }
+            WebOp::CancelPair => {
+                devices.cancel_code();
+                self.status.send_modify(|s| s.pair = None);
+            }
+            WebOp::Revoke(id) => {
+                if let Err(e) = devices.revoke(id.as_deref()) {
+                    tracing::warn!("cannot save the paired devices: {e}");
+                }
+                let listed = devices.listed();
+                self.status.send_modify(|s| s.devices = listed);
+            }
+        }
+        self.status.borrow().clone()
+    }
+
     async fn start(&mut self) -> Result<WebStatus, String> {
         let config = self.config.as_ref().ok_or("the phone view is not set up")?;
         reply_bind(&config.bind, config.reply, config.allow_lan_reply)?;
-        let token = load_or_create_token(&config.token_path)
-            .map_err(|e| format!("cannot use {}: {e}", config.token_path.display()))?;
+        let devices = Devices::load(&config.devices_path, now_ms())
+            .map_err(|e| format!("cannot use {}: {e}", config.devices_path.display()))?;
         let (listen, host, alt, error) = addresses(
             &config.bind,
             tailscale_ip(config.bind == WebBind::Tailscale),
@@ -202,14 +280,20 @@ impl WebControl {
         let listener = TcpListener::bind(address).await.map_err(cannot_listen)?;
         let port = listener.local_addr().map_err(cannot_listen)?.port();
 
-        let url_for = |host| format!("http://{}/?t={token}", SocketAddr::new(host, port));
+        let url_for = |host| format!("http://{}/", SocketAddr::new(host, port));
         let url = url_for(host);
         let alt_url = alt.map(url_for);
+        self.base_urls = Some((url.clone(), alt_url.clone()));
         tracing::info!(%address, port, "serving the phone view");
+        let listed = devices.listed();
+        let devices = Arc::new(Mutex::new(devices));
+        self.devices = Some(Arc::clone(&devices));
         self.listener = Some(tokio::spawn(accept(
             listener,
             self.engine.clone(),
-            token.into(),
+            devices,
+            Arc::clone(&self.status),
+            port,
             config.reply,
         )));
         Ok(WebStatus {
@@ -217,6 +301,9 @@ impl WebControl {
             url: Some(url),
             alt_url,
             error,
+            pair: None,
+            devices: listed,
+            reply: config.reply,
         })
     }
 }
@@ -229,7 +316,20 @@ impl Drop for WebControl {
     }
 }
 
-async fn accept(listener: TcpListener, engine: Engine, token: Arc<str>, reply_on: bool) {
+/// Locks `m`, whether or not a thread panicked holding it: the data is a
+/// plain list that stays valid.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+async fn accept(
+    listener: TcpListener,
+    engine: Engine,
+    devices: Arc<Mutex<Devices>>,
+    status: Arc<watch::Sender<WebStatus>>,
+    port: u16,
+    reply_on: bool,
+) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut connections = JoinSet::new();
     loop {
@@ -240,10 +340,11 @@ async fn accept(listener: TcpListener, engine: Engine, token: Arc<str>, reply_on
         match listener.accept().await {
             Ok((stream, _)) => {
                 let engine = engine.clone();
-                let token = Arc::clone(&token);
+                let devices = Arc::clone(&devices);
+                let status = Arc::clone(&status);
                 connections.spawn(async move {
                     let _permit = permit;
-                    let served = serve(stream, &engine, &token, reply_on);
+                    let served = serve(stream, &engine, &devices, &status, port, reply_on);
                     match tokio::time::timeout(TIMEOUT, served).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => tracing::debug!("web connection ended: {e}"),
@@ -266,11 +367,22 @@ async fn accept(listener: TcpListener, engine: Engine, token: Arc<str>, reply_on
 async fn serve(
     mut stream: TcpStream,
     engine: &Engine,
-    token: &str,
+    devices: &Mutex<Devices>,
+    status: &watch::Sender<WebStatus>,
+    port: u16,
     reply_on: bool,
 ) -> io::Result<()> {
     let response = match read_request(&mut stream).await? {
-        Some((head, body)) => answer(engine, &head, &body, token, reply_on, now_ms()),
+        Some((head, body)) => answer(
+            engine,
+            &head,
+            &body,
+            devices,
+            status,
+            port,
+            reply_on,
+            now_ms(),
+        ),
         None => refusal(Reject::BadRequest.code()),
     };
     stream.write_all(&response).await?;
@@ -297,7 +409,7 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<Option<(Vec<u8>, Vec
     };
     // The start of the body may have arrived with the head.
     let mut body = head.split_off(end);
-    let length = parse_head(&head).map_or(0, |req| req.body_len);
+    let length = parse_head(&head, 0).map_or(0, |req| req.body_len);
     while body.len() < length {
         let read = stream.read(&mut chunk).await?;
         if read == 0 {
@@ -356,42 +468,12 @@ fn tailscale_ip(strict: bool) -> Option<IpAddr> {
     pick_tailscale(found.iter().map(|(n, ip)| (n.as_str(), *ip)), strict).map(IpAddr::V4)
 }
 
-/// The token saved at `path`, or a new one saved there for next time. Only its
-/// owner can read the file.
-fn load_or_create_token(path: &Path) -> io::Result<String> {
-    match std::fs::read_to_string(path) {
-        Ok(saved) => {
-            let saved = saved.trim();
-            if saved.len() == 32 && saved.bytes().all(|b| b.is_ascii_hexdigit()) {
-                std::fs::set_permissions(path, Permissions::from_mode(0o600))?;
-                return Ok(saved.to_owned());
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    let mut secret = [0; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
-    let token = format!("{:032x}", u128::from_be_bytes(secret));
-    if let Some(dir) = path.parent() {
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    // The mode above applies only to a file that did not exist.
-    file.set_permissions(Permissions::from_mode(0o600))?;
-    file.write_all(token.as_bytes())?;
-    Ok(token)
-}
-
 /// What a request asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Route {
     Page,
+    /// `/pair?c=<code>`: trades a pairing code for a cookie.
+    Pair,
     Status,
     Tail(PaneId),
     Reply(PaneId),
@@ -400,7 +482,12 @@ enum Route {
 #[derive(Debug, PartialEq, Eq)]
 struct Req {
     route: Route,
-    token: Option<String>,
+    /// The pairing code in `?c=`.
+    code: Option<String>,
+    /// The value of this session's `octo_<port>` cookie.
+    cookie: Option<String>,
+    /// The `User-Agent`, cut to 200 characters.
+    user_agent: String,
     /// How many bytes follow the head; 0 unless the route takes a body.
     body_len: usize,
     /// Whether it carries `X-Octo-Reply: 1`, which another site's page can't
@@ -427,7 +514,7 @@ impl Reject {
 }
 
 /// Reads the request line and the few headers that matter.
-fn parse_head(head: &[u8]) -> Result<Req, Reject> {
+fn parse_head(head: &[u8], port: u16) -> Result<Req, Reject> {
     let end = head.iter().position(|&b| b == b'\n');
     let end = end.ok_or(Reject::BadRequest)?;
     let line = std::str::from_utf8(&head[..end]).map_err(|_| Reject::BadRequest)?;
@@ -446,16 +533,20 @@ fn parse_head(head: &[u8]) -> Result<Req, Reject> {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let route = match path {
         "/" => Route::Page,
+        "/pair" => Route::Pair,
         "/api/status" => Route::Status,
         _ => pane_route(path).ok_or(Reject::NotFound)?,
     };
     if (method == "POST") != matches!(route, Route::Reply(_)) {
         return Err(Reject::Method);
     }
-    let token = query
+    let code = query
         .split('&')
-        .find_map(|pair| pair.strip_prefix("t="))
+        .find_map(|pair| pair.strip_prefix("c="))
         .map(str::to_owned);
+    let cookie_name = format!("octo_{port}");
+    let mut cookie = None;
+    let mut user_agent = String::new();
 
     let mut length = None;
     let mut reply_header = false;
@@ -472,6 +563,16 @@ fn parse_head(head: &[u8]) -> Result<Req, Reject> {
             length = Some(value);
         } else if name.eq_ignore_ascii_case(b"x-octo-reply") {
             reply_header = value == b"1";
+        } else if name.eq_ignore_ascii_case(b"cookie") {
+            let value = String::from_utf8_lossy(value);
+            cookie = cookie.or_else(|| {
+                value.split(';').find_map(|pair| {
+                    let (key, val) = pair.split_once('=')?;
+                    (key.trim() == cookie_name).then(|| val.trim().to_owned())
+                })
+            });
+        } else if name.eq_ignore_ascii_case(b"user-agent") {
+            user_agent = String::from_utf8_lossy(value).chars().take(200).collect();
         }
     }
     let body_len = if method == "POST" {
@@ -485,7 +586,9 @@ fn parse_head(head: &[u8]) -> Result<Req, Reject> {
     };
     Ok(Req {
         route,
-        token,
+        code,
+        cookie,
+        user_agent,
         body_len,
         reply_header,
     })
@@ -516,7 +619,7 @@ fn token_ok(given: &str, want: &str) -> bool {
 }
 
 /// The workspaces and panes as the page shows them.
-fn status_json(engine: &Engine, reply_on: bool, now_ms: u64) -> Value {
+fn status_json(engine: &Engine, reply: bool, now_ms: u64) -> Value {
     let workspaces: Vec<Value> = engine
         .workspaces()
         .iter()
@@ -527,7 +630,7 @@ fn status_json(engine: &Engine, reply_on: bool, now_ms: u64) -> Value {
         .iter()
         .map(|pane| pane_json(pane, now_ms))
         .collect();
-    json!({ "workspaces": workspaces, "panes": panes, "reply": reply_on })
+    json!({ "workspaces": workspaces, "panes": panes, "reply": reply })
 }
 
 fn pane_json(pane: &PaneInfo, now_ms: u64) -> Value {
@@ -605,16 +708,25 @@ fn reply_to(engine: &Engine, pane: PaneId, body: &[u8]) -> Vec<u8> {
         Ok(()) => refusal(204),
         Err(CoreError::NoSuchPane(_)) => refusal(404),
         Err(CoreError::Stale) => refusal(409),
-        Err(CoreError::Queue(why)) => response(422, "text/plain; charset=utf-8", why.as_bytes()),
-        Err(e) => response(422, "text/plain; charset=utf-8", e.to_string().as_bytes()),
+        Err(CoreError::Queue(why)) => {
+            response(422, "text/plain; charset=utf-8", "", why.as_bytes())
+        }
+        Err(e) => response(
+            422,
+            "text/plain; charset=utf-8",
+            "",
+            e.to_string().as_bytes(),
+        ),
     }
 }
 
-/// A whole response, after which the connection is closed.
-fn response(code: u16, ctype: &str, body: &[u8]) -> Vec<u8> {
+/// A whole response, after which the connection is closed. `extra_headers`
+/// is zero or more complete header lines, each ending in `\r\n`.
+fn response(code: u16, ctype: &str, extra_headers: &str, body: &[u8]) -> Vec<u8> {
     let reason = match code {
         200 => "OK",
         204 => "No Content",
+        303 => "See Other",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -630,6 +742,7 @@ fn response(code: u16, ctype: &str, body: &[u8]) -> Vec<u8> {
          Cache-Control: no-store\r\n\
          Referrer-Policy: no-referrer\r\n\
          X-Content-Type-Options: nosniff\r\n\
+         {extra_headers}\
          Connection: close\r\n\r\n",
         body.len()
     )
@@ -638,46 +751,99 @@ fn response(code: u16, ctype: &str, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The response to the request starting with `head`, from someone who must
-/// know `token`.
+/// The page shown to a phone whose code is used up or expired.
+const NOT_PAIRED: &str = "<!doctype html><meta charset=utf-8>\
+<meta name=viewport content=\"width=device-width,initial-scale=1\">\
+<title>octo</title><p>This code has expired or was already used. \
+Scan the QR code in octo again.";
+
+/// The response to the request starting with `head`. Everything but the page
+/// itself needs a paired device's cookie.
+#[allow(clippy::too_many_arguments)]
 fn answer(
     engine: &Engine,
     head: &[u8],
     body: &[u8],
-    token: &str,
+    devices: &Mutex<Devices>,
+    status: &watch::Sender<WebStatus>,
+    port: u16,
     reply_on: bool,
     now_ms: u64,
 ) -> Vec<u8> {
-    let req = match parse_head(head) {
+    let req = match parse_head(head, port) {
         Ok(req) => req,
         Err(reject) => return refusal(reject.code()),
     };
-    if !req.token.is_some_and(|given| token_ok(&given, token)) {
-        return refusal(403);
-    }
     match req.route {
-        Route::Page => response(200, "text/html; charset=utf-8", PAGE.as_bytes()),
+        Route::Page => return response(200, "text/html; charset=utf-8", "", PAGE.as_bytes()),
+        Route::Pair => return pair(devices, status, &req, port, now_ms),
+        _ => {}
+    }
+    let paired = req
+        .cookie
+        .as_deref()
+        .and_then(|cookie| lock(devices).check(cookie, now_ms));
+    let Some(device_reply) = paired else {
+        return refusal(403);
+    };
+    match req.route {
+        Route::Page | Route::Pair => refusal(404),
         Route::Status => {
-            let body = status_json(engine, reply_on, now_ms).to_string();
-            response(200, "application/json", body.as_bytes())
+            let body = status_json(engine, reply_on && device_reply, now_ms).to_string();
+            response(200, "application/json", "", body.as_bytes())
         }
         Route::Tail(pane) => match tail_text(engine, pane, TAIL_LINES) {
-            Some(text) => response(200, "text/plain; charset=utf-8", text.as_bytes()),
+            Some(text) => response(200, "text/plain; charset=utf-8", "", text.as_bytes()),
             None => refusal(404),
         },
         Route::Reply(_) if !reply_on => refusal(404),
-        Route::Reply(_) if !req.reply_header => refusal(403),
+        Route::Reply(_) if !device_reply || !req.reply_header => refusal(403),
         Route::Reply(pane) => reply_to(engine, pane, body),
+    }
+}
+
+/// Trades a pairing code for a cookie, or says to scan again.
+fn pair(
+    devices: &Mutex<Devices>,
+    status: &watch::Sender<WebStatus>,
+    req: &Req,
+    port: u16,
+    now_ms: u64,
+) -> Vec<u8> {
+    let not_paired = || response(403, "text/html; charset=utf-8", "", NOT_PAIRED.as_bytes());
+    let Some(code) = req.code.as_deref() else {
+        return not_paired();
+    };
+    let mut devices = lock(devices);
+    match devices.redeem(code, &req.user_agent, now_ms) {
+        Ok(Some(token)) => {
+            let listed = devices.listed();
+            status.send_modify(|status| {
+                status.pair = None;
+                status.devices = listed;
+            });
+            let cookie = format!(
+                "Location: /\r\nSet-Cookie: octo_{port}={token}; Path=/; HttpOnly; \
+                 SameSite=Strict; Max-Age=2592000\r\n"
+            );
+            response(303, "text/plain", &cookie, b"")
+        }
+        Ok(None) => not_paired(),
+        Err(e) => {
+            tracing::warn!("cannot pair a device: {e}");
+            not_paired()
+        }
     }
 }
 
 /// A response that carries only its status code.
 fn refusal(code: u16) -> Vec<u8> {
-    response(code, "text/plain", b"")
+    response(code, "text/plain", "", b"")
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     use octo_core::EngineConfig;
@@ -771,31 +937,58 @@ mod tests {
     }
 
     fn req(line: &str) -> Result<Req, Reject> {
-        parse_head(format!("{line}\r\nHost: x\r\n\r\n").as_bytes())
+        parse_head(format!("{line}\r\nHost: x\r\n\r\n").as_bytes(), 7878)
     }
 
     #[test]
     fn parses_the_three_routes() {
         let page = req("GET /?t=abc HTTP/1.1").unwrap();
         assert_eq!(page.route, Route::Page);
-        assert_eq!(page.token.as_deref(), Some("abc"));
-        let status = req("GET /api/status?x=1&t=abc HTTP/1.0").unwrap();
+        assert_eq!(page.code, None);
+        let status = req("GET /api/status?x=1 HTTP/1.0").unwrap();
         assert_eq!(status.route, Route::Status);
-        assert_eq!(status.token.as_deref(), Some("abc"));
         let tail = req("GET /api/panes/7/tail HTTP/1.1").unwrap();
         assert_eq!(tail.route, Route::Tail(PaneId(7)));
-        assert_eq!(tail.token, None);
+        assert_eq!(tail.cookie, None);
+    }
+
+    #[test]
+    fn parses_pair_cookie_and_user_agent() {
+        let pair = req("GET /pair?x=1&c=abc HTTP/1.1").unwrap();
+        assert_eq!(pair.route, Route::Pair);
+        assert_eq!(pair.code.as_deref(), Some("abc"));
+        assert_eq!(req("GET /pair HTTP/1.1").unwrap().code, None);
+
+        let with = |headers: &str, port| {
+            let head = format!("GET /api/status HTTP/1.1\r\n{headers}\r\n");
+            parse_head(head.as_bytes(), port).unwrap()
+        };
+        let got = with(
+            "Cookie: a=1; octo_7878=tok; octo_9=other\r\nUser-Agent: Foo/1\r\n",
+            7878,
+        );
+        assert_eq!(got.cookie.as_deref(), Some("tok"));
+        assert_eq!(got.user_agent, "Foo/1");
+        // Another session's cookie, or a longer name, is not ours.
+        assert_eq!(with("cookie: octo_9=other\r\n", 7878).cookie, None);
+        assert_eq!(with("Cookie: octo_78789=x\r\n", 7878).cookie, None);
+        assert_eq!(
+            with("cookie: octo_9=other\r\n", 9).cookie.as_deref(),
+            Some("other")
+        );
+        let long = format!("User-Agent: {}\r\n", "x".repeat(500));
+        assert_eq!(with(&long, 1).user_agent.len(), 200);
+        assert_eq!(with("", 1).user_agent, "");
     }
 
     #[test]
     fn parses_the_reply_request() {
         let post = |headers: &str| {
-            let head = format!("POST /api/panes/7/reply?t=abc HTTP/1.1\r\n{headers}\r\n");
-            parse_head(head.as_bytes())
+            let head = format!("POST /api/panes/7/reply HTTP/1.1\r\n{headers}\r\n");
+            parse_head(head.as_bytes(), 7878)
         };
         let full = post("Content-Length: 12\r\nX-Octo-Reply: 1\r\n").unwrap();
         assert_eq!(full.route, Route::Reply(PaneId(7)));
-        assert_eq!(full.token.as_deref(), Some("abc"));
         assert_eq!((full.body_len, full.reply_header), (12, true));
         let bare = post("content-length:4096\r\n").unwrap();
         assert_eq!((bare.body_len, bare.reply_header), (MAX_BODY, false));
@@ -814,8 +1007,8 @@ mod tests {
         assert_eq!(req("GET /api/panes/x/tail HTTP/1.1"), Err(Reject::NotFound));
         assert_eq!(req("GET / SPDY/3"), Err(Reject::BadRequest));
         assert_eq!(req("GET /"), Err(Reject::BadRequest));
-        assert_eq!(parse_head(b"GET / HTTP/1.1"), Err(Reject::BadRequest));
-        assert_eq!(parse_head(b"\xff\xfe\n"), Err(Reject::BadRequest));
+        assert_eq!(parse_head(b"GET / HTTP/1.1", 1), Err(Reject::BadRequest));
+        assert_eq!(parse_head(b"\xff\xfe\n", 1), Err(Reject::BadRequest));
     }
 
     #[test]
@@ -829,12 +1022,16 @@ mod tests {
 
     #[test]
     fn responses_are_not_cached_and_close() {
-        let text = String::from_utf8(response(403, "text/plain", b"no")).unwrap();
+        let text = String::from_utf8(response(403, "text/plain", "", b"no")).unwrap();
         assert!(text.starts_with("HTTP/1.1 403 Forbidden\r\n"));
         assert!(text.contains("Content-Length: 2\r\n"));
         assert!(text.contains("Cache-Control: no-store\r\n"));
         assert!(text.contains("Connection: close\r\n"));
         assert!(text.ends_with("\r\n\r\nno"));
+        let see = response(303, "text/plain", "Location: /\r\n", b"");
+        let see = String::from_utf8(see).unwrap();
+        assert!(see.starts_with("HTTP/1.1 303 See Other\r\n"));
+        assert!(see.contains("\r\nLocation: /\r\nConnection: close\r\n"));
     }
 
     fn control(dir: &Path, port: u16) -> WebControl {
@@ -844,16 +1041,28 @@ mod tests {
             port,
             reply: false,
             allow_lan_reply: false,
-            token_path: dir.join("state/web-token"),
+            devices_path: dir.join("state/web-devices"),
         };
         WebControl::new(Some(config), Engine::new(EngineConfig::default()))
     }
 
-    /// The `host:port` and the token of an advertised URL.
-    fn split_url(url: &str) -> (&str, &str) {
+    /// The `host:port` of an advertised URL.
+    fn address_of(url: &str) -> &str {
         url.strip_prefix("http://")
-            .and_then(|rest| rest.split_once("/?t="))
+            .and_then(|rest| rest.strip_suffix('/'))
             .unwrap()
+    }
+
+    /// Pairs a device through the socket; its cookie value.
+    async fn pair_over_http(web: &WebControl, address: &str, reply: bool) -> String {
+        let devices = web.devices.as_ref().unwrap();
+        let code = lock(devices).new_code(reply, now_ms()).unwrap();
+        let request = format!("GET /pair?c={code} HTTP/1.1\r\nHost: x\r\n\r\n");
+        let out = exchange(address, request.as_bytes()).await;
+        assert!(out.starts_with("HTTP/1.1 303"), "{out}");
+        let port = address.rsplit(':').next().unwrap();
+        let cookie = out.split(&format!("octo_{port}=")).nth(1).unwrap();
+        cookie.split(';').next().unwrap().to_owned()
     }
 
     async fn exchange(address: &str, request: &[u8]) -> String {
@@ -884,9 +1093,14 @@ mod tests {
         assert_eq!(*web.subscribe().borrow(), status);
         assert_eq!(web.set(true).await, status);
 
-        let (address, token) = split_url(status.url.as_deref().unwrap());
+        let address = address_of(status.url.as_deref().unwrap());
         assert!(!address.ends_with(":0"));
-        let request = format!("GET /api/status?t={token} HTTP/1.1\r\nHost: x\r\n\r\n");
+        let port = address.rsplit(':').next().unwrap();
+        let request = b"GET /api/status HTTP/1.1\r\nHost: x\r\n\r\n";
+        let reply = exchange(address, request).await;
+        assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+        let token = pair_over_http(&web, address, false).await;
+        let request = format!("GET /api/status HTTP/1.1\r\nCookie: octo_{port}={token}\r\n\r\n");
         let reply = exchange(address, request.as_bytes()).await;
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
 
@@ -895,11 +1109,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pairs_and_revokes_through_the_control() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut web = control(dir.path(), 0);
+        // Off: nothing to pair with, and nothing changes.
+        let off = web.apply(WebOp::Pair(true)).await;
+        assert_eq!(off, WebStatus::default());
+        assert_eq!(web.apply(WebOp::Revoke(None)).await, off);
+
+        let on = web.apply(WebOp::Set(true)).await;
+        assert!(on.pair.is_none() && on.devices.is_empty());
+        let address = address_of(on.url.as_deref().unwrap()).to_owned();
+
+        let status = web.apply(WebOp::Pair(true)).await;
+        let pair = status.pair.clone().unwrap();
+        assert!(
+            pair.url.starts_with(&format!("http://{address}/pair?c=")),
+            "{}",
+            pair.url
+        );
+        assert!(pair.reply);
+        assert!(pair.expires_ms > now_ms());
+        assert_eq!(*web.subscribe().borrow(), status);
+
+        // A new code replaces the old one; cancelling drops it.
+        let second = web.apply(WebOp::Pair(false)).await.pair.unwrap();
+        assert_ne!(second.url, pair.url);
+        assert!(!second.reply);
+        assert_eq!(web.apply(WebOp::CancelPair).await.pair, None);
+
+        // Redeeming over HTTP is what lists a device.
+        let token = pair_over_http(&web, &address, true).await;
+        assert_eq!(token.len(), 32);
+        let listed = web.subscribe().borrow().devices.clone();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].reply);
+        pair_over_http(&web, &address, false).await;
+        let two = web.subscribe().borrow().devices.clone();
+        assert_eq!(two.len(), 2);
+
+        let one = web.apply(WebOp::Revoke(Some(two[0].id.clone()))).await;
+        assert_eq!(one.devices, vec![two[1].clone()]);
+        let port = address.rsplit(':').next().unwrap();
+        let request = format!("GET /api/status HTTP/1.1\r\nCookie: octo_{port}={token}\r\n\r\n");
+        let reply = exchange(&address, request.as_bytes()).await;
+        assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+        assert!(web.apply(WebOp::Revoke(None)).await.devices.is_empty());
+
+        // Turning the page off forgets the code and the address.
+        web.apply(WebOp::Pair(false)).await;
+        assert_eq!(web.apply(WebOp::Set(false)).await, WebStatus::default());
+        assert_eq!(web.apply(WebOp::Pair(false)).await, WebStatus::default());
+    }
+
+    #[tokio::test]
     async fn refuses_an_endless_head() {
         let dir = tempfile::tempdir().unwrap();
         let mut web = control(dir.path(), 0);
         let status = web.set(true).await;
-        let (address, _) = split_url(status.url.as_deref().unwrap());
+        let address = address_of(status.url.as_deref().unwrap());
         let reply = exchange(address, &[b'a'; MAX_HEAD + 1]).await;
         assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
     }
@@ -909,9 +1177,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut web = control(dir.path(), 0);
         let status = web.set(true).await;
-        let (address, token) = split_url(status.url.as_deref().unwrap());
-        let head =
-            format!("POST /api/panes/1/reply?t={token} HTTP/1.1\r\nContent-Length: 4\r\n\r\n");
+        let address = address_of(status.url.as_deref().unwrap());
+        let port = address.rsplit(':').next().unwrap();
+        let token = pair_over_http(&web, address, true).await;
+        let head = format!(
+            "POST /api/panes/1/reply HTTP/1.1\r\nCookie: octo_{port}={token}\r\n\
+             X-Octo-Reply: 1\r\nContent-Length: 4\r\n\r\n"
+        );
         let mut stream = TcpStream::connect(address).await.unwrap();
         stream.write_all(head.as_bytes()).await.unwrap();
         let mut reply = [0; 1];
@@ -943,7 +1215,7 @@ mod tests {
             port: 0,
             reply: true,
             allow_lan_reply: false,
-            token_path: dir.path().join("state/web-token"),
+            devices_path: dir.path().join("state/web-devices"),
         };
         let mut web = WebControl::new(Some(config), Engine::new(EngineConfig::default()));
         let status = web.set(true).await;
@@ -952,39 +1224,148 @@ mod tests {
         assert!(status.error.unwrap().contains("allow_lan_reply"));
     }
 
-    #[test]
-    fn the_token_is_kept_and_private() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state/web-token");
-        let token = load_or_create_token(&path).unwrap();
-        assert_eq!(token.len(), 32);
-        assert_eq!(load_or_create_token(&path).unwrap(), token);
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+    /// A device store and status, and a way to ask `answer` things.
+    struct Rig {
+        _dir: tempfile::TempDir,
+        engine: Engine,
+        devices: Mutex<Devices>,
+        status: watch::Sender<WebStatus>,
+    }
 
-        std::fs::write(&path, "guessable").unwrap();
-        assert_ne!(load_or_create_token(&path).unwrap(), "guessable");
+    impl Rig {
+        fn new() -> Rig {
+            let dir = tempfile::tempdir().unwrap();
+            let devices = Devices::load(&dir.path().join("web-devices"), now_ms()).unwrap();
+            Rig {
+                _dir: dir,
+                engine: Engine::new(EngineConfig::default()),
+                devices: Mutex::new(devices),
+                status: watch::channel(WebStatus::default()).0,
+            }
+        }
+
+        fn ask(&self, head: &str, body: &[u8], reply_on: bool) -> String {
+            let out = answer(
+                &self.engine,
+                head.as_bytes(),
+                body,
+                &self.devices,
+                &self.status,
+                7878,
+                reply_on,
+                now_ms(),
+            );
+            String::from_utf8(out).unwrap()
+        }
+
+        fn get(&self, path: &str, headers: &str) -> String {
+            self.ask(&format!("GET {path} HTTP/1.1\r\n{headers}\r\n"), b"", false)
+        }
+
+        /// Mints a code and redeems it; the device's cookie value.
+        fn pair(&self, reply: bool) -> String {
+            let code = lock(&self.devices).new_code(reply, now_ms()).unwrap();
+            let out = self.get(
+                &format!("/pair?c={code}"),
+                "User-Agent: Mozilla/5.0 (Linux; Android 14) Chrome/126\r\n",
+            );
+            let cookie = out.split("octo_7878=").nth(1).expect(&out);
+            cookie.split(';').next().unwrap().to_owned()
+        }
     }
 
     #[test]
-    fn serves_the_page_only_with_the_token() {
-        let engine = Engine::new(EngineConfig::default());
-        let get = |line: &str| {
-            let head = format!("{line}\r\n\r\n");
-            String::from_utf8(answer(&engine, head.as_bytes(), b"", "secret", false, 0)).unwrap()
-        };
-        let page = get("GET /?t=secret HTTP/1.1");
+    fn pairs_once_then_serves_by_cookie() {
+        let rig = Rig::new();
+        // The page is public; nothing else is.
+        let page = rig.get("/", "");
         assert!(page.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(page.contains("Content-Type: text/html"));
         assert!(page.ends_with(PAGE));
-        assert!(get("GET / HTTP/1.1").starts_with("HTTP/1.1 403"));
-        assert!(get("GET /?t=guess HTTP/1.1").starts_with("HTTP/1.1 403"));
-        assert!(get("GET /api/panes/9/tail?t=secret HTTP/1.1").starts_with("HTTP/1.1 404"));
+        assert!(rig.get("/api/status", "").starts_with("HTTP/1.1 403"));
+        assert!(
+            rig.get("/api/status?t=guess", "")
+                .starts_with("HTTP/1.1 403")
+        );
+        let guess = "Cookie: octo_7878=guess\r\n";
+        assert!(rig.get("/api/status", guess).starts_with("HTTP/1.1 403"));
+
+        let code = lock(&rig.devices).new_code(false, now_ms()).unwrap();
+        rig.status.send_modify(|s| {
+            s.pair = Some(octo_protocol::WebPairCode {
+                url: String::new(),
+                alt_url: None,
+                reply: false,
+                expires_ms: 0,
+            })
+        });
+        let ua = "User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 17_5) Safari/604.1\r\n";
+        let paired = rig.get(&format!("/pair?c={code}"), ua);
+        assert!(paired.starts_with("HTTP/1.1 303 See Other\r\n"), "{paired}");
+        assert!(paired.contains("\r\nLocation: /\r\n"), "{paired}");
+        assert!(
+            paired.contains("; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000\r\n"),
+            "{paired}"
+        );
+        let token = paired.split("octo_7878=").nth(1).unwrap();
+        let token = token.split(';').next().unwrap();
+        assert_eq!(token.len(), 32);
+        let seen = rig.status.borrow().clone();
+        assert_eq!(seen.pair, None);
+        assert_eq!(seen.devices.len(), 1);
+        assert_eq!(seen.devices[0].name, "iPhone · Safari");
+
+        // The code is spent.
+        let again = rig.get(&format!("/pair?c={code}"), ua);
+        assert!(again.starts_with("HTTP/1.1 403"), "{again}");
+        assert!(again.contains("Scan the QR code"), "{again}");
+        assert!(rig.get("/pair", "").starts_with("HTTP/1.1 403"));
+
+        let cookie = format!("Cookie: octo_7878={token}\r\n");
+        let status = rig.get("/api/status", &cookie);
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        assert!(status.contains("\"reply\":false"), "{status}");
+        assert!(
+            rig.get("/api/panes/9/tail", &cookie)
+                .starts_with("HTTP/1.1 404")
+        );
+        // A cookie of another session's port is no use here.
+        let other = format!("Cookie: octo_9={token}\r\n");
+        assert!(rig.get("/api/status", &other).starts_with("HTTP/1.1 403"));
+    }
+
+    #[test]
+    fn read_only_devices_cannot_reply() {
+        let rig = Rig::new();
+        let read = rig.pair(false);
+        let write = rig.pair(true);
+        let status = |token: &str, on| {
+            let head = format!("GET /api/status HTTP/1.1\r\nCookie: octo_7878={token}\r\n\r\n");
+            rig.ask(&head, b"", on)
+        };
+        assert!(status(&read, true).contains("\"reply\":false"));
+        assert!(status(&write, true).contains("\"reply\":true"));
+        assert!(status(&write, false).contains("\"reply\":false"));
+
+        let reply = |token: &str, on| {
+            let head = format!(
+                "POST /api/panes/1/reply HTTP/1.1\r\nCookie: octo_7878={token}\r\n\
+                 X-Octo-Reply: 1\r\nContent-Length: 2\r\n\r\n"
+            );
+            rig.ask(&head, b"{}", on)
+        };
+        assert!(reply(&read, true).starts_with("HTTP/1.1 403"));
+        assert!(reply(&write, false).starts_with("HTTP/1.1 404"));
+        // Past the permission checks, the body is what is refused.
+        assert!(reply(&write, true).starts_with("HTTP/1.1 400"));
+        assert!(reply("nope", true).starts_with("HTTP/1.1 403"));
     }
 
     #[tokio::test]
     async fn the_reply_route_checks_before_it_types() {
-        let engine = Engine::new(EngineConfig::default());
+        let rig = Rig::new();
+        let token = rig.pair(true);
+        let engine = &rig.engine;
         let id = engine
             .spawn(SpawnRequest {
                 command: vec!["sh".into(), "-c".into(), "sleep 30".into()],
@@ -994,12 +1375,12 @@ mod tests {
         let since = engine.panes()[0].state_since;
         let send = |pane: PaneId, on: bool, header: &str, body: &str| {
             let head = format!(
-                "POST /api/panes/{pane}/reply?t=secret HTTP/1.1\r\n\
+                "POST /api/panes/{pane}/reply HTTP/1.1\r\n\
+                 Cookie: octo_7878={token}\r\n\
                  Content-Length: {}\r\n{header}\r\n",
                 body.len()
             );
-            let out = answer(&engine, head.as_bytes(), body.as_bytes(), "secret", on, 0);
-            String::from_utf8(out).unwrap()
+            rig.ask(&head, body.as_bytes(), on)
         };
         let ok = "X-Octo-Reply: 1\r\n";
         let text = format!(r#"{{"since":{since},"text":"hi"}}"#);
@@ -1026,6 +1407,13 @@ mod tests {
         assert_eq!(code(send(id, true, ok, &key)), "422");
         assert_eq!(code(send(id, true, ok, &text)), "204");
         engine.shutdown();
+    }
+
+    #[test]
+    fn page_sends_no_token() {
+        assert!(!PAGE.contains("?t="), "the page still builds a token query");
+        assert!(!PAGE.contains("token"), "the page still mentions a token");
+        assert!(PAGE.contains("isn't paired"));
     }
 
     #[test]

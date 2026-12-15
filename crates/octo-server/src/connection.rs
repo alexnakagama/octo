@@ -15,7 +15,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::wait::{Outcome, Waiter};
-use crate::web::WebHandle;
+use crate::web::{WebHandle, WebOp};
 
 pub(crate) async fn serve(
     engine: Engine,
@@ -58,12 +58,21 @@ pub(crate) async fn serve(
                         until,
                         change,
                     } => wait(&engine, pane, until, change).await,
-                    ClientMsg::SetWeb { enabled } => match web.set(enabled).await {
-                        Some(status) => ServerMsg::Web(status),
-                        None => ServerMsg::Error {
-                            message: "server shutting down".to_owned(),
-                        },
-                    },
+                    msg @ (ClientMsg::SetWeb { .. }
+                    | ClientMsg::WebPair { .. }
+                    | ClientMsg::WebCancelPair
+                    | ClientMsg::WebRevoke { .. }) => {
+                        // Always some: the pattern above is the same set.
+                        let Some(op) = WebOp::from_msg(&msg) else {
+                            continue;
+                        };
+                        match web.request(op).await {
+                            Some(status) => ServerMsg::Web(status),
+                            None => ServerMsg::Error {
+                                message: "server shutting down".to_owned(),
+                            },
+                        }
+                    }
                     msg if waits_on_network(&msg) => {
                         let (tx, rx) = oneshot::channel();
                         let started = off_connection(&engine, msg, |reply| {
@@ -230,7 +239,11 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
         ClientMsg::CloseWorkspace { workspace } => {
             engine.close_workspace(workspace).map_err(|e| e.to_string())
         }
-        ClientMsg::SetWeb { .. } => Err(OFF_CONNECTION.to_owned()),
+        // Answered by the daemon's main loop, not here.
+        ClientMsg::SetWeb { .. }
+        | ClientMsg::WebPair { .. }
+        | ClientMsg::WebCancelPair
+        | ClientMsg::WebRevoke { .. } => Err(OFF_CONNECTION.to_owned()),
         ClientMsg::Shutdown => {
             shutdown.notify_one();
             Ok(())
@@ -395,9 +408,14 @@ impl Attached {
                 msg = requests.recv() => {
                     let Some(msg) = msg else { return Ok(()) };
                     let reply = match msg {
-                        ClientMsg::SetWeb { enabled } => {
+                        msg @ (ClientMsg::SetWeb { .. }
+                        | ClientMsg::WebPair { .. }
+                        | ClientMsg::WebCancelPair
+                        | ClientMsg::WebRevoke { .. }) => {
+                            // Always some: the pattern above is the same set.
+                            let Some(op) = WebOp::from_msg(&msg) else { continue };
                             // Sent even when nothing changed, as the answer.
-                            if self.web.set(enabled).await.is_some() {
+                            if self.web.request(op).await.is_some() {
                                 self.send_web().await?;
                             }
                             ServerMsg::Ok

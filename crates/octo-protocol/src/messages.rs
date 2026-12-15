@@ -587,19 +587,60 @@ pub enum ClientMsg {
     SetWeb {
         enabled: bool,
     },
+    /// Mint a pairing code for a new phone; the reply is [`ServerMsg::Web`].
+    /// `reply` says whether the paired device may answer panes.
+    WebPair {
+        reply: bool,
+    },
+    /// Drop the pending pairing code; the reply is [`ServerMsg::Web`].
+    WebCancelPair,
+    /// Revoke one paired device, or every device when `id` is `None`; the
+    /// reply is [`ServerMsg::Web`].
+    WebRevoke {
+        id: Option<String>,
+    },
 }
 
 /// Whether the daemon is serving the phone view, and where.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebStatus {
     pub enabled: bool,
-    /// The address to open, token included, while it is being served.
+    /// The base address of the page (no credential), while it is being served.
     pub url: Option<String>,
     /// Another address that also works, such as the LAN one when `url` is the
     /// Tailscale one.
     pub alt_url: Option<String>,
     /// Why the page could not be served.
     pub error: Option<String>,
+    /// The pairing code waiting to be scanned, if any.
+    pub pair: Option<WebPairCode>,
+    /// The devices paired so far.
+    pub devices: Vec<WebDevice>,
+    /// Whether the `[web] reply` switch is on.
+    pub reply: bool,
+}
+
+/// A pairing code that has been minted and not yet used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebPairCode {
+    /// The full pairing address, code included.
+    pub url: String,
+    /// The same on the other network, when there are two.
+    pub alt_url: Option<String>,
+    /// Whether the device that redeems it may reply.
+    pub reply: bool,
+    /// When it stops working, in Unix epoch milliseconds.
+    pub expires_ms: u64,
+}
+
+/// A phone that has paired.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebDevice {
+    pub id: String,
+    pub name: String,
+    pub created_ms: u64,
+    pub last_seen_ms: u64,
+    pub reply: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

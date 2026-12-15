@@ -1,3 +1,4 @@
+Status: done 2026-12-15
 # Device pairing for the phone view
 **Goal:** Replace the single permanent URL token with paired devices: a short-lived single-use code in the QR code, a per-device cookie, a device list with read/reply permission, and revoke-one/revoke-all in the TUI.   **ADR:** amends `docs/decisions/0051-phone-view.md`, `0052-phone-reply.md`; new ADR 0055 at the end
 

@@ -44,7 +44,7 @@ async fn start(notifier: Notifier, web: Option<bool>) -> (tempfile::TempDir, Pat
             port: 0,
             reply,
             allow_lan_reply: false,
-            token_path: dir.path().join("web-token"),
+            devices_path: dir.path().join("web-devices"),
         }),
     };
     tokio::spawn(run(config));
@@ -1136,8 +1136,13 @@ async fn refused(address: &str) {
 
 /// Sends one HTTP request line and returns the whole response.
 async fn http(address: &str, line: &str) -> String {
+    http_with(address, line, "").await
+}
+
+/// Like [`http`], with `headers` (each ending in `\r\n`) after `Host`.
+async fn http_with(address: &str, line: &str, headers: &str) -> String {
     let mut stream = TcpStream::connect(address).await.unwrap();
-    let request = format!("{line}\r\nHost: x\r\n\r\n");
+    let request = format!("{line}\r\nHost: x\r\n{headers}\r\n");
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut reply = String::new();
     stream.read_to_string(&mut reply).await.unwrap();
@@ -1145,7 +1150,7 @@ async fn http(address: &str, line: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn web_view_is_served_to_the_token_holder_until_turned_off() {
+async fn web_view_is_served_to_paired_devices_until_turned_off() {
     let (_dir, socket) = start(Notifier::Off, Some(false)).await;
     let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
     recv_until(
@@ -1171,23 +1176,54 @@ async fn web_view_is_served_to_the_token_holder_until_turned_off() {
     )
     .await;
     let url = status.url.unwrap();
-    let (address, token) = url
+    let address = url
         .strip_prefix("http://")
-        .and_then(|rest| rest.split_once("/?t="))
+        .and_then(|rest| rest.strip_suffix('/'))
         .unwrap();
+    assert!(
+        !url.contains('?'),
+        "the address carries a credential: {url}"
+    );
 
+    // Nobody is paired yet, so nothing but the page is served.
     let denied = http(address, "GET /api/status HTTP/1.1").await;
     assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
-    let listed = http(address, &format!("GET /api/status?t={token} HTTP/1.1")).await;
+    let page = http(address, "GET / HTTP/1.1").await;
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+
+    let cookie = pair(&mut ctl, address, false).await;
+    let listed = http_with(address, "GET /api/status HTTP/1.1", &cookie).await;
     assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
     let (_, body) = listed.split_once("\r\n\r\n").unwrap();
     let json: serde_json::Value = serde_json::from_str(body).unwrap();
     assert_eq!(json["panes"][0]["id"], pane.0);
-    let line = format!("GET /api/panes/{pane}/tail?t={token} HTTP/1.1");
-    let tail = http(address, &line).await;
+    assert_eq!(json["reply"], false);
+    let line = format!("GET /api/panes/{pane}/tail HTTP/1.1");
+    let tail = http_with(address, &line, &cookie).await;
     assert!(tail.contains("web-42"), "{tail}");
-    let posted = http(address, &format!("POST /?t={token} HTTP/1.1")).await;
+    let posted = http_with(address, "POST / HTTP/1.1", &cookie).await;
     assert!(posted.starts_with("HTTP/1.1 405"), "{posted}");
+    // The query string is no credential any more.
+    let old = http(address, "GET /api/status?t=anything HTTP/1.1").await;
+    assert!(old.starts_with("HTTP/1.1 403"), "{old}");
+
+    // The attached client sees the device, and revoking it ends its access.
+    let seen = recv_until(
+        &mut attach,
+        |m| matches!(m, ServerMsg::Web(s) if s.devices.len() == 1 && s.pair.is_none()),
+    )
+    .await;
+    let Some(ServerMsg::Web(seen)) = seen.last() else {
+        panic!("not a web status");
+    };
+    assert!(!seen.devices[0].reply);
+    let revoke = ClientMsg::WebRevoke { id: None };
+    let ServerMsg::Web(after) = ctl.request(&revoke).await.unwrap() else {
+        panic!("no web status");
+    };
+    assert!(after.devices.is_empty(), "{after:?}");
+    let revoked = http_with(address, "GET /api/status HTTP/1.1", &cookie).await;
+    assert!(revoked.starts_with("HTTP/1.1 403"), "{revoked}");
 
     // Asked by the attached client itself, which is answered too.
     attach
@@ -1202,23 +1238,54 @@ async fn web_view_is_served_to_the_token_holder_until_turned_off() {
     refused(address).await;
 }
 
-/// Turns the phone view on and returns its address and token.
+/// Pairs a device with the phone view at `address` the way a phone does, by
+/// asking for a code and opening its address. The result is the `Cookie`
+/// header line the device then sends.
+async fn pair(ctl: &mut Connection, address: &str, reply: bool) -> String {
+    let ServerMsg::Web(status) = ctl.request(&ClientMsg::WebPair { reply }).await.unwrap() else {
+        panic!("no web status");
+    };
+    let code = status.pair.unwrap();
+    assert_eq!(code.reply, reply);
+    let path = code
+        .url
+        .strip_prefix(&format!("http://{address}"))
+        .unwrap_or_else(|| panic!("{}", code.url));
+    assert!(path.starts_with("/pair?c="), "{path}");
+    let paired = http(address, &format!("GET {path} HTTP/1.1")).await;
+    assert!(paired.starts_with("HTTP/1.1 303"), "{paired}");
+    let (name, rest) = paired
+        .split("Set-Cookie: ")
+        .nth(1)
+        .and_then(|rest| rest.split_once(';'))
+        .unwrap();
+    // A code works once.
+    let again = http(address, &format!("GET {path} HTTP/1.1")).await;
+    assert!(again.starts_with("HTTP/1.1 403"), "{again}");
+    assert!(rest.contains("HttpOnly"), "{rest}");
+    format!("Cookie: {name}\r\n")
+}
+
+/// Turns the phone view on and pairs a device that may reply; the address and
+/// the device's `Cookie` header line.
 async fn web_on(ctl: &mut Connection) -> (String, String) {
     let on = ClientMsg::SetWeb { enabled: true };
     let ServerMsg::Web(status) = ctl.request(&on).await.unwrap() else {
         panic!("no web status");
     };
     let url = status.url.unwrap();
-    let (address, token) = url
+    let address = url
         .strip_prefix("http://")
-        .and_then(|rest| rest.split_once("/?t="))
-        .unwrap();
-    (address.to_owned(), token.to_owned())
+        .and_then(|rest| rest.strip_suffix('/'))
+        .unwrap()
+        .to_owned();
+    let cookie = pair(ctl, &address, true).await;
+    (address, cookie)
 }
 
 /// Posts an answer for `pane` and returns the whole response.
 async fn post_reply(
-    (address, token): &(String, String),
+    (address, cookie): &(String, String),
     pane: PaneId,
     with_header: bool,
     body: &serde_json::Value,
@@ -1230,7 +1297,7 @@ async fn post_reply(
         ""
     };
     let request = format!(
-        "POST /api/panes/{pane}/reply?t={token} HTTP/1.1\r\nHost: x\r\n\
+        "POST /api/panes/{pane}/reply HTTP/1.1\r\nHost: x\r\n{cookie}\
          Content-Length: {}\r\n{header}\r\n{body}",
         body.len()
     );
@@ -1242,8 +1309,8 @@ async fn post_reply(
 }
 
 /// When the pane's state last changed, as the page is told.
-async fn shown_since((address, token): &(String, String), pane: PaneId) -> u64 {
-    let listed = http(address, &format!("GET /api/status?t={token} HTTP/1.1")).await;
+async fn shown_since((address, cookie): &(String, String), pane: PaneId) -> u64 {
+    let listed = http_with(address, "GET /api/status HTTP/1.1", cookie).await;
     let (_, body) = listed.split_once("\r\n\r\n").unwrap();
     let json: serde_json::Value = serde_json::from_str(body).unwrap();
     json["panes"]

@@ -30,10 +30,10 @@ pub fn log_path(session: &str) -> PathBuf {
     runtime_dir().join(format!("{session}.log"))
 }
 
-/// Secret that a session's phone view asks for, kept beside its saved panes so
-/// a phone's bookmark survives daemon restarts.
-pub fn web_token_path(session: &str) -> PathBuf {
-    state_path(session).with_file_name(format!("{session}.web-token"))
+/// Paired phones of a session's phone view, kept beside its saved panes so
+/// they survive daemon restarts.
+pub fn web_devices_path(session: &str) -> PathBuf {
+    state_path(session).with_file_name(format!("{session}.web-devices"))
 }
 
 /// File listing a session's panes, so they survive a daemon restart:

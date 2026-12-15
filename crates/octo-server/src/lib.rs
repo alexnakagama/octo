@@ -176,7 +176,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
                 Err(e) => tracing::warn!("accept failed: {e}"),
             },
             Some(request) = web_wanted.recv() => {
-                let status = web.set(request.enabled).await;
+                let status = web.apply(request.op).await;
                 // Fails only if the connection is gone.
                 let _ = request.reply.send(status);
             }

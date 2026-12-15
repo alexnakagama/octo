@@ -555,6 +555,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     if app.mode == Mode::PhoneView {
         draw_phone_view(f, app);
     }
+    if let Mode::PhoneDevices { selected } = app.mode {
+        draw_phone_devices(f, app, selected);
+    }
     if let Some((what, title)) = rename_target(app)
         && !renames_in_place(app, f.area(), what)
     {
@@ -652,6 +655,7 @@ fn fades_background(app: &App, screen: Rect) -> bool {
         | Mode::Navigator { .. }
         | Mode::PrPreview
         | Mode::PhoneView
+        | Mode::PhoneDevices { .. }
         | Mode::Help { .. }
         | Mode::Palette { .. } => true,
         _ => false,
@@ -2094,16 +2098,41 @@ fn draw_phone_view(f: &mut Frame, app: &App) {
                     .map(|l| Line::from(l).style(style)),
             );
         }
+        if let Some(pair) = status.pair.as_ref().filter(|_| status.enabled) {
+            let dim = Style::default().fg(theme.muted);
+            let access = if pair.reply { "can reply" } else { "read-only" };
+            let line = if now_ms() >= pair.expires_ms {
+                "code expired, press n".to_string()
+            } else {
+                format!("single use · expires {} · {access}", clock(pair.expires_ms))
+            };
+            text.push(Line::from(line).style(dim));
+        }
+        if status.enabled && !status.reply {
+            let dim = Style::default().fg(theme.muted);
+            text.push(Line::from("replies are off in config").style(dim));
+        }
         text.push(Line::from(hints(
             &theme,
-            &[("t", "toggle"), ("esc", "close")],
+            &[
+                ("t", "toggle"),
+                ("n", "new code"),
+                ("r", "read/reply"),
+                ("d", "devices"),
+                ("esc", "close"),
+            ],
         )));
         text
     };
 
     // The borders, above the status line.
     let above = usize::from(screen.height.saturating_sub(1));
-    let qr = status.url.as_deref().and_then(phone::qr_lines);
+    let qr = status
+        .pair
+        .as_ref()
+        .filter(|p| status.enabled && now_ms() < p.expires_ms)
+        .map(|p| p.url.as_str())
+        .and_then(phone::qr_lines);
     let fit = |text: &[Line]| -> Vec<String> {
         qr.clone()
             .filter(|code| {
@@ -2152,6 +2181,102 @@ fn draw_phone_view(f: &mut Frame, app: &App) {
         .padding(Padding::horizontal(1));
     f.render_widget(Clear, area);
     f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Milliseconds since the Unix epoch.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The time of day (UTC) of `ms` since the epoch, as `HH:MM:SS UTC`.
+fn clock(ms: u64) -> String {
+    let day = ms / 1000 % 86_400;
+    format!("{:02}:{:02}:{:02} UTC", day / 3600, day / 60 % 60, day % 60)
+}
+
+/// How long ago `then` was, in the biggest unit that fits.
+fn ago(now: u64, then: u64) -> String {
+    let secs = now.saturating_sub(then) / 1000;
+    match secs {
+        0..60 => "just now".into(),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86_400 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86_400),
+    }
+}
+
+/// The paired devices, one per row, with the one selected highlighted.
+fn draw_phone_devices(f: &mut Frame, app: &App, selected: usize) {
+    let theme = app.theme();
+    let screen = f.area();
+    let devices = app.web.as_ref().map_or(&[][..], |w| &w.devices[..]);
+    let now = now_ms();
+    let items: Vec<ListItem> = devices
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let access = if d.reply { "reply" } else { "read" };
+            let text = format!(
+                " {} {} {access} {} ",
+                printable(&d.name),
+                printable(&d.id),
+                ago(now, d.last_seen_ms)
+            );
+            let item = ListItem::new(text);
+            if i == selected {
+                item.style(menu_highlight(&theme))
+            } else {
+                item
+            }
+        })
+        .collect();
+    let empty = items.is_empty();
+    let keys = hints(
+        &theme,
+        &[
+            ("j/k", "move"),
+            ("x", "revoke"),
+            ("X", "revoke all"),
+            ("esc", "back"),
+        ],
+    );
+    let rows = if empty { 2 } else { items.len() + 1 };
+    let rows = u16::try_from(rows).unwrap_or(u16::MAX);
+    let columns = screen.width.min(60);
+    let height = (rows + 2).min(screen.height.saturating_sub(1));
+    let area = Rect::new(
+        screen.x + (screen.width - columns) / 2,
+        screen.y + screen.height.saturating_sub(height + 1) / 2,
+        columns,
+        height,
+    );
+    let block = overlay_block(&theme).title(" paired devices ");
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    let (list, foot) = (
+        Rect::new(
+            inner.x,
+            inner.y,
+            inner.width,
+            inner.height.saturating_sub(1),
+        ),
+        Rect::new(
+            inner.x,
+            inner.y + inner.height.saturating_sub(1),
+            inner.width,
+            1,
+        ),
+    );
+    if empty {
+        f.render_widget(Paragraph::new("no paired devices"), list);
+    } else {
+        let mut state = ListState::default().with_selected(Some(selected));
+        f.render_stateful_widget(List::new(items), list, &mut state);
+    }
+    f.render_widget(Paragraph::new(Line::from(keys)), foot);
 }
 
 /// The keys of the open reply.
@@ -3319,19 +3444,17 @@ mod tests {
 
     #[test]
     fn phone_view_shows_the_code_only_where_it_fits() {
-        let url = "http://192.168.100.200:7878/?t=0123456789abcdef0123456789abcdef";
+        let url = "http://192.168.100.200:7878/pair?c=0123456789abcdef0123456789abcdef";
+        let pair = |url: &str, alt: Option<&str>| {
+            Some(octo_protocol::WebPairCode {
+                url: url.into(),
+                alt_url: alt.map(Into::into),
+                reply: false,
+                expires_ms: now_ms() + 3_600_000,
+            })
+        };
         let mut app = worktree_app(AgentState::Idle, 1);
         app.mode = Mode::PhoneView;
-        let draw_at = |app: &App, width, height| {
-            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
-            term.draw(|f| draw(f, app)).unwrap();
-            let buffer = term.backend().buffer();
-            buffer
-                .content()
-                .iter()
-                .map(|c| c.symbol())
-                .collect::<String>()
-        };
         let off = draw_at(&app, 80, 24);
         assert!(off.contains("phone view: off"), "{off}");
         assert!(off.contains("t toggle"), "{off}");
@@ -3339,10 +3462,11 @@ mod tests {
         app.on_server(ServerMsg::Web(WebStatus {
             enabled: true,
             url: Some(url.into()),
-            alt_url: None,
-            error: None,
+            pair: pair(url, None),
+            reply: true,
+            ..Default::default()
         }));
-        let on = draw_at(&app, 80, 24);
+        let on = draw_at(&app, 80, 26);
         assert!(on.contains("phone view: on"), "{on}");
         assert!(on.contains(url), "{on}");
         assert!(on.contains("█▀▀▀▀▀█"), "{on}");
@@ -3362,6 +3486,7 @@ mod tests {
             url: None,
             alt_url: None,
             error: Some("cannot listen on 0.0.0.0:7878".into()),
+            ..Default::default()
         }));
         let failed = draw_at(&app, 80, 24);
         assert!(failed.contains("cannot listen on"), "{failed}");
@@ -3369,10 +3494,12 @@ mod tests {
         app.on_server(ServerMsg::Web(WebStatus {
             enabled: true,
             url: Some(url.into()),
-            alt_url: Some("http://192.168.1.5:7878/?t=zz".into()),
-            error: None,
+            alt_url: Some("http://192.168.1.5:7878/pair?c=zz".into()),
+            pair: pair(url, Some("http://192.168.1.5:7878/pair?c=zz")),
+            reply: true,
+            ..Default::default()
         }));
-        let both = draw_at(&app, 80, 30);
+        let both = draw_at(&app, 80, 32);
         assert!(both.contains("on the same Wi-Fi:"), "{both}");
         assert!(both.contains("192.168.1.5"), "{both}");
         assert!(both.contains("█▀▀▀▀▀█"), "{both}");
@@ -5980,5 +6107,76 @@ mod tests {
             palette_screen(&app, cols, rows);
             hit(&app, Rect::new(0, 0, cols, rows), 0, 0);
         }
+    }
+
+    fn draw_at(app: &App, width: u16, height: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        let buffer = term.backend().buffer();
+        buffer
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+    }
+
+    #[test]
+    fn phone_view_shows_the_code_deadline_and_expiry() {
+        use octo_protocol::WebPairCode;
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.mode = Mode::PhoneView;
+        let pair = |expires_ms, reply| WebPairCode {
+            url: "http://10.0.0.2:7878/pair?c=ab".into(),
+            alt_url: None,
+            reply,
+            expires_ms,
+        };
+        let status = |pair, reply| {
+            ServerMsg::Web(WebStatus {
+                enabled: true,
+                url: Some("http://10.0.0.2:7878/".into()),
+                pair,
+                reply,
+                ..Default::default()
+            })
+        };
+        let far = now_ms() + 3_600_000;
+        app.on_server(status(Some(pair(far, false)), true));
+        let live = draw_at(&app, 80, 40);
+        assert!(live.contains("single use · expires"), "{live}");
+        assert!(live.contains("read-only"), "{live}");
+        app.on_server(status(Some(pair(far, true)), true));
+        assert!(draw_at(&app, 80, 40).contains("can reply"));
+        app.on_server(status(Some(pair(1, false)), false));
+        let gone = draw_at(&app, 80, 40);
+        assert!(gone.contains("code expired, press n"), "{gone}");
+        assert!(gone.contains("replies are off in config"), "{gone}");
+    }
+
+    #[test]
+    fn phone_devices_lists_them_or_says_none() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.mode = Mode::PhoneDevices { selected: 0 };
+        app.on_server(ServerMsg::Web(WebStatus {
+            enabled: true,
+            ..Default::default()
+        }));
+        assert!(draw_at(&app, 80, 24).contains("no paired devices"));
+        app.on_server(ServerMsg::Web(WebStatus {
+            enabled: true,
+            devices: vec![octo_protocol::WebDevice {
+                id: "1a2b3c4d".into(),
+                name: "Android · Chrome".into(),
+                created_ms: 0,
+                last_seen_ms: now_ms(),
+                reply: true,
+            }],
+            ..Default::default()
+        }));
+        let out = draw_at(&app, 80, 24);
+        assert!(out.contains("Android · Chrome"), "{out}");
+        assert!(out.contains("1a2b3c4d"), "{out}");
+        assert!(out.contains("reply"), "{out}");
+        assert!(out.contains("just now"), "{out}");
     }
 }

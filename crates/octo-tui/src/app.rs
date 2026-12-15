@@ -176,6 +176,11 @@ pub enum Mode {
     PrPreview,
     /// Looking at how to open the phone view, held in [`App::web`].
     PhoneView,
+    /// Looking through the paired devices in [`App::web`]; `selected` indexes
+    /// them.
+    PhoneDevices {
+        selected: usize,
+    },
     /// Reading the help screen, `scroll` rows down.
     Help {
         scroll: usize,
@@ -648,6 +653,8 @@ pub struct App {
     pub latest_version: Option<String>,
     /// The phone view's status, once the daemon has sent it.
     pub web: Option<WebStatus>,
+    /// Whether the next pairing code lets the phone reply.
+    pub pair_reply: bool,
     pub pr_preview: Option<PrPreview>,
     flash: Option<(String, Instant)>,
     /// The size each pane was last asked to be.
@@ -726,6 +733,7 @@ impl App {
             server_version: welcome.server_version,
             latest_version: None,
             web: None,
+            pair_reply: false,
             pr_preview: None,
             flash: None,
             sent_sizes: HashMap::new(),
@@ -1429,12 +1437,71 @@ impl App {
         Vec::new()
     }
 
+    fn web_on(&self) -> bool {
+        self.web.as_ref().is_some_and(|w| w.enabled)
+    }
+
+    fn pair_msg(&self) -> Action {
+        Action::Send(ClientMsg::WebPair {
+            reply: self.pair_reply,
+        })
+    }
+
+    fn close_phone_view(&mut self) -> Vec<Action> {
+        self.mode = Mode::Normal;
+        vec![Action::Send(ClientMsg::WebCancelPair)]
+    }
+
     fn on_key_phone_view(&mut self, key: KeyEvent) -> Vec<Action> {
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
+            KeyCode::Esc | KeyCode::Char('q') => return self.close_phone_view(),
             KeyCode::Char('t') => {
-                let on = self.web.as_ref().is_some_and(|w| w.enabled);
-                return vec![Action::Send(ClientMsg::SetWeb { enabled: !on })];
+                if self.web_on() {
+                    return vec![Action::Send(ClientMsg::SetWeb { enabled: false })];
+                }
+                return vec![
+                    Action::Send(ClientMsg::SetWeb { enabled: true }),
+                    self.pair_msg(),
+                ];
+            }
+            KeyCode::Char('n') if self.web_on() => return vec![self.pair_msg()],
+            KeyCode::Char('r') if self.web_on() && self.web.as_ref().is_some_and(|w| w.reply) => {
+                self.pair_reply = !self.pair_reply;
+                return vec![self.pair_msg()];
+            }
+            KeyCode::Char('d') => self.mode = Mode::PhoneDevices { selected: 0 },
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn on_key_phone_devices(&mut self, key: KeyEvent, selected: usize) -> Vec<Action> {
+        let devices = self.web.as_ref().map_or(&[][..], |w| &w.devices[..]);
+        let last = devices.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::PhoneView,
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.mode = Mode::PhoneDevices {
+                    selected: selected.saturating_add(1).min(last),
+                };
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.mode = Mode::PhoneDevices {
+                    selected: selected.saturating_sub(1),
+                };
+            }
+            KeyCode::Char('x') => {
+                if let Some(d) = devices.get(selected) {
+                    let id = Some(d.id.clone());
+                    self.mode = Mode::PhoneDevices {
+                        selected: selected.min(last.saturating_sub(1)),
+                    };
+                    return vec![Action::Send(ClientMsg::WebRevoke { id })];
+                }
+            }
+            KeyCode::Char('X') => {
+                self.mode = Mode::PhoneDevices { selected: 0 };
+                return vec![Action::Send(ClientMsg::WebRevoke { id: None })];
             }
             _ => {}
         }
@@ -2307,6 +2374,7 @@ impl App {
             Mode::ThemePick { selected } => self.on_key_theme_pick(key, selected),
             Mode::PrPreview => self.on_key_pr_preview(key),
             Mode::PhoneView => self.on_key_phone_view(key),
+            Mode::PhoneDevices { selected } => self.on_key_phone_devices(key, selected),
             Mode::Help { scroll } => self.on_key_help(key, scroll),
             Mode::Palette { selected } => self.on_key_palette(key, selected),
         }
@@ -3454,7 +3522,12 @@ impl App {
             }
             Command::Sidebar => self.wide_sidebar = !self.wide_sidebar,
             Command::Theme => self.open_theme_pick(),
-            Command::PhoneView => self.mode = Mode::PhoneView,
+            Command::PhoneView => {
+                self.mode = Mode::PhoneView;
+                if self.web_on() {
+                    return vec![self.pair_msg()];
+                }
+            }
             Command::Help => self.mode = Mode::Help { scroll: 0 },
             Command::Zoom => self.zoomed = !self.zoomed,
             Command::Scroll => {
@@ -4392,30 +4465,95 @@ mod tests {
         assert_eq!(a.latest_version.as_deref(), Some("999.0.0"));
     }
 
+    fn web_status(reply: bool, devices: Vec<octo_protocol::WebDevice>) -> ServerMsg {
+        ServerMsg::Web(WebStatus {
+            enabled: true,
+            reply,
+            devices,
+            ..Default::default()
+        })
+    }
+
+    fn device(id: &str) -> octo_protocol::WebDevice {
+        octo_protocol::WebDevice {
+            id: id.into(),
+            name: "Android · Chrome".into(),
+            created_ms: 0,
+            last_seen_ms: 0,
+            reply: false,
+        }
+    }
+
     #[test]
     fn phone_view_opens_toggles_and_closes() {
         let mut a = app(vec![info(1, AgentState::Idle)]);
         a.on_key(prefix());
-        a.on_key(press(KeyCode::Char('W')));
+        assert!(a.on_key(press(KeyCode::Char('W'))).is_empty());
         assert_eq!(a.mode, Mode::PhoneView);
 
-        let toggle = |a: &mut App| a.on_key(press(KeyCode::Char('t')));
-        let set = |enabled| vec![Action::Send(ClientMsg::SetWeb { enabled })];
-        assert_eq!(toggle(&mut a), set(true));
-        a.on_server(ServerMsg::Web(WebStatus {
-            enabled: true,
-            url: None,
-            alt_url: None,
-            error: None,
-        }));
-        assert_eq!(toggle(&mut a), set(false));
+        let send = |m| Action::Send(m);
+        let pair = |reply| send(ClientMsg::WebPair { reply });
+        assert_eq!(
+            a.on_key(press(KeyCode::Char('t'))),
+            vec![send(ClientMsg::SetWeb { enabled: true }), pair(false)]
+        );
+        a.on_server(web_status(false, Vec::new()));
+        assert_eq!(
+            a.on_key(press(KeyCode::Char('t'))),
+            vec![send(ClientMsg::SetWeb { enabled: false })]
+        );
         assert_eq!(a.mode, Mode::PhoneView);
 
         for close in [KeyCode::Esc, KeyCode::Char('q')] {
             a.mode = Mode::PhoneView;
-            assert!(a.on_key(press(close)).is_empty());
+            assert_eq!(a.on_key(press(close)), vec![send(ClientMsg::WebCancelPair)]);
             assert_eq!(a.mode, Mode::Normal);
         }
+    }
+
+    #[test]
+    fn phone_pairing_keys() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        let pair = |reply| vec![Action::Send(ClientMsg::WebPair { reply })];
+        a.on_server(web_status(false, Vec::new()));
+        a.on_key(prefix());
+        assert_eq!(a.on_key(press(KeyCode::Char('W'))), pair(false));
+        assert_eq!(a.on_key(press(KeyCode::Char('n'))), pair(false));
+        // replies are off in config: `r` does nothing
+        assert!(a.on_key(press(KeyCode::Char('r'))).is_empty());
+        assert!(!a.pair_reply);
+        a.on_server(web_status(true, Vec::new()));
+        assert_eq!(a.on_key(press(KeyCode::Char('r'))), pair(true));
+        assert!(a.pair_reply);
+        assert_eq!(a.on_key(press(KeyCode::Char('n'))), pair(true));
+        assert!(a.on_key(press(KeyCode::Char('d'))).is_empty());
+        assert_eq!(a.mode, Mode::PhoneDevices { selected: 0 });
+    }
+
+    #[test]
+    fn phone_devices_move_and_revoke() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.on_server(web_status(false, vec![device("aa"), device("bb")]));
+        a.mode = Mode::PhoneDevices { selected: 0 };
+        a.on_key(press(KeyCode::Char('j')));
+        assert_eq!(a.mode, Mode::PhoneDevices { selected: 1 });
+        a.on_key(press(KeyCode::Down));
+        assert_eq!(a.mode, Mode::PhoneDevices { selected: 1 });
+        a.on_key(press(KeyCode::Char('k')));
+        assert_eq!(a.mode, Mode::PhoneDevices { selected: 0 });
+        a.on_key(press(KeyCode::Down));
+        assert_eq!(
+            a.on_key(press(KeyCode::Char('x'))),
+            vec![Action::Send(ClientMsg::WebRevoke {
+                id: Some("bb".into())
+            })]
+        );
+        assert_eq!(
+            a.on_key(press(KeyCode::Char('X'))),
+            vec![Action::Send(ClientMsg::WebRevoke { id: None })]
+        );
+        assert!(a.on_key(press(KeyCode::Esc)).is_empty());
+        assert_eq!(a.mode, Mode::PhoneView);
     }
 
     #[test]
