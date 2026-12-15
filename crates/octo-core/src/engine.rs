@@ -21,6 +21,7 @@ use crate::pr;
 use crate::profile::{self, AgentProfile, PromptMode};
 use crate::sync::lock;
 use crate::term::Emulator;
+use crate::term::StyledLine;
 use crate::worktree::{self, Cleanup, Worktree, WorktreeError};
 
 /// Largest diff handed out, well under the protocol's frame limit.
@@ -352,6 +353,14 @@ impl Engine {
         let pane = self.pane(pane).ok()?;
         let st = lock(&pane.state);
         Some(st.capture(scrollback))
+    }
+
+    /// The last `max` rows of the pane's screen with colors, taken under the
+    /// pane lock.
+    pub fn styled_tail(&self, pane: PaneId, max: usize) -> Option<Vec<StyledLine>> {
+        let pane = self.pane(pane).ok()?;
+        let st = lock(&pane.state);
+        Some(st.styled(max))
     }
 
     pub fn spawn(&self, req: SpawnRequest) -> Result<PaneId, CoreError> {
@@ -2084,6 +2093,26 @@ mod tests {
             engine.panes()[0].state,
             AgentState::Exited { code: Some(3) }
         );
+    }
+
+    #[test]
+    fn styled_tail_carries_colors() {
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let id = engine
+            .spawn(sh(r"printf '\033[31mred\033[0m'; sleep 5"))
+            .unwrap();
+        let mut text = String::new();
+        wait_for(&mut rx, |ev| {
+            if let EngineEvent::Output { data, .. } = ev {
+                text.push_str(&String::from_utf8_lossy(data));
+            }
+            text.contains("red")
+        });
+        let lines = engine.styled_tail(id, 10).unwrap();
+        assert_eq!(lines[0][0].text, "red");
+        assert_eq!(lines[0][0].fg, crate::term::Color::Idx(1));
+        assert!(engine.styled_tail(PaneId(999), 10).is_none());
     }
 
     #[test]

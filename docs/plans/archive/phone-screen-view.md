@@ -1,3 +1,5 @@
+Status: done 2026-12-15
+
 # Phone view: colored screen and worktree diff
 **Goal:** The phone page shows the screen tail with the terminal's colors and attributes, and a read-only diff of an agent's worktree.
 **ADR:** extends `docs/decisions/0051-phone-view.md`, `0055-device-pairing.md`; diff source `0037-diff-file-panel.md`

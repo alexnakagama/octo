@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use octo_core::term::Color;
 use octo_core::{CoreError, Engine};
 use octo_protocol::{ActivityKind, ClientMsg, PaneId, PaneInfo, WebPairCode, WebStatus, now_ms};
 use serde::Deserialize;
@@ -26,6 +27,9 @@ const PAGE: &str = include_str!("web/index.html");
 
 /// How many lines (history included) the page shows for a pane.
 const TAIL_LINES: usize = 300;
+
+/// The most diff text the page is sent; more is cut and flagged.
+const WEB_DIFF_BYTES: usize = 256 * 1024;
 
 /// The longest request head that is read.
 const MAX_HEAD: usize = 8 * 1024;
@@ -476,6 +480,7 @@ enum Route {
     Pair,
     Status,
     Tail(PaneId),
+    Diff(PaneId),
     Reply(PaneId),
 }
 
@@ -600,6 +605,7 @@ fn pane_route(path: &str) -> Option<Route> {
     let id = id.parse().ok()?;
     match what {
         "tail" => Some(Route::Tail(id)),
+        "diff" => Some(Route::Diff(id)),
         "reply" => Some(Route::Reply(id)),
         _ => None,
     }
@@ -642,6 +648,9 @@ fn pane_json(pane: &PaneInfo, now_ms: u64) -> Value {
         .pr
         .as_ref()
         .map(|pr| json!({ "number": pr.number, "url": pr.url }));
+    let changes = pane
+        .changes
+        .map(|c| json!({ "added": c.insertions, "removed": c.deletions, "files": c.files }));
     let activity_kind = pane.activity.as_ref().map(|a| match a.kind {
         ActivityKind::Tool => "tool",
         ActivityKind::Permission => "permission",
@@ -660,15 +669,79 @@ fn pane_json(pane: &PaneInfo, now_ms: u64) -> Value {
         "todos": todos,
         "branch": pane.branch,
         "pr": pr,
+        "changes": changes,
     })
 }
 
-/// The last `lines` lines of the pane's history and screen, or `None` without
+fn color_json(color: Color) -> Option<Value> {
+    match color {
+        Color::Default => None,
+        Color::Idx(n) => Some(json!(n)),
+        Color::Rgb(r, g, b) => Some(json!(format!("#{r:02x}{g:02x}{b:02x}"))),
+    }
+}
+
+/// The last `lines` lines of the pane's history and screen as styled runs
+/// (`{"lines":[[{"t",…}]]}`, default attributes left out), or `None` without
 /// such a pane.
-fn tail_text(engine: &Engine, pane: PaneId, lines: usize) -> Option<String> {
-    let text = engine.capture(pane, true)?;
-    let all: Vec<&str> = text.lines().collect();
-    Some(all[all.len().saturating_sub(lines)..].join("\n"))
+fn tail_json(engine: &Engine, pane: PaneId, lines: usize) -> Option<Value> {
+    let styled = engine.styled_tail(pane, lines)?;
+    let lines: Vec<Vec<Value>> = styled
+        .into_iter()
+        .map(|line| {
+            line.into_iter()
+                .map(|run| {
+                    let mut out = serde_json::Map::new();
+                    out.insert("t".into(), Value::String(run.text));
+                    if let Some(fg) = color_json(run.fg) {
+                        out.insert("fg".into(), fg);
+                    }
+                    if let Some(bg) = color_json(run.bg) {
+                        out.insert("bg".into(), bg);
+                    }
+                    for (key, on) in [
+                        ("b", run.bold),
+                        ("i", run.italic),
+                        ("u", run.underline),
+                        ("r", run.inverse),
+                    ] {
+                        if on {
+                            out.insert(key.into(), json!(1));
+                        }
+                    }
+                    Value::Object(out)
+                })
+                .collect()
+        })
+        .collect();
+    Some(json!({ "lines": lines }))
+}
+
+/// A pane's worktree changes as `{"text","truncated"}`, cut at
+/// [`WEB_DIFF_BYTES`] on a character boundary. 404 for an unknown pane, 422
+/// with the reason when there is no diff to show.
+fn diff_json(engine: &Engine, pane: PaneId) -> Vec<u8> {
+    match engine.diff(pane) {
+        Ok((mut text, mut truncated)) => {
+            if text.len() > WEB_DIFF_BYTES {
+                let mut end = WEB_DIFF_BYTES;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+                truncated = true;
+            }
+            let body = json!({ "text": text, "truncated": truncated }).to_string();
+            response(200, "application/json", "", body.as_bytes())
+        }
+        Err(CoreError::NoSuchPane(_)) => refusal(404),
+        Err(e) => response(
+            422,
+            "text/plain; charset=utf-8",
+            "",
+            e.to_string().as_bytes(),
+        ),
+    }
 }
 
 /// What the page sends to the reply route: the `state_since` it showed, and
@@ -792,10 +865,11 @@ fn answer(
             let body = status_json(engine, reply_on && device_reply, now_ms).to_string();
             response(200, "application/json", "", body.as_bytes())
         }
-        Route::Tail(pane) => match tail_text(engine, pane, TAIL_LINES) {
-            Some(text) => response(200, "text/plain; charset=utf-8", "", text.as_bytes()),
+        Route::Tail(pane) => match tail_json(engine, pane, TAIL_LINES) {
+            Some(body) => response(200, "application/json", "", body.to_string().as_bytes()),
             None => refusal(404),
         },
+        Route::Diff(pane) => diff_json(engine, pane),
         Route::Reply(_) if !reply_on => refusal(404),
         Route::Reply(_) if !device_reply || !req.reply_header => refusal(403),
         Route::Reply(pane) => reply_to(engine, pane, body),
@@ -950,6 +1024,73 @@ mod tests {
         let tail = req("GET /api/panes/7/tail HTTP/1.1").unwrap();
         assert_eq!(tail.route, Route::Tail(PaneId(7)));
         assert_eq!(tail.cookie, None);
+        let diff = req("GET /api/panes/3/diff HTTP/1.1").unwrap();
+        assert_eq!(diff.route, Route::Diff(PaneId(3)));
+    }
+
+    fn body_of(response: &[u8]) -> (String, String) {
+        let text = String::from_utf8(response.to_vec()).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        (head.lines().next().unwrap().to_owned(), body.to_owned())
+    }
+
+    #[tokio::test]
+    async fn diff_needs_a_pane_with_a_worktree() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine
+            .spawn(SpawnRequest {
+                command: vec!["sleep".into(), "30".into()],
+                ..SpawnRequest::profile("test")
+            })
+            .unwrap();
+        let (status, _) = body_of(&diff_json(&engine, PaneId(999)));
+        assert!(status.contains("404"), "{status}");
+        let (status, why) = body_of(&diff_json(&engine, id));
+        assert!(status.contains("422"), "{status}");
+        assert!(!why.is_empty());
+    }
+
+    #[tokio::test]
+    async fn diff_of_a_worktree_is_json() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "octo"]);
+        git(&["config", "user.email", "octo@localhost"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine
+            .spawn(SpawnRequest {
+                command: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "echo work > new.txt; sleep 30".into(),
+                ],
+                cwd: Some(repo.path().to_str().unwrap().to_owned()),
+                worktree: true,
+                ..SpawnRequest::profile("test")
+            })
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let body = loop {
+            let (status, body) = body_of(&diff_json(&engine, id));
+            if status.contains("200") && body.contains("new.txt") {
+                break body;
+            }
+            assert!(Instant::now() < until, "no diff: {status} {body}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["truncated"], false);
+        engine.close(id).ok();
     }
 
     #[test]
@@ -1428,6 +1569,50 @@ mod tests {
         }
     }
 
+    /// The tail's text with the styling dropped, one line per row.
+    fn tail_plain(engine: &Engine, pane: PaneId, lines: usize) -> Option<String> {
+        let json = tail_json(engine, pane, lines)?;
+        let rows: Vec<String> = json["lines"]
+            .as_array()?
+            .iter()
+            .map(|line| {
+                line.as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|run| run["t"].as_str())
+                    .collect()
+            })
+            .collect();
+        Some(rows.join("\n"))
+    }
+
+    #[tokio::test]
+    async fn tail_carries_colors_and_attributes() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine
+            .spawn(SpawnRequest {
+                command: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "printf '\\033[1;31mred\\033[0m plain\\n'; sleep 30".into(),
+                ],
+                ..SpawnRequest::profile("test")
+            })
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let json = loop {
+            if let Some(json) = tail_json(&engine, id, 5)
+                && json["lines"][0].as_array().is_some_and(|l| l.len() >= 2)
+            {
+                break json;
+            }
+            assert!(Instant::now() < until, "no output from the pane");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(json["lines"][0][0], json!({"t": "red", "fg": 1, "b": 1}));
+        assert_eq!(json["lines"][0][1], json!({"t": " plain"}));
+    }
+
     #[tokio::test]
     async fn tail_reaches_into_history() {
         let engine = Engine::new(EngineConfig::default());
@@ -1438,12 +1623,12 @@ mod tests {
             })
             .unwrap();
         let until = Instant::now() + Duration::from_secs(10);
-        while !tail_text(&engine, id, 300).is_some_and(|t| t.ends_with("\n200")) {
+        while !tail_plain(&engine, id, 300).is_some_and(|t| t.ends_with("\n200")) {
             assert!(Instant::now() < until, "no output from the pane");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         // Line 1 scrolled off the screen long ago but is still in the tail.
-        assert!(tail_text(&engine, id, 300).unwrap().starts_with("1\n2\n"));
+        assert!(tail_plain(&engine, id, 300).unwrap().starts_with("1\n2\n"));
     }
 
     #[tokio::test]
@@ -1462,13 +1647,13 @@ mod tests {
             })
             .unwrap();
         let until = Instant::now() + Duration::from_secs(10);
-        while !tail_text(&engine, id, 30).is_some_and(|t| t.contains("three")) {
+        while !tail_plain(&engine, id, 30).is_some_and(|t| t.contains("three")) {
             assert!(Instant::now() < until, "no output from the pane");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        assert_eq!(tail_text(&engine, id, 2).as_deref(), Some("two\nthree"));
-        assert_eq!(tail_text(&engine, PaneId(999), 2), None);
+        assert_eq!(tail_plain(&engine, id, 2).as_deref(), Some("two\nthree"));
+        assert_eq!(tail_plain(&engine, PaneId(999), 2), None);
 
         let since = engine.panes()[0].state_since;
         let status = status_json(&engine, false, since + 5_000);

@@ -22,7 +22,7 @@ use crate::agent::AgentTracker;
 use crate::engine::{EngineEvent, MAX_ACTIVITY_CHARS, Snapshot};
 use crate::prompt::codex_approval;
 use crate::sync::lock;
-use crate::term::Emulator;
+use crate::term::{Emulator, StyledLine};
 use crate::worktree::Worktree;
 
 /// Max queued input chunks per pane before input is dropped.
@@ -108,6 +108,10 @@ impl PaneState {
 
     pub fn capture(&self, scrollback: bool) -> String {
         self.emulator.text(scrollback)
+    }
+
+    pub fn styled(&self, max: usize) -> Vec<StyledLine> {
+        self.emulator.styled(max)
     }
 
     /// Re-evaluates the agent state; returns updated info if it changed.

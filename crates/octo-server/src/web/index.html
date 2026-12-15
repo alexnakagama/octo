@@ -12,6 +12,10 @@
   --text: #d6def5; --muted: #8591bb; --accent: #b79cff; --starting: #6cb6ff;
   --working: #5fd4c4; --waiting: #ff8f70; --idle: #5f6b91; --error: #f2557a;
   --dark: #080d1c;
+  --c0: #1b2340; --c1: #f2557a; --c2: #5fd4a0; --c3: #e8c26a;
+  --c4: #6cb6ff; --c5: #b79cff; --c6: #5fd4c4; --c7: #c4cdea;
+  --c8: #5f6b91; --c9: #ff7f9c; --c10: #86efbf; --c11: #ffdc8a;
+  --c12: #93ccff; --c13: #d0bcff; --c14: #8ee8dc; --c15: #ffffff;
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", "Roboto Mono", Menlo, monospace;
 }
 * { box-sizing: border-box; }
@@ -89,6 +93,21 @@ pre {
   border-top: 1px solid var(--border); background: var(--dark);
   font: 11px/1.4 var(--mono);
 }
+pre .b { font-weight: 700; }
+pre .i { font-style: italic; }
+pre .u { text-decoration: underline; }
+.tools { padding: 8px 10px; border-top: 1px solid var(--border); }
+.tools button {
+  min-height: 44px; padding: 9px 14px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--raised); color: var(--text);
+  font: 600 14px var(--mono);
+}
+.tools .add, .diff .add { color: var(--c2); }
+.tools .del, .diff .del { color: var(--c1); }
+.diff .hunk { color: var(--c4); }
+.diff .file { color: var(--c3); font-weight: 700; }
+.diff .info { color: var(--muted); font-style: italic; }
+.diff .err { color: var(--waiting); white-space: pre-wrap; }
 .reply {
   display: flex; flex-wrap: wrap; gap: 8px; padding: 10px;
   border-top: 1px solid var(--border);
@@ -186,14 +205,72 @@ function newRow(id) {
   };
   row.fill = el("div", "fill", row.bar);
   row.tail.hidden = true;
+  addDiff(id, row);
   addReply(id, row);
   head.addEventListener("click", () => {
     row.tail.hidden = !row.tail.hidden;
     head.setAttribute("aria-expanded", !row.tail.hidden);
     showReply(row);
+    showTools(row);
     if (!row.tail.hidden) loadTail(id, row, true);
   });
   return row;
+}
+
+// The Diff button lives with an open tail and only when the agent has a worktree.
+function addDiff(id, row) {
+  row.tools = el("div", "tools", row.root);
+  row.diffButton = el("button", "", row.tools);
+  row.diffButton.type = "button";
+  row.diff = el("pre", "diff", row.root);
+  row.tools.hidden = row.diff.hidden = true;
+  row.diffButton.addEventListener("click", () => {
+    row.diff.hidden = !row.diff.hidden;
+    row.diffButton.setAttribute("aria-expanded", !row.diff.hidden);
+    if (!row.diff.hidden) loadDiff(id, row);
+  });
+}
+
+function showTools(row) {
+  const on = !row.tail.hidden && !!row.changes;
+  row.tools.hidden = !on;
+  if (!on) row.diff.hidden = true;
+}
+
+function diffLine(text) {
+  const div = document.createElement("div");
+  if (/^(diff |\+\+\+|---)/.test(text)) div.className = "file";
+  else if (text.startsWith("@@")) div.className = "hunk";
+  else if (text.startsWith("+")) div.className = "add";
+  else if (text.startsWith("-")) div.className = "del";
+  div.textContent = text || "\u200b";
+  return div;
+}
+
+// Fetched once per open; the status poll never touches it.
+async function loadDiff(id, row) {
+  const box = row.diff;
+  const note = (cls, text) => {
+    const div = el("div", cls);
+    div.textContent = text;
+    box.replaceChildren(div);
+  };
+  note("info", "loading…");
+  try {
+    const res = await fetch("/api/panes/" + id + "/diff", { cache: "no-store" });
+    if (!res.ok) {
+      note("err", res.status === 422 ? await res.text() : "no diff (" + res.status + ")");
+      return;
+    }
+    const body = JSON.parse(await res.text());
+    const frag = document.createDocumentFragment();
+    if (!body.text) frag.appendChild(el("div", "info")).textContent = "no changes";
+    else for (const line of body.text.split("\n")) frag.appendChild(diffLine(line));
+    if (body.truncated) frag.appendChild(el("div", "info")).textContent = "… truncated";
+    box.replaceChildren(frag);
+  } catch (e) {
+    note("err", "no answer, try again");
+  }
 }
 
 function addReply(id, row) {
@@ -264,15 +341,68 @@ async function post(id, row, answer) {
   }
 }
 
+const STEPS = [0, 95, 135, 175, 215, 255];
+// A palette index or "#rrggbb" as a CSS color; null for anything else.
+function cssColor(c) {
+  if (typeof c === "number" && Number.isInteger(c)) {
+    if (c >= 0 && c < 16) return "var(--c" + c + ")";
+    if (c >= 16 && c < 232) {
+      const n = c - 16;
+      return "rgb(" + STEPS[Math.floor(n / 36)] + "," + STEPS[Math.floor(n / 6) % 6] +
+        "," + STEPS[n % 6] + ")";
+    }
+    if (c >= 232 && c < 256) {
+      const v = 8 + 10 * (c - 232);
+      return "rgb(" + v + "," + v + "," + v + ")";
+    }
+  } else if (typeof c === "string" && /^#[0-9a-f]{6}$/.test(c)) {
+    return c;
+  }
+  return null;
+}
+
+function runSpan(run) {
+  const span = document.createElement("span");
+  span.textContent = String(run.t);
+  let fg = cssColor(run.fg);
+  let bg = cssColor(run.bg);
+  if (run.r) {
+    const was = fg;
+    fg = bg || "var(--dark)";
+    bg = was || "var(--text)";
+  }
+  if (fg) span.style.color = fg;
+  if (bg) span.style.backgroundColor = bg;
+  const cls = [];
+  if (run.b) cls.push("b");
+  if (run.i) cls.push("i");
+  if (run.u) cls.push("u");
+  if (cls.length) span.className = cls.join(" ");
+  return span;
+}
+
 // Follows new output while the reader is at the bottom; leaves them be once
 // they scroll up to read history.
 async function loadTail(id, row, jump) {
   try {
     const text = await get("/api/panes/" + id + "/tail");
     const tail = row.tail;
-    const atBottom = tail.scrollHeight - tail.scrollTop - tail.clientHeight < 24;
-    if (tail.textContent !== text) tail.textContent = text;
-    if (jump || atBottom) tail.scrollTop = tail.scrollHeight;
+    if (row.tailRaw !== text) {
+      const lines = JSON.parse(text).lines;
+      const atBottom = tail.scrollHeight - tail.scrollTop - tail.clientHeight < 24;
+      const frag = document.createDocumentFragment();
+      for (const runs of lines) {
+        const div = document.createElement("div");
+        for (const run of runs) div.appendChild(runSpan(run));
+        if (!runs.length) div.textContent = "\u200b";
+        frag.appendChild(div);
+      }
+      tail.replaceChildren(frag);
+      row.tailRaw = text;
+      if (jump || atBottom) tail.scrollTop = tail.scrollHeight;
+    } else if (jump) {
+      tail.scrollTop = tail.scrollHeight;
+    }
   } catch (e) {
     // The next status poll reports a lost connection or a closed pane.
   }
@@ -292,6 +422,19 @@ function fillRow(row, pane, reply) {
   row.bar.hidden = !(todos && todos.total);
   if (todos && todos.total) row.fill.style.width = (100 * todos.done / todos.total) + "%";
   setText(row.current, (todos && todos.current) || "");
+  row.changes = pane.changes || null;
+  const label = row.changes ? row.changes.added + " " + row.changes.removed : "";
+  if (row.diffLabel !== label) {
+    row.diffLabel = label;
+    row.diffButton.replaceChildren();
+    if (row.changes) {
+      row.diffButton.append("Diff ");
+      el("span", "add", row.diffButton).textContent = "+" + row.changes.added;
+      row.diffButton.append(" ");
+      el("span", "del", row.diffButton).textContent = "\u2212" + row.changes.removed;
+    }
+  }
+  showTools(row);
   row.since = pane.state_since;
   row.canReply = reply && pane.profile !== "shell" && pane.state !== "exited";
   row.prompt = pane.state === "waiting" && pane.activity_kind === "permission";

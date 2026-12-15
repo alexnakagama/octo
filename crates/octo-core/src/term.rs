@@ -84,6 +84,101 @@ fn nz(v: u16) -> NonZeroU16 {
     NonZeroU16::new(v).unwrap_or(NonZeroU16::MIN)
 }
 
+/// A terminal color, without leaking `vt100` types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Color {
+    #[default]
+    Default,
+    Idx(u8),
+    Rgb(u8, u8, u8),
+}
+
+impl From<vt100::Color> for Color {
+    fn from(c: vt100::Color) -> Self {
+        match c {
+            vt100::Color::Default => Color::Default,
+            vt100::Color::Idx(i) => Color::Idx(i),
+            vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+        }
+    }
+}
+
+/// Consecutive cells of one row that share the same attributes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Run {
+    pub text: String,
+    pub fg: Color,
+    pub bg: Color,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub inverse: bool,
+}
+
+/// One terminal row as runs.
+pub type StyledLine = Vec<Run>;
+
+/// Reads row 0..`rows` of the current view as styled runs.
+fn styled_row(screen: &vt100::Screen, row: u16, cols: u16) -> StyledLine {
+    let mut line: StyledLine = Vec::new();
+    for col in 0..cols {
+        let Some(cell) = screen.cell(row, col) else {
+            continue;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let text = if cell.has_contents() {
+            cell.contents()
+        } else {
+            " "
+        };
+        let attrs = Run {
+            text: String::new(),
+            fg: cell.fgcolor().into(),
+            bg: cell.bgcolor().into(),
+            bold: cell.bold(),
+            italic: cell.italic(),
+            underline: cell.underline(),
+            inverse: cell.inverse(),
+        };
+        match line.last_mut() {
+            Some(last) if same_attrs(last, &attrs) => last.text.push_str(text),
+            _ => line.push(Run {
+                text: text.to_string(),
+                ..attrs
+            }),
+        }
+    }
+    // Trailing default-styled blanks carry no information.
+    while let Some(last) = line.last_mut() {
+        if last.bg != Color::Default || last.inverse {
+            break;
+        }
+        let kept = last.text.trim_end_matches(' ').len();
+        last.text.truncate(kept);
+        if last.text.is_empty() {
+            line.pop();
+        } else {
+            break;
+        }
+    }
+    line
+}
+
+fn same_attrs(a: &Run, b: &Run) -> bool {
+    a.fg == b.fg
+        && a.bg == b.bg
+        && a.bold == b.bold
+        && a.italic == b.italic
+        && a.underline == b.underline
+        && a.inverse == b.inverse
+}
+
+fn is_blank(line: &StyledLine) -> bool {
+    line.iter().all(|r| r.text.trim().is_empty())
+}
+
 /// Server-side terminal state for one pane.
 pub struct Emulator {
     parser: vt100::Parser<Callbacks>,
@@ -161,6 +256,32 @@ impl Emulator {
             lines.pop();
         }
         lines.join("\n")
+    }
+
+    /// The last `max` rows of history plus screen as styled runs, oldest
+    /// first, trailing blank rows trimmed. Only visits the rows it returns.
+    pub fn styled(&self, max: usize) -> Vec<StyledLine> {
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        let mut screen_lines: Vec<StyledLine> = (0..rows.get())
+            .map(|r| styled_row(screen, r, cols.get()))
+            .collect();
+        while screen_lines.last().is_some_and(is_blank) {
+            screen_lines.pop();
+        }
+        if screen_lines.len() >= max {
+            return screen_lines.split_off(screen_lines.len() - max);
+        }
+        let want = (max - screen_lines.len()).min(screen.scrollback_len());
+        let mut lines: Vec<StyledLine> = Vec::with_capacity(want + screen_lines.len());
+        // vt100 only exposes history through the view, so scroll a copy.
+        let mut view = screen.clone();
+        for offset in (1..=want).rev() {
+            view.set_scrollback(offset);
+            lines.push(styled_row(&view, 0, cols.get()));
+        }
+        lines.extend(screen_lines);
+        lines
     }
 }
 
@@ -252,6 +373,33 @@ mod tests {
         // Scrolling a full-screen program leaves no history behind.
         copy.process(b"\x1b[3;1H\n\n");
         assert_eq!(copy.screen().scrollback_len(), 0);
+    }
+
+    #[test]
+    fn styled_merges_runs_and_reaches_history() {
+        let mut e = Emulator::new(Size { rows: 2, cols: 10 });
+        e.process(b"\x1b[31;1mred\x1b[0m ok\r\nmid\r\n\x1b[38;2;1;2;3mend");
+        let lines = e.styled(10);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0][0].text, "red");
+        assert_eq!(lines[0][0].fg, Color::Idx(1));
+        assert!(lines[0][0].bold);
+        assert_eq!(lines[0][1].text, " ok");
+        assert_eq!(lines[0][1].fg, Color::Default);
+        assert_eq!(lines[2][0].fg, Color::Rgb(1, 2, 3));
+        // Only the last rows are returned.
+        let tail = e.styled(2);
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0][0].text, "mid");
+    }
+
+    #[test]
+    fn styled_skips_wide_continuations_and_blank_rows() {
+        let mut e = Emulator::new(Size { rows: 4, cols: 10 });
+        e.process("世界a".as_bytes());
+        let lines = e.styled(10);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0][0].text, "世界a");
     }
 
     /// Every history row (oldest first) with the color of its first cell.

@@ -281,6 +281,9 @@ or installed. To turn the check off, set `update_check = false` or
 or off. It is plain HTTP, and it shows your agents'
 screens, so use it only on a network you trust or over Tailscale
 ([ADR 0051](docs/decisions/0051-phone-view.md)).
+Tapping an agent shows its screen with the terminal's colors, and a "Diff" button
+shows the changes in its worktree, read-only and cut at 256 KiB
+([ADR 0056](docs/decisions/0056-phone-screen-view.md)).
 
 **Pairing.** The QR code holds a single-use code that expires after 2 minutes. Scanning
 it makes the phone a paired device: the daemon sets a cookie, and the URL in the
