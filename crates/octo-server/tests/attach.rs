@@ -43,6 +43,7 @@ async fn start(notifier: Notifier, web: Option<bool>) -> (tempfile::TempDir, Pat
             bind: WebBind::Ip(std::net::Ipv4Addr::LOCALHOST.into()),
             port: 0,
             reply,
+            allow_lan_reply: false,
             token_path: dir.path().join("web-token"),
         }),
     };

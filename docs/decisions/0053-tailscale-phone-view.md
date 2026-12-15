@@ -1,6 +1,6 @@
 # ADR 0053: Tailscale-aware phone view
 
-Status: Accepted
+Status: Accepted (amended by [ADR 0054](0054-reply-needs-tailscale.md))
 Date: 2026-12-15
 Extends: [ADR 0051](0051-phone-view.md) (phone view),
 [ADR 0052](0052-phone-reply.md) (phone reply)

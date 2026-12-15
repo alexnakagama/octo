@@ -1,3 +1,4 @@
+Status: done 2026-12-15
 # Replies only over Tailscale or loopback
 **Goal:** With `[web] reply = true`, the daemon refuses to serve the phone page on a bind the local network can reach (a café Wi-Fi, say), unless `allow_lan_reply = true` says so explicitly.
 **ADR:** amends `docs/decisions/0052-phone-reply.md`, `0053-tailscale-phone-view.md`; new `0054`.

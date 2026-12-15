@@ -74,6 +74,24 @@ fn addresses(
     }
 }
 
+/// Refuses replies on a bind the local network can reach, unless allowed.
+fn reply_bind(bind: &WebBind, reply: bool, allow_lan_reply: bool) -> Result<(), String> {
+    let safe = match bind {
+        WebBind::Tailscale => true,
+        WebBind::Ip(ip) => ip.is_loopback(),
+    };
+    if !reply || allow_lan_reply || safe {
+        return Ok(());
+    }
+    let shown = match bind {
+        WebBind::Ip(ip) => ip.to_string(),
+        WebBind::Tailscale => "tailscale".to_owned(),
+    };
+    Err(format!(
+        "replies need bind = \"tailscale\" or a loopback address; set allow_lan_reply = true to allow {shown}"
+    ))
+}
+
 /// Where and whether the phone view is served.
 #[derive(Debug, Clone)]
 pub struct WebConfig {
@@ -84,6 +102,8 @@ pub struct WebConfig {
     pub port: u16,
     /// Lets the page type into agents.
     pub reply: bool,
+    /// Allows replies on a bind the local network can reach.
+    pub allow_lan_reply: bool,
     /// The file holding the secret that requests must carry.
     pub token_path: PathBuf,
 }
@@ -169,6 +189,7 @@ impl WebControl {
 
     async fn start(&mut self) -> Result<WebStatus, String> {
         let config = self.config.as_ref().ok_or("the phone view is not set up")?;
+        reply_bind(&config.bind, config.reply, config.allow_lan_reply)?;
         let token = load_or_create_token(&config.token_path)
             .map_err(|e| format!("cannot use {}: {e}", config.token_path.display()))?;
         let (listen, host, alt, error) = addresses(
@@ -665,6 +686,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reply_bind_allows_only_safe_binds() {
+        let ip = |s: &str| WebBind::Ip(s.parse().unwrap());
+        for lan in ["0.0.0.0", "192.168.1.5", "100.64.0.1"] {
+            let err = reply_bind(&ip(lan), true, false).unwrap_err();
+            assert!(
+                err.contains("allow_lan_reply") && err.contains(lan),
+                "{err}"
+            );
+        }
+        assert!(reply_bind(&WebBind::Tailscale, true, false).is_ok());
+        assert!(reply_bind(&ip("127.0.0.1"), true, false).is_ok());
+        assert!(reply_bind(&ip("::1"), true, false).is_ok());
+        assert!(reply_bind(&ip("0.0.0.0"), false, false).is_ok());
+        assert!(reply_bind(&ip("0.0.0.0"), true, true).is_ok());
+    }
+
+    #[test]
     fn addresses_for_the_unspecified_bind() {
         let any = WebBind::Ip(Ipv4Addr::UNSPECIFIED.into());
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
@@ -805,6 +843,7 @@ mod tests {
             bind: WebBind::Ip(Ipv4Addr::LOCALHOST.into()),
             port,
             reply: false,
+            allow_lan_reply: false,
             token_path: dir.join("state/web-token"),
         };
         WebControl::new(Some(config), Engine::new(EngineConfig::default()))
@@ -893,6 +932,24 @@ mod tests {
         assert!(!status.enabled);
         assert_eq!(status.url, None);
         assert!(status.error.unwrap().contains("cannot listen"));
+    }
+
+    #[tokio::test]
+    async fn replies_on_a_lan_bind_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = WebConfig {
+            enabled: false,
+            bind: WebBind::Ip(Ipv4Addr::UNSPECIFIED.into()),
+            port: 0,
+            reply: true,
+            allow_lan_reply: false,
+            token_path: dir.path().join("state/web-token"),
+        };
+        let mut web = WebControl::new(Some(config), Engine::new(EngineConfig::default()));
+        let status = web.set(true).await;
+        assert!(!status.enabled);
+        assert_eq!(status.url, None);
+        assert!(status.error.unwrap().contains("allow_lan_reply"));
     }
 
     #[test]

@@ -257,6 +257,7 @@ enabled = false               # serve it as soon as the daemon starts
 port = 7878                   # 0 picks a free port
 bind = "0.0.0.0"              # IP address to listen on, or "tailscale"
 reply = false                 # let the page type into agents
+allow_lan_reply = false       # serve replies beyond tailscale/loopback
 ```
 
 Agents are marked `✻` (claude), `❂` (codex), `$` (shell) or `›` (any other).
@@ -284,8 +285,16 @@ screens, so use it only on a network you trust or over Tailscale
 With `reply = true` the page can also send a prompt to an agent, or answer its
 permission prompt with 1, 2, 3 or Deny. **Warning:** anyone who gets the URL, from a
 screenshot or from the network's traffic, can then run commands on your computer
-through your agents. Turn it on only on a network you trust, and run
-`octo kill-server` to apply it
+through your agents. Replies are served only with `bind = "tailscale"` or a loopback
+address (`127.0.0.1`, `::1`). On any other bind the page does not start, and the
+dialog says:
+
+```
+replies need bind = "tailscale" or a loopback address; set allow_lan_reply = true to allow 0.0.0.0
+```
+
+On a café or other public Wi-Fi, keep the default and never set `allow_lan_reply = true`.
+Run `octo kill-server` to apply a change
 ([ADR 0052](docs/decisions/0052-phone-reply.md)).
 
 **Away from home.** Phone view works over [Tailscale](https://tailscale.com):
