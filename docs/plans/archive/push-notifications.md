@@ -1,3 +1,4 @@
+Status: done 2026-12-16
 # Push notifications
 **Goal:** When an agent starts waiting, the daemon POSTs to an ntfy topic so the phone gets a lock-screen notification; tapping it opens the phone view at that agent.   **ADR:** extends `docs/decisions/0007-daemon-notifications.md`, `0051-phone-view.md` (new ADR 0058 at the end)
 

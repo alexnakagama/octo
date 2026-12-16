@@ -46,6 +46,7 @@ async fn start(notifier: Notifier, web: Option<bool>) -> (tempfile::TempDir, Pat
             allow_lan_reply: false,
             devices_path: dir.path().join("web-devices"),
         }),
+        push: None,
     };
     tokio::spawn(run(config));
     wait_for(&socket).await;
@@ -788,6 +789,7 @@ async fn restore_brings_panes_back_after_a_restart() {
         overlap_ignore: octo_core::default_ignore(),
         update_cache: None,
         web: None,
+        push: None,
     };
 
     let server = tokio::spawn(run(config.clone()));
@@ -1011,6 +1013,7 @@ async fn workspaces_survive_a_restart() {
         overlap_ignore: octo_core::default_ignore(),
         update_cache: None,
         web: None,
+        push: None,
     };
 
     let server = tokio::spawn(run(config.clone()));
@@ -1109,6 +1112,7 @@ async fn a_newer_release_sends_an_update_notice() {
         overlap_ignore: octo_core::default_ignore(),
         update_cache: Some(cache),
         web: None,
+        push: None,
     };
     tokio::spawn(run(config));
     wait_for(&socket).await;
@@ -1372,4 +1376,101 @@ async fn web_reply_reaches_the_agent_only_when_enabled() {
     assert!(sent.starts_with("HTTP/1.1 204"), "{sent}");
     let screen = capture_until(&mut ctl, pane, "from-the-phone").await;
     assert!(!screen.contains("too-late"), "{screen}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_is_posted_when_a_pane_starts_waiting() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/topic", listener.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("test.sock");
+    let config = ServerConfig {
+        socket_path: socket.clone(),
+        agent_hooks: None,
+        notifier: Notifier::Off,
+        state_path: None,
+        profiles: profile::builtin(),
+        overlap_ignore: octo_core::default_ignore(),
+        update_cache: None,
+        web: None,
+        push: Some(octo_server::PushConfig {
+            url,
+            token: None,
+            delay: Duration::ZERO,
+        }),
+    };
+    tokio::spawn(run(config));
+    wait_for(&socket).await;
+    let mut ctl = control(&socket).await;
+    let ServerMsg::Spawned { pane, .. } = ctl.request(&sh("sleep 30")).await.unwrap() else {
+        panic!("expected Spawned")
+    };
+    hook(&mut ctl, pane, HookEvent::Waiting).await;
+
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("no push arrived")
+        .unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut chunk = [0; 1024];
+        while !raw.ends_with(b"waiting for you") {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "request cut short");
+            raw.extend_from_slice(&chunk[..n]);
+        }
+    })
+    .await
+    .unwrap();
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let request = String::from_utf8(raw).unwrap();
+    assert!(request.starts_with("POST /topic HTTP/1.1\r\n"), "{request}");
+
+    // Still the same wait, so nothing more is posted.
+    hook(&mut ctl, pane, HookEvent::Waiting).await;
+    let again = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
+    assert!(again.is_err(), "a second push arrived");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_is_posted_for_a_wait_that_follows_a_brief_one() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/topic", listener.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("test.sock");
+    let config = ServerConfig {
+        socket_path: socket.clone(),
+        agent_hooks: None,
+        notifier: Notifier::Off,
+        state_path: None,
+        profiles: profile::builtin(),
+        overlap_ignore: octo_core::default_ignore(),
+        update_cache: None,
+        web: None,
+        push: Some(octo_server::PushConfig {
+            url,
+            token: None,
+            delay: Duration::from_secs(1),
+        }),
+    };
+    tokio::spawn(run(config));
+    wait_for(&socket).await;
+    let mut ctl = control(&socket).await;
+    let ServerMsg::Spawned { pane, .. } = ctl.request(&sh("sleep 30")).await.unwrap() else {
+        panic!("expected Spawned")
+    };
+    // Over before the delay is up, so it is never pushed.
+    hook(&mut ctl, pane, HookEvent::Waiting).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    hook(&mut ctl, pane, HookEvent::Working).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    hook(&mut ctl, pane, HookEvent::Waiting).await;
+
+    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("no push for the second wait")
+        .unwrap();
 }

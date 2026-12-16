@@ -539,6 +539,19 @@ function render(status) {
   document.title = count ? "(" + count + ") octo" : "octo";
 }
 
+// A push notification links to its agent as #pane=<id>.
+let linked = false;
+function openLinked() {
+  if (linked) return;
+  linked = true;
+  const match = /^#pane=(\d+)$/.exec(location.hash);
+  const row = match && rows.get(Number(match[1]));
+  if (!row) return;
+  if (row.tail.hidden) row.root.firstElementChild.click();
+  row.root.scrollIntoView({ block: "start" });
+  history.replaceState(null, "", location.pathname);
+}
+
 async function poll() {
   clearTimeout(timer);
   if (polling || document.hidden) return;
@@ -546,6 +559,7 @@ async function poll() {
   unpaired = false;
   try {
     render(JSON.parse(await get("/api/status")));
+    openLinked();
     banner.hidden = true;
   } catch (e) {
     unpaired = e.status === 403;

@@ -3,11 +3,13 @@
 
 mod connection;
 mod notify;
+mod push;
 mod update;
 mod wait;
 mod web;
 
 pub use notify::Notifier;
+pub use push::PushConfig;
 pub use web::{WebBind, WebConfig};
 
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -59,6 +61,8 @@ pub struct ServerConfig {
     pub update_cache: Option<PathBuf>,
     /// The phone view; None leaves it unavailable.
     pub web: Option<WebConfig>,
+    /// Where to push that a pane is waiting; None pushes nothing.
+    pub push: Option<PushConfig>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -106,6 +110,13 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
         requests: web_requests,
         status: web.subscribe(),
     };
+    let pushes = config.push.map(|cfg| {
+        tokio::spawn(push::push_when_waiting(
+            engine.clone(),
+            cfg,
+            web.subscribe(),
+        ))
+    });
     let shutdown = Arc::new(Notify::new());
     let attached = Arc::new(AtomicUsize::new(0));
 
@@ -192,6 +203,9 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
     changes.abort();
     pull_requests.abort();
     if let Some(task) = notifications {
+        task.abort();
+    }
+    if let Some(task) = pushes {
         task.abort();
     }
     if let Some(task) = releases {

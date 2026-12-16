@@ -322,7 +322,7 @@ impl Drop for WebControl {
 
 /// Locks `m`, whether or not a thread panicked holding it: the data is a
 /// plain list that stays valid.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1661,6 +1661,12 @@ mod tests {
         ] {
             assert!(!PAGE.contains(sink), "the page uses {sink}");
         }
+    }
+
+    #[test]
+    fn page_opens_the_linked_pane() {
+        assert!(PAGE.contains(r"/^#pane=(\d+)$/.exec(location.hash)"));
+        assert!(PAGE.contains("openLinked();"));
     }
 
     /// The tail's text with the styling dropped, one line per row.

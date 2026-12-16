@@ -1,6 +1,7 @@
 # ADR 0007: Notifications while detached
 
-Status: Accepted
+Status: Accepted. Extended by [ADR 0058](0058-push-notifications.md)
+(push notifications to a phone)
 Date: 2026-12-11
 
 ## Context

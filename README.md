@@ -258,6 +258,11 @@ port = 7878                   # 0 picks a free port
 bind = "0.0.0.0"              # IP address to listen on, or "tailscale"
 reply = false                 # let the page type into agents
 allow_lan_reply = false       # serve replies beyond tailscale/loopback
+
+[push]                        # phone notifications through ntfy; off without a url
+url = "https://ntfy.sh/octo-REPLACE-WITH-A-LONG-RANDOM-STRING"
+# token = "tk_..."            # optional, sent as a bearer token
+delay_s = 30                  # push if still waiting after this long; 0 = at once
 ```
 
 Agents are marked `✻` (claude), `❂` (codex), `$` (shell) or `›` (any other).
@@ -270,6 +275,19 @@ Agents are marked `✻` (claude), `❂` (codex), `$` (shell) or `›` (any other
 | `OCTO_AGENT_HOOKS`  | `off` stops octo adding hooks to Claude Code              |
 | `OCTO_LOG`          | Daemon log filter                                         |
 | `OCTO_NO_UPDATE_CHECK` | Set to any value to stop the release check             |
+
+**Push notifications.** With a `url` under `[push]`, the daemon posts to that
+[ntfy](https://ntfy.sh) topic when an agent starts waiting for you and is still in the
+same wait `delay_s` seconds later (default 30), so subscribe to the topic in the ntfy
+app on your phone. It does this whether or not a client is attached: a terminal often
+stays attached after you walk away, and the delay is what keeps it quiet while you're
+at the desk. Only the agent's name and that it is waiting are sent. While the phone
+view is on, the message also carries its address, and tapping it opens that agent.
+
+**Warning:** on ntfy.sh the topic name is the only secret, and anyone who knows or
+guesses it can read your pushes. Use a long random topic (`openssl rand -hex 16`), or
+self-host ntfy. Run `octo kill-server` to apply a change
+([ADR 0058](docs/decisions/0058-push-notifications.md)).
 
 Once an hour the daemon asks `api.github.com` for the latest octo release, and the
 status line shows `⬆ <version>` when there is a newer one. Nothing is downloaded

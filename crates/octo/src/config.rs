@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use octo_core::profile::{AgentHooks, AgentProfile, PromptMode};
@@ -36,6 +37,16 @@ pub struct Config {
     pub update_check: bool,
     /// The phone view, from the `[web]` section.
     pub web: Web,
+    /// Push notifications, from the `[push]` section. None pushes nothing.
+    pub push: Option<Push>,
+}
+
+/// Where the daemon pushes that an agent is waiting, and after how long.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Push {
+    pub url: String,
+    pub token: Option<String>,
+    pub delay: Duration,
 }
 
 /// Where the daemon serves the phone view, and whether it does from the start.
@@ -79,6 +90,7 @@ impl Default for Config {
             overlap_ignore: None,
             update_check: true,
             web: Web::default(),
+            push: None,
         }
     }
 }
@@ -108,6 +120,16 @@ struct RawConfig {
     icon: Vec<RawIcon>,
     #[serde(default)]
     web: RawWeb,
+    #[serde(default)]
+    push: RawPush,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPush {
+    url: Option<String>,
+    token: Option<String>,
+    delay_s: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -289,6 +311,7 @@ fn parse(text: &str) -> Result<Config> {
     }
     let icons = parse_icons(raw.icons.as_deref(), raw.icon)?;
     let web = parse_web(raw.web)?;
+    let push = parse_push(raw.push)?;
     Ok(Config {
         prefix,
         notify_cmd: raw.notify_cmd,
@@ -302,7 +325,26 @@ fn parse(text: &str) -> Result<Config> {
         overlap_ignore: raw.overlap_ignore,
         update_check: raw.update_check.unwrap_or(true),
         web,
+        push,
     })
+}
+
+fn parse_push(raw: RawPush) -> Result<Option<Push>> {
+    let Some(url) = raw.url else {
+        if raw.token.is_some() {
+            bail!("push has a `token` but no `url`");
+        }
+        return Ok(None);
+    };
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        // The topic is the secret, so the value stays out of the message.
+        bail!("invalid push url: expected it to start with http:// or https://");
+    }
+    Ok(Some(Push {
+        url,
+        token: raw.token,
+        delay: Duration::from_secs(raw.delay_s.unwrap_or(30)),
+    }))
 }
 
 fn parse_web(raw: RawWeb) -> Result<Web> {
@@ -408,6 +450,38 @@ mod tests {
         assert!(error("[web]\nbind = \"localhost\"").contains("invalid web bind `localhost`"));
         assert!(error("[web]\nport = 70000").contains("port"));
         assert!(error("[web]\ntoken = \"x\"").contains("token"));
+    }
+
+    #[test]
+    fn the_push_section_is_read() {
+        assert_eq!(parse("").unwrap().push, None);
+        assert_eq!(parse("[push]\ndelay_s = 5").unwrap().push, None);
+        let config =
+            parse("[push]\nurl = \"https://ntfy.sh/t\"\ntoken = \"tk\"\ndelay_s = 0").unwrap();
+        assert_eq!(
+            config.push,
+            Some(Push {
+                url: "https://ntfy.sh/t".to_owned(),
+                token: Some("tk".to_owned()),
+                delay: Duration::ZERO,
+            })
+        );
+        let config = parse("[push]\nurl = \"http://100.64.0.1/t\"").unwrap();
+        assert_eq!(
+            config.push,
+            Some(Push {
+                url: "http://100.64.0.1/t".to_owned(),
+                token: None,
+                delay: Duration::from_secs(30),
+            })
+        );
+    }
+
+    #[test]
+    fn a_bad_push_section_is_an_error() {
+        assert!(error("[push]\nurl = \"ntfy.sh/t\"").contains("invalid push url"));
+        assert!(error("[push]\ntoken = \"tk\"").contains("no `url`"));
+        assert!(error("[push]\ntopic = \"t\"").contains("topic"));
     }
 
     #[test]
