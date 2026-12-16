@@ -43,7 +43,7 @@ that sends the key. No menu, another menu or an agent that is no longer waiting 
 Digits were chosen over arrows and Enter: they work in both agents, and the emulator
 doesn't expose the cursor-key mode that arrows would need.
 
-**The page** shows a detected menu as one button per option plus Cancel, in place of the
+**The page** shows a detected menu as one numbered button per option (the labels are read in the tail) plus Cancel, in place of the
 text box and the keys. An option whose label starts with "Type something" or "Other"
 brings back the text box once it has been picked. Without a detected menu, a permission
 prompt still gets 1 / 2 / 3 / Deny.

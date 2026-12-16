@@ -128,8 +128,8 @@ pre .u { text-decoration: underline; }
 .reply button:disabled { opacity: .5; }
 .keys { display: flex; flex: 1; gap: 8px; }
 .keys button { flex: 1; }
-.options { display: flex; flex-direction: column; gap: 8px; width: 100%; }
-.options button { text-align: left; overflow-wrap: anywhere; }
+.options { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; }
+.options button { flex: 1; min-width: 48px; }
 .options .selected { border-color: var(--accent); }
 .options .cancel { color: var(--error); text-align: center; }
 .note { width: 100%; color: var(--waiting); font-size: 13px; overflow-wrap: anywhere; }
@@ -316,7 +316,8 @@ function fillMenu(id, row) {
     for (const { n, label } of menu.options) {
       const button = el("button", "", row.options);
       button.type = "button";
-      button.textContent = n + ". " + label;
+      button.textContent = n;
+      button.setAttribute("aria-label", n + ". " + label);
       button.addEventListener("click", async () => {
         const sent = await post(id, row, { menu: menu.id, choose: n });
         if (sent && /^(type something|other)\b/i.test(label)) {
