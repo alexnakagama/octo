@@ -157,6 +157,8 @@ const rows = new Map();
 const headings = new Map();
 let timer = 0;
 let polling = false;
+// The open event stream; while there is one, no poll is scheduled.
+let source = null;
 // Set when the server says this phone is not paired: polling stops until the
 // page is shown again.
 let unpaired = false;
@@ -553,15 +555,20 @@ function openLinked() {
   history.replaceState(null, "", location.pathname);
 }
 
+function show(status) {
+  render(status);
+  openLinked();
+  unpaired = false;
+  banner.hidden = true;
+}
+
 async function poll() {
   clearTimeout(timer);
   if (polling || document.hidden) return;
   polling = true;
   unpaired = false;
   try {
-    render(JSON.parse(await get("/api/status")));
-    openLinked();
-    banner.hidden = true;
+    show(JSON.parse(await get("/api/status")));
   } catch (e) {
     unpaired = e.status === 403;
     setText(banner, unpaired
@@ -570,12 +577,44 @@ async function poll() {
   } finally {
     polling = false;
     clearTimeout(timer);
-    if (!document.hidden && !unpaired) timer = setTimeout(poll, 2000);
+    if (!document.hidden && !unpaired && !source) timer = setTimeout(poll, 2000);
   }
 }
 
-document.addEventListener("visibilitychange", poll);
-poll();
+function stopLive() {
+  if (source) source.close();
+  source = null;
+  clearTimeout(timer);
+}
+
+// The server pushes each new status; polling takes over if the stream fails.
+function startLive() {
+  stopLive();
+  if (document.hidden) return;
+  if (!window.EventSource) return poll();
+  const live = new EventSource("/api/events");
+  let errors = 0;
+  live.onmessage = (event) => {
+    if (live !== source) return;
+    errors = 0;
+    show(JSON.parse(event.data));
+  };
+  live.onerror = () => {
+    if (live !== source) return;
+    errors += 1;
+    if (live.readyState === 2 || errors >= 3) {
+      stopLive();
+      poll();
+    }
+  };
+  source = live;
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopLive();
+  else startLive();
+});
+startLive();
 </script>
 </body>
 </html>

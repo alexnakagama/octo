@@ -1,6 +1,6 @@
 //! The phone view: a status page served over HTTP to the devices paired with
 //! the session. It only reads, apart from the reply route. Every
-//! connection closes after one response.
+//! connection closes after one response, except an event stream.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -13,9 +13,10 @@ use octo_core::{CoreError, Engine, Menu};
 use octo_protocol::{ActivityKind, ClientMsg, PaneId, PaneInfo, WebPairCode, WebStatus, now_ms};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 mod devices;
@@ -42,6 +43,19 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many connections are served at once; the rest wait to be accepted.
 const MAX_CONNECTIONS: usize = 16;
+
+/// How long a stream waits after an engine event, so a burst is one update.
+const EVENT_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// How often a stream rebuilds the status without an event: not everything
+/// in it is announced.
+const EVENT_REFRESH: Duration = Duration::from_secs(5);
+
+/// How often a stream writes a comment, so a dead connection is noticed.
+const EVENT_PING: Duration = Duration::from_secs(15);
+
+/// How many event streams are open at once; they don't count as connections.
+const MAX_STREAMS: usize = 4;
 
 /// Which address the phone view listens on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,6 +349,7 @@ async fn accept(
     reply_on: bool,
 ) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let streams = Arc::new(Semaphore::new(MAX_STREAMS));
     let mut connections = JoinSet::new();
     loop {
         // Fails only once the semaphore is closed, which never happens.
@@ -346,13 +361,13 @@ async fn accept(
                 let engine = engine.clone();
                 let devices = Arc::clone(&devices);
                 let status = Arc::clone(&status);
+                let streams = Arc::clone(&streams);
                 connections.spawn(async move {
-                    let _permit = permit;
-                    let served = serve(stream, &engine, &devices, &status, port, reply_on);
-                    match tokio::time::timeout(TIMEOUT, served).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => tracing::debug!("web connection ended: {e}"),
-                        Err(_) => tracing::debug!("web connection timed out"),
+                    let served = serve(
+                        stream, permit, streams, &engine, &devices, &status, port, reply_on,
+                    );
+                    if let Err(e) = served.await {
+                        tracing::debug!("web connection ended: {e}");
                     }
                 });
             }
@@ -367,30 +382,123 @@ async fn accept(
     }
 }
 
-/// Answers the one request of a connection.
+/// Answers the one request of a connection. A whole response has to be done
+/// within [`TIMEOUT`]; an event stream gives up its connection `permit` for
+/// one of `streams` and stays open.
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     mut stream: TcpStream,
+    permit: OwnedSemaphorePermit,
+    streams: Arc<Semaphore>,
     engine: &Engine,
     devices: &Mutex<Devices>,
     status: &watch::Sender<WebStatus>,
     port: u16,
     reply_on: bool,
 ) -> io::Result<()> {
-    let response = match read_request(&mut stream).await? {
-        Some((head, body)) => answer(
-            engine,
-            &head,
-            &body,
-            devices,
-            status,
-            port,
-            reply_on,
-            now_ms(),
-        ),
-        None => refusal(Reject::BadRequest.code()),
+    let answering = async {
+        let response = match read_request(&mut stream).await? {
+            Some((head, body)) => {
+                let answered = answer(
+                    engine,
+                    &head,
+                    &body,
+                    devices,
+                    status,
+                    port,
+                    reply_on,
+                    now_ms(),
+                );
+                match answered {
+                    Answer::Full(response) => response,
+                    Answer::Events { cookie, reply } => match streams.try_acquire_owned() {
+                        Ok(slot) => return Ok(Some((slot, cookie, reply))),
+                        Err(_) => refusal(503),
+                    },
+                }
+            }
+            None => refusal(Reject::BadRequest.code()),
+        };
+        stream.write_all(&response).await?;
+        stream.shutdown().await?;
+        Ok::<_, io::Error>(None)
     };
-    stream.write_all(&response).await?;
-    stream.shutdown().await
+    let events = tokio::time::timeout(TIMEOUT, answering)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out"))??;
+    let Some((_slot, cookie, reply)) = events else {
+        return Ok(());
+    };
+    drop(permit);
+    tokio::time::timeout(TIMEOUT, stream.write_all(&events_head()))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out"))??;
+    stream_events(stream, engine, devices, &cookie, reply).await
+}
+
+/// Sends the status over `stream` whenever it changes, until the phone hangs
+/// up, its device is revoked or the engine is gone.
+async fn stream_events<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    engine: &Engine,
+    devices: &Mutex<Devices>,
+    cookie: &str,
+    reply: bool,
+) -> io::Result<()> {
+    let (mut input, mut output) = tokio::io::split(stream);
+    // Before the first snapshot, so no change falls between the two.
+    let mut events = engine.subscribe();
+    let start = tokio::time::Instant::now();
+    let mut refresh = tokio::time::interval_at(start + EVENT_REFRESH, EVENT_REFRESH);
+    let mut ping = tokio::time::interval_at(start + EVENT_PING, EVENT_PING);
+    let mut sent = String::new();
+    let mut pinging = false;
+    let mut chunk = [0; 256];
+    loop {
+        if lock(devices).check(cookie, now_ms()).is_none() {
+            return Ok(());
+        }
+        let frame = if pinging {
+            Some(b": ping\n\n".to_vec())
+        } else {
+            let body = status_json(engine, reply, now_ms()).to_string();
+            (body != sent).then(|| {
+                sent = body;
+                event_frame(&sent)
+            })
+        };
+        if let Some(frame) = frame {
+            let write = async {
+                output.write_all(&frame).await?;
+                output.flush().await
+            };
+            // A phone that stopped reading must not hold its place.
+            tokio::time::timeout(TIMEOUT, write)
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        }
+        pinging = loop {
+            tokio::select! {
+                event = events.recv() => match event {
+                    Ok(_) | Err(RecvError::Lagged(_)) => {
+                        tokio::time::sleep(EVENT_DEBOUNCE).await;
+                        // The rebuild covers whatever piled up meanwhile.
+                        events = events.resubscribe();
+                        break false;
+                    }
+                    Err(RecvError::Closed) => return Ok(()),
+                },
+                _ = refresh.tick() => break false,
+                _ = ping.tick() => break true,
+                // Hanging up frees the stream's place at once.
+                read = input.read(&mut chunk) => {
+                    if read? == 0 {
+                        return Ok(());
+                    }
+                }
+            }
+        };
+    }
 }
 
 /// The head and the body of the request, or `None` if it is cut short or too
@@ -479,6 +587,8 @@ enum Route {
     /// `/pair?c=<code>`: trades a pairing code for a cookie.
     Pair,
     Status,
+    /// The status, pushed as Server-Sent Events.
+    Events,
     Tail(PaneId),
     Diff(PaneId),
     Reply(PaneId),
@@ -540,6 +650,7 @@ fn parse_head(head: &[u8], port: u16) -> Result<Req, Reject> {
         "/" => Route::Page,
         "/pair" => Route::Pair,
         "/api/status" => Route::Status,
+        "/api/events" => Route::Events,
         _ => pane_route(path).ok_or(Reject::NotFound)?,
     };
     if (method == "POST") != matches!(route, Route::Reply(_)) {
@@ -764,7 +875,7 @@ fn diff_json(engine: &Engine, pane: PaneId) -> Vec<u8> {
 /// either a line of text, a key, or the id of a menu with the option to
 /// choose or `cancel`. A menu is checked by its id instead of by `since`.
 #[derive(Deserialize)]
-struct Answer {
+struct ReplyBody {
     since: u64,
     text: Option<String>,
     key: Option<String>,
@@ -776,7 +887,7 @@ struct Answer {
 /// Passes an answer on to the pane, unless it has moved on since the page
 /// looked.
 fn reply_to(engine: &Engine, pane: PaneId, body: &[u8]) -> Vec<u8> {
-    let Ok(answer) = serde_json::from_slice::<Answer>(body) else {
+    let Ok(answer) = serde_json::from_slice::<ReplyBody>(body) else {
         return refusal(400);
     };
     let choosing = answer.choose.is_some() || answer.cancel.is_some();
@@ -833,6 +944,7 @@ fn response(code: u16, ctype: &str, extra_headers: &str, body: &[u8]) -> Vec<u8>
         405 => "Method Not Allowed",
         409 => "Conflict",
         422 => "Unprocessable Content",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let mut out = format!(
@@ -851,13 +963,40 @@ fn response(code: u16, ctype: &str, extra_headers: &str, body: &[u8]) -> Vec<u8>
     out
 }
 
+/// The head of an event stream, with the delay before a phone reconnects.
+fn events_head() -> Vec<u8> {
+    b"HTTP/1.1 200 OK\r\n\
+      Content-Type: text/event-stream\r\n\
+      Cache-Control: no-store\r\n\
+      Referrer-Policy: no-referrer\r\n\
+      X-Content-Type-Options: nosniff\r\n\
+      X-Accel-Buffering: no\r\n\
+      Connection: keep-alive\r\n\r\n\
+      retry: 3000\n\n"
+        .to_vec()
+}
+
+/// One event carrying `json`, which must be on a single line.
+fn event_frame(json: &str) -> Vec<u8> {
+    debug_assert!(!json.contains('\n'), "an event's data must be one line");
+    format!("data: {json}\n\n").into_bytes()
+}
+
 /// The page shown to a phone whose code is used up or expired.
 const NOT_PAIRED: &str = "<!doctype html><meta charset=utf-8>\
 <meta name=viewport content=\"width=device-width,initial-scale=1\">\
 <title>octo</title><p>This code has expired or was already used. \
 Scan the QR code in octo again.";
 
-/// The response to the request starting with `head`. Everything but the page
+/// How a request is answered.
+enum Answer {
+    /// A whole response, after which the connection is closed.
+    Full(Vec<u8>),
+    /// A stream of status events for the device holding `cookie`.
+    Events { cookie: String, reply: bool },
+}
+
+/// The answer to the request starting with `head`. Everything but the page
 /// itself needs a paired device's cookie.
 #[allow(clippy::too_many_arguments)]
 fn answer(
@@ -869,14 +1008,17 @@ fn answer(
     port: u16,
     reply_on: bool,
     now_ms: u64,
-) -> Vec<u8> {
+) -> Answer {
     let req = match parse_head(head, port) {
         Ok(req) => req,
-        Err(reject) => return refusal(reject.code()),
+        Err(reject) => return Answer::Full(refusal(reject.code())),
     };
     match req.route {
-        Route::Page => return response(200, "text/html; charset=utf-8", "", PAGE.as_bytes()),
-        Route::Pair => return pair(devices, status, &req, port, now_ms),
+        Route::Page => {
+            let page = response(200, "text/html; charset=utf-8", "", PAGE.as_bytes());
+            return Answer::Full(page);
+        }
+        Route::Pair => return Answer::Full(pair(devices, status, &req, port, now_ms)),
         _ => {}
     }
     let paired = req
@@ -884,9 +1026,15 @@ fn answer(
         .as_deref()
         .and_then(|cookie| lock(devices).check(cookie, now_ms));
     let Some(device_reply) = paired else {
-        return refusal(403);
+        return Answer::Full(refusal(403));
     };
-    match req.route {
+    let full = match req.route {
+        Route::Events => {
+            return Answer::Events {
+                cookie: req.cookie.unwrap_or_default(),
+                reply: reply_on && device_reply,
+            };
+        }
         Route::Page | Route::Pair => refusal(404),
         Route::Status => {
             let body = status_json(engine, reply_on && device_reply, now_ms).to_string();
@@ -900,7 +1048,8 @@ fn answer(
         Route::Reply(_) if !reply_on => refusal(404),
         Route::Reply(_) if !device_reply || !req.reply_header => refusal(403),
         Route::Reply(pane) => reply_to(engine, pane, body),
-    }
+    };
+    Answer::Full(full)
 }
 
 /// Trades a pairing code for a cookie, or says to scan again.
@@ -1055,6 +1204,14 @@ mod tests {
         assert_eq!(diff.route, Route::Diff(PaneId(3)));
     }
 
+    #[test]
+    fn parses_the_events_route() {
+        let events = req("GET /api/events HTTP/1.1").unwrap();
+        assert_eq!(events.route, Route::Events);
+        let post = req("POST /api/events HTTP/1.1");
+        assert_eq!(post, Err(Reject::Method));
+    }
+
     fn body_of(response: &[u8]) -> (String, String) {
         let text = String::from_utf8(response.to_vec()).unwrap();
         let (head, body) = text.split_once("\r\n\r\n").unwrap();
@@ -1180,6 +1337,31 @@ mod tests {
     }
 
     #[test]
+    fn event_frame_is_one_data_line() {
+        let body = json!({ "name": "a\nb" }).to_string();
+        let frame = String::from_utf8(event_frame(&body)).unwrap();
+        assert_eq!(frame, "data: {\"name\":\"a\\nb\"}\n\n");
+    }
+
+    #[test]
+    fn event_frame_follows_an_open_ended_head() {
+        let head = String::from_utf8(events_head()).unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+        for header in [
+            "Content-Type: text/event-stream",
+            "Cache-Control: no-store",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Accel-Buffering: no",
+            "Connection: keep-alive",
+        ] {
+            assert!(head.contains(&format!("\r\n{header}\r\n")), "{header}");
+        }
+        assert!(!head.contains("Content-Length"));
+        assert!(head.ends_with("\r\n\r\nretry: 3000\n\n"));
+    }
+
+    #[test]
     fn token_must_match_exactly() {
         assert!(token_ok("abc", "abc"));
         assert!(!token_ok("abd", "abc"));
@@ -1274,6 +1456,115 @@ mod tests {
 
         assert_eq!(web.set(false).await, WebStatus::default());
         refused(address).await;
+    }
+
+    /// Asks `address` for the event stream as the device holding `token`.
+    async fn open_events(address: &str, token: &str) -> TcpStream {
+        let port = address.rsplit(':').next().unwrap();
+        let request = format!("GET /api/events HTTP/1.1\r\nCookie: octo_{port}={token}\r\n\r\n");
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream
+    }
+
+    async fn closed(stream: &mut TcpStream) {
+        let mut rest = Vec::new();
+        let read = stream.read_to_end(&mut rest);
+        // A reset is as good as an end.
+        let _ = tokio::time::timeout(Duration::from_secs(15), read)
+            .await
+            .expect("the stream stayed open");
+    }
+
+    #[tokio::test]
+    async fn events_stream_a_snapshot_then_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut web = control(dir.path(), 0);
+        let status = web.set(true).await;
+        let address = address_of(status.url.as_deref().unwrap());
+        let token = pair_over_http(&web, address, false).await;
+        let mut stream = open_events(address, &token).await;
+        let first = read_until(&mut stream, "\"panes\":[]").await;
+        assert!(first.starts_with("HTTP/1.1 200 OK\r\n"), "{first}");
+        assert!(first.contains("text/event-stream"), "{first}");
+        let id = web
+            .engine
+            .spawn(SpawnRequest {
+                command: vec!["sleep".into(), "30".into()],
+                ..SpawnRequest::profile("pushed")
+            })
+            .unwrap();
+        read_until(&mut stream, "\"profile\":\"pushed\"").await;
+        web.engine.close(id).ok();
+    }
+
+    #[tokio::test]
+    async fn events_end_when_device_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut web = control(dir.path(), 0);
+        let status = web.set(true).await;
+        let address = address_of(status.url.as_deref().unwrap()).to_owned();
+        let token = pair_over_http(&web, &address, false).await;
+        let mut stream = open_events(&address, &token).await;
+        read_until(&mut stream, "data:").await;
+        web.apply(WebOp::Revoke(None)).await;
+        web.engine.create_workspace(Some("secret".into()), None);
+        let mut rest = String::new();
+        let read = stream.read_to_string(&mut rest);
+        tokio::time::timeout(Duration::from_secs(15), read)
+            .await
+            .expect("the stream stayed open")
+            .unwrap();
+        assert!(!rest.contains("secret"), "{rest}");
+    }
+
+    #[tokio::test]
+    async fn events_end_when_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut web = control(dir.path(), 0);
+        let status = web.set(true).await;
+        let address = address_of(status.url.as_deref().unwrap());
+        let token = pair_over_http(&web, address, false).await;
+        let mut stream = open_events(address, &token).await;
+        read_until(&mut stream, "data:").await;
+        web.set(false).await;
+        closed(&mut stream).await;
+    }
+
+    #[tokio::test]
+    async fn fifth_stream_gets_503() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut web = control(dir.path(), 0);
+        let status = web.set(true).await;
+        let address = address_of(status.url.as_deref().unwrap());
+        let token = pair_over_http(&web, address, false).await;
+        let mut open = Vec::new();
+        for _ in 0..MAX_STREAMS {
+            let mut stream = open_events(address, &token).await;
+            read_until(&mut stream, "data:").await;
+            open.push(stream);
+        }
+        let mut fifth = open_events(address, &token).await;
+        let mut reply = String::new();
+        fifth.read_to_string(&mut reply).await.unwrap();
+        assert!(
+            reply.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{reply}"
+        );
+
+        // Hanging up gives the place back.
+        open.pop();
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut stream = open_events(address, &token).await;
+            let mut start = [0; 12];
+            stream.read_exact(&mut start).await.unwrap();
+            if &start == b"HTTP/1.1 200" {
+                break;
+            }
+            assert!(Instant::now() < until, "the place was never freed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test]
@@ -1413,7 +1704,7 @@ mod tests {
         }
 
         fn ask(&self, head: &str, body: &[u8], reply_on: bool) -> String {
-            let out = answer(
+            let answered = answer(
                 &self.engine,
                 head.as_bytes(),
                 body,
@@ -1423,6 +1714,9 @@ mod tests {
                 reply_on,
                 now_ms(),
             );
+            let Answer::Full(out) = answered else {
+                panic!("expected a whole response");
+            };
             String::from_utf8(out).unwrap()
         }
 
@@ -1500,6 +1794,36 @@ mod tests {
         // A cookie of another session's port is no use here.
         let other = format!("Cookie: octo_9={token}\r\n");
         assert!(rig.get("/api/status", &other).starts_with("HTTP/1.1 403"));
+    }
+
+    #[test]
+    fn events_need_a_paired_device() {
+        let rig = Rig::new();
+        assert!(rig.get("/api/events", "").starts_with("HTTP/1.1 403"));
+        let guess = "Cookie: octo_7878=guess\r\n";
+        assert!(rig.get("/api/events", guess).starts_with("HTTP/1.1 403"));
+        for (device, on, want) in [
+            (false, true, false),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let token = rig.pair(device);
+            let head = format!("GET /api/events HTTP/1.1\r\nCookie: octo_7878={token}\r\n\r\n");
+            let answered = answer(
+                &rig.engine,
+                head.as_bytes(),
+                b"",
+                &rig.devices,
+                &rig.status,
+                7878,
+                on,
+                now_ms(),
+            );
+            let Answer::Events { cookie, reply } = answered else {
+                panic!("expected a stream");
+            };
+            assert_eq!((cookie, reply), (token, want));
+        }
     }
 
     #[test]
@@ -1644,6 +1968,81 @@ mod tests {
         engine.shutdown();
     }
 
+    /// Reads from `stream` until what has arrived contains `want`.
+    async fn read_until(stream: &mut (impl AsyncRead + Unpin), want: &str) -> String {
+        let mut got = Vec::new();
+        let read = async {
+            let mut chunk = [0; 1024];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "closed before {want}");
+                got.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&got);
+                if text.contains(want) && text.ends_with("\n\n") {
+                    return text.into_owned();
+                }
+            }
+        };
+        // Longer than a ping takes, on the paused clock too.
+        let read = tokio::time::timeout(Duration::from_secs(30), read).await;
+        read.unwrap_or_else(|_| panic!("never received {want}"))
+    }
+
+    #[tokio::test]
+    async fn stream_sends_a_snapshot_then_changes() {
+        let rig = Rig::new();
+        let token = rig.pair(false);
+        let (server, mut phone) = tokio::io::duplex(64 * 1024);
+        let streaming = stream_events(server, &rig.engine, &rig.devices, &token, false);
+        let watching = async {
+            let first = read_until(&mut phone, "\"panes\":[]").await;
+            assert!(first.starts_with("data: {"), "{first}");
+            rig.engine.create_workspace(Some("pushed".into()), None);
+            read_until(&mut phone, "pushed").await;
+            drop(phone);
+        };
+        let (ended, ()) = tokio::join!(streaming, watching);
+        ended.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_pings_and_skips_an_unchanged_status() {
+        let rig = Rig::new();
+        let token = rig.pair(false);
+        let (server, mut phone) = tokio::io::duplex(64 * 1024);
+        let streaming = stream_events(server, &rig.engine, &rig.devices, &token, false);
+        let watching = async {
+            let mut got = read_until(&mut phone, "data:").await;
+            if !got.contains(": ping") {
+                got += &read_until(&mut phone, ": ping").await;
+            }
+            assert_eq!(got.matches("data:").count(), 1, "{got}");
+            drop(phone);
+        };
+        let (ended, ()) = tokio::join!(streaming, watching);
+        ended.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_ends_when_the_device_is_revoked() {
+        let rig = Rig::new();
+        let token = rig.pair(false);
+        let (server, mut phone) = tokio::io::duplex(64 * 1024);
+        let streaming = stream_events(server, &rig.engine, &rig.devices, &token, false);
+        let watching = async {
+            read_until(&mut phone, "data:").await;
+            lock(&rig.devices).revoke(None).unwrap();
+            let mut rest = String::new();
+            phone.read_to_string(&mut rest).await.unwrap();
+            assert_eq!(rest, "");
+        };
+        let both = async { tokio::join!(streaming, watching) };
+        let (ended, ()) = tokio::time::timeout(Duration::from_secs(60), both)
+            .await
+            .unwrap();
+        ended.unwrap();
+    }
+
     #[test]
     fn page_sends_no_token() {
         assert!(!PAGE.contains("?t="), "the page still builds a token query");
@@ -1661,6 +2060,12 @@ mod tests {
         ] {
             assert!(!PAGE.contains(sink), "the page uses {sink}");
         }
+    }
+
+    #[test]
+    fn page_listens_for_events() {
+        assert!(PAGE.contains(r#"EventSource("/api/events")"#));
+        assert!(PAGE.contains(r#""/api/status""#));
     }
 
     #[test]

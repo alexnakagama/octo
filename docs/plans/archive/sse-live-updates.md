@@ -1,3 +1,4 @@
+Status: done 2026-12-16
 # Live updates for the phone view (SSE)
 **Goal:** The phone page gets `/api/status` pushed over a long-lived `GET /api/events`
 (Server-Sent Events) instead of polling every 2 s; polling stays as the fallback.

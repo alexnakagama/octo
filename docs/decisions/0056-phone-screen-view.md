@@ -1,6 +1,7 @@
 # ADR 0056: Phone screen view with colors and diff
 
-Status: Accepted
+Status: Accepted. Amended by [ADR 0059](0059-phone-live-updates.md) (SSE replaces
+polling, which stays as the fallback).
 Date: 2026-12-15
 Amends: [ADR 0051](0051-phone-view.md) (phone view)
 Extends: [ADR 0055](0055-device-pairing.md) (device pairing),
@@ -40,7 +41,8 @@ gains per pane `"changes": {"added","removed","files"}` or `null`. The page show
 "Diff" button with `+added −removed` only when `changes` is set, fetches the diff once
 per open, and colors lines by prefix (`add`, `del`, `hunk`, `file`).
 
-Polling stays at 2 s; SSE is out of scope.
+Polling stays at 2 s; SSE is out of scope (added later in
+[ADR 0059](0059-phone-live-updates.md)).
 
 ## Consequences
 

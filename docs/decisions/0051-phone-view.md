@@ -6,7 +6,9 @@ Status: Accepted. Amended by [ADR 0052](0052-phone-reply.md),
 are replaced by paired devices), [ADR 0056](0056-phone-screen-view.md)
 (the tail is styled JSON; adds a diff route) and
 [ADR 0057](0057-phone-menu-choice.md) (the status carries an agent's menu).
-Extended by [ADR 0058](0058-push-notifications.md) (the page opens at `#pane=<id>`)
+Extended by [ADR 0058](0058-push-notifications.md) (the page opens at `#pane=<id>`).
+Amended by [ADR 0059](0059-phone-live-updates.md) (the status is pushed over an event
+stream; polling is the fallback).
 Date: 2026-12-14
 Extends: [ADR 0001](0001-process-architecture.md) (client/server),
 [ADR 0009](0009-config-file.md) (config file),
