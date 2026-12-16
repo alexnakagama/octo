@@ -1,3 +1,4 @@
+Status: done 2026-12-16
 # Phone: full-screen agent view with quick-reply chips
 **Goal:** Tapping an agent card on the phone view opens it full screen (back header, terminal tail, reply box pinned above the keyboard), replacing the inline expand; one-tap quick-reply chips sit above the reply box.
 **ADR:** builds on `docs/decisions/0052-phone-reply.md`, `0057-phone-menu-choice.md`, `0062-phone-spawn.md`; new ADR 0063 at the end.

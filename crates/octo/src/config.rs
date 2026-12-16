@@ -65,6 +65,8 @@ pub struct Web {
     pub allow_lan_reply: bool,
     /// Lets the page start agents; needs `reply` too. Default off.
     pub spawn: bool,
+    /// One-tap replies the page offers above the reply box. Empty offers none.
+    pub quick_replies: Vec<String>,
 }
 
 impl Default for Web {
@@ -76,6 +78,9 @@ impl Default for Web {
             reply: false,
             allow_lan_reply: false,
             spawn: false,
+            quick_replies: ["continue", "yes", "run the tests", "commit"]
+                .map(str::to_owned)
+                .to_vec(),
         }
     }
 }
@@ -148,6 +153,7 @@ struct RawWeb {
     reply: Option<bool>,
     allow_lan_reply: Option<bool>,
     spawn: Option<bool>,
+    quick_replies: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -372,7 +378,33 @@ fn parse_web(raw: RawWeb) -> Result<Web> {
         reply: raw.reply.unwrap_or(default.reply),
         allow_lan_reply: raw.allow_lan_reply.unwrap_or(default.allow_lan_reply),
         spawn: raw.spawn.unwrap_or(default.spawn),
+        quick_replies: match raw.quick_replies {
+            Some(replies) => parse_quick_replies(replies)?,
+            None => default.quick_replies,
+        },
     })
+}
+
+fn parse_quick_replies(replies: Vec<String>) -> Result<Vec<String>> {
+    if replies.len() > 8 {
+        bail!("web quick_replies has {} entries: at most 8", replies.len());
+    }
+    replies
+        .into_iter()
+        .map(|reply| {
+            if reply.chars().any(char::is_control) {
+                bail!("web quick_replies has an entry with a control character");
+            }
+            let reply = reply.trim();
+            if reply.is_empty() {
+                bail!("web quick_replies has an empty entry");
+            }
+            if reply.chars().count() > 40 {
+                bail!("web quick_replies entry `{reply}` is over 40 characters");
+            }
+            Ok(reply.to_owned())
+        })
+        .collect()
 }
 
 fn parse_icons(style: Option<&str>, raw: Vec<RawIcon>) -> Result<IconSet> {
@@ -433,7 +465,7 @@ mod tests {
     #[test]
     fn the_web_section_is_read() {
         let config = parse(
-            "[web]\nenabled = true\nport = 0\nbind = \"::1\"\nreply = true\nallow_lan_reply = true\nspawn = true",
+            "[web]\nenabled = true\nport = 0\nbind = \"::1\"\nreply = true\nallow_lan_reply = true\nspawn = true\nquick_replies = [\" go on \"]",
         )
         .unwrap();
         assert_eq!(
@@ -445,6 +477,7 @@ mod tests {
                 reply: true,
                 allow_lan_reply: true,
                 spawn: true,
+                quick_replies: vec!["go on".to_owned()],
             }
         );
         let config = parse("[web]\nenabled = true").unwrap();
@@ -462,6 +495,20 @@ mod tests {
         assert!(error("[web]\nbind = \"localhost\"").contains("invalid web bind `localhost`"));
         assert!(error("[web]\nport = 70000").contains("port"));
         assert!(error("[web]\ntoken = \"x\"").contains("token"));
+    }
+
+    #[test]
+    fn web_quick_replies_are_checked() {
+        let replies = |list: &str| format!("[web]\nquick_replies = [{list}]");
+        let none = parse(&replies("")).unwrap();
+        assert!(none.web.quick_replies.is_empty());
+        let long = "é".repeat(40);
+        parse(&replies(&format!("\"{long}\""))).unwrap();
+        assert!(error(&replies(&format!("\"{long}x\""))).contains("over 40"));
+        assert!(error(&replies(&"\"a\",".repeat(9))).contains("at most 8"));
+        assert!(error(&replies("\"\"")).contains("empty entry"));
+        assert!(error(&replies("\"   \"")).contains("empty entry"));
+        assert!(error(&replies(r#""a\nb""#)).contains("control character"));
     }
 
     #[test]

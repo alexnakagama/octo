@@ -45,6 +45,7 @@ async fn start(notifier: Notifier, web: Option<bool>) -> (tempfile::TempDir, Pat
             reply,
             allow_lan_reply: false,
             spawn: false,
+            quick_replies: Vec::new(),
             devices_path: dir.path().join("web-devices"),
         }),
         push: None,

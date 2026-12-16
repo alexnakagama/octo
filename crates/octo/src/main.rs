@@ -518,6 +518,7 @@ async fn server(
             reply: config.web.reply,
             allow_lan_reply: config.web.allow_lan_reply,
             spawn: config.web.spawn,
+            quick_replies: config.web.quick_replies,
             devices_path: paths::web_devices_path(session),
         }),
     })

@@ -259,6 +259,7 @@ bind = "0.0.0.0"              # IP address to listen on, or "tailscale"
 reply = false                 # let the page type into agents
 allow_lan_reply = false       # serve replies beyond tailscale/loopback
 spawn = false                 # let the page start agents; needs reply too
+quick_replies = ["continue", "yes", "run the tests", "commit"]  # one-tap replies; [] hides them
 
 [push]                        # phone notifications through ntfy; off without a url
 url = "https://ntfy.sh/octo-REPLACE-WITH-A-LONG-RANDOM-STRING"
@@ -309,9 +310,10 @@ or installed. To turn the check off, set `update_check = false` or
 or off. It is plain HTTP, and it shows your agents'
 screens, so use it only on a network you trust or over Tailscale
 ([ADR 0051](docs/decisions/0051-phone-view.md)).
-Tapping an agent shows its screen with the terminal's colors, and a "Diff" button
-shows the changes in its worktree, read-only and cut at 256 KiB
-([ADR 0056](docs/decisions/0056-phone-screen-view.md)).
+Tapping an agent opens it full screen, with its screen in the terminal's colors and a
+"Diff" button that shows the changes in its worktree, read-only and cut at 256 KiB
+([ADR 0056](docs/decisions/0056-phone-screen-view.md)). `‹` or the phone's back gesture
+returns to the list.
 The list of agents updates live while the page is open, at no extra setup or cost.
 Up to 4 pages can stream at once; any more refresh every 2 s instead, as does a page
 whose stream fails ([ADR 0059](docs/decisions/0059-phone-live-updates.md)).
@@ -328,7 +330,10 @@ pairing limits how long a leaked credential lasts, not who can read the traffic;
 Tailscale ([ADR 0055](docs/decisions/0055-device-pairing.md)).
 
 With `reply = true` the page can also send a prompt to an agent, or answer its
-permission prompt with 1, 2, 3 or Deny, on devices paired as can-reply. **Warning:** anyone who gets a pairing code or a device cookie, from a
+permission prompt with 1, 2, 3 or Deny, on devices paired as can-reply. The reply box
+is pinned to the bottom of the agent's full-screen view, with one-tap chips above it
+that send the phrases in `quick_replies` (up to 8, each at most 40 characters). The chips
+are hidden while the agent shows a menu or a permission prompt. **Warning:** anyone who gets a pairing code or a device cookie, from a
 screenshot or from the network's traffic, can then run commands on your computer
 through your agents. Replies are served only with `bind = "tailscale"` or a loopback
 address (`127.0.0.1`, `::1`). On any other bind the page does not start, and the

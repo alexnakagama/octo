@@ -40,7 +40,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0047](decisions/0047-codex-support.md) (Codex hook and resume),
 [0048](decisions/0048-codex-approvals.md) (Codex approval prompts and hooks),
 [0051](decisions/0051-phone-view.md) (phone view),
-[0052](decisions/0052-phone-reply.md) (phone reply).
+[0052](decisions/0052-phone-reply.md) (phone reply),
+[0063](decisions/0063-phone-agent-view.md) (phone agent view and quick replies).
 
 ## Processes
 

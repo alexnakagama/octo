@@ -131,6 +131,8 @@ pub struct WebConfig {
     pub allow_lan_reply: bool,
     /// Lets the page start agents; only with `reply`.
     pub spawn: bool,
+    /// One-tap replies the page offers where it may reply.
+    pub quick_replies: Vec<String>,
     /// The file the paired devices are saved in.
     pub devices_path: PathBuf,
 }
@@ -341,6 +343,7 @@ impl WebControl {
                 reply: config.reply,
                 spawn: config.reply && config.spawn,
             },
+            config.quick_replies.as_slice().into(),
         )));
         Ok(WebStatus {
             enabled: true,
@@ -368,6 +371,7 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn accept(
     listener: TcpListener,
     engine: Engine,
@@ -376,6 +380,7 @@ async fn accept(
     status: Arc<watch::Sender<WebStatus>>,
     port: u16,
     gates: Gates,
+    quick: Arc<[String]>,
 ) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let streams = Arc::new(Semaphore::new(MAX_STREAMS));
@@ -392,9 +397,11 @@ async fn accept(
                 let actions = Arc::clone(&actions);
                 let status = Arc::clone(&status);
                 let streams = Arc::clone(&streams);
+                let quick = Arc::clone(&quick);
                 connections.spawn(async move {
                     let served = serve(
                         stream, permit, streams, &engine, &devices, &actions, &status, port, gates,
+                        &quick,
                     );
                     if let Err(e) = served.await {
                         tracing::debug!("web connection ended: {e}");
@@ -426,6 +433,7 @@ async fn serve(
     status: &watch::Sender<WebStatus>,
     port: u16,
     gates: Gates,
+    quick: &[String],
 ) -> io::Result<()> {
     let answering = async {
         let response = match read_request(&mut stream).await? {
@@ -439,6 +447,7 @@ async fn serve(
                     status,
                     port,
                     gates,
+                    quick,
                     now_ms(),
                 );
                 match answered {
@@ -465,7 +474,7 @@ async fn serve(
     tokio::time::timeout(TIMEOUT, stream.write_all(&events_head()))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out"))??;
-    stream_events(stream, engine, devices, &cookie, gates).await
+    stream_events(stream, engine, devices, &cookie, gates, quick).await
 }
 
 /// Sends the status over `stream` whenever it changes, until the phone hangs
@@ -476,6 +485,7 @@ async fn stream_events<S: AsyncRead + AsyncWrite + Unpin>(
     devices: &Mutex<Devices>,
     cookie: &str,
     gates: Gates,
+    quick: &[String],
 ) -> io::Result<()> {
     let (mut input, mut output) = tokio::io::split(stream);
     // Before the first snapshot, so no change falls between the two.
@@ -493,7 +503,7 @@ async fn stream_events<S: AsyncRead + AsyncWrite + Unpin>(
         let frame = if pinging {
             Some(b": ping\n\n".to_vec())
         } else {
-            let body = status_json(engine, gates.reply, gates.spawn, now_ms()).to_string();
+            let body = status_json(engine, gates.reply, gates.spawn, quick, now_ms()).to_string();
             (body != sent).then(|| {
                 sent = body;
                 event_frame(&sent)
@@ -784,7 +794,8 @@ fn token_ok(given: &str, want: &str) -> bool {
 }
 
 /// The workspaces and panes as the page shows them.
-fn status_json(engine: &Engine, reply: bool, spawn: bool, now_ms: u64) -> Value {
+fn status_json(engine: &Engine, reply: bool, spawn: bool, quick: &[String], now_ms: u64) -> Value {
+    let quick = if reply { quick } else { &[] };
     let mut profiles = if spawn { engine.profiles() } else { Vec::new() };
     profiles.retain(|name| name != "shell");
     let workspaces: Vec<Value> = engine
@@ -807,6 +818,7 @@ fn status_json(engine: &Engine, reply: bool, spawn: bool, now_ms: u64) -> Value 
         "reply": reply,
         "spawn": spawn,
         "profiles": profiles,
+        "quick_replies": quick,
     })
 }
 
@@ -1123,6 +1135,7 @@ fn answer(
     status: &watch::Sender<WebStatus>,
     port: u16,
     gates: Gates,
+    quick: &[String],
     now_ms: u64,
 ) -> Answer {
     let req = match parse_head(head, port) {
@@ -1161,7 +1174,7 @@ fn answer(
         }
         Route::Page | Route::Pair | Route::Act(_) => refusal(404),
         Route::Status => {
-            let body = status_json(engine, allowed.reply, allowed.spawn, now_ms).to_string();
+            let body = status_json(engine, allowed.reply, allowed.spawn, quick, now_ms).to_string();
             response(200, "application/json", "", body.as_bytes())
         }
         Route::Tail(pane) => match tail_json(engine, pane, TAIL_LINES) {
@@ -1561,6 +1574,7 @@ mod tests {
             reply: false,
             allow_lan_reply: false,
             spawn: false,
+            quick_replies: Vec::new(),
             devices_path: dir.join("state/web-devices"),
         };
         WebControl::new(
@@ -1849,6 +1863,7 @@ mod tests {
             reply: true,
             allow_lan_reply: false,
             spawn: false,
+            quick_replies: Vec::new(),
             devices_path: dir.path().join("state/web-devices"),
         };
         let engine = Engine::new(EngineConfig::default());
@@ -1874,12 +1889,22 @@ mod tests {
             profiles: vec![profile("claude"), profile("shell"), profile("codex")],
             ..EngineConfig::default()
         });
-        let off = status_json(&engine, true, false, 0);
+        let off = status_json(&engine, true, false, &[], 0);
         assert_eq!(off["spawn"], false);
         assert_eq!(off["profiles"], json!([]));
-        let on = status_json(&engine, true, true, 0);
+        let on = status_json(&engine, true, true, &[], 0);
         assert_eq!(on["spawn"], true);
         assert_eq!(on["profiles"], json!(["claude", "codex"]));
+    }
+
+    #[test]
+    fn status_offers_quick_replies_only_with_reply() {
+        let engine = Engine::new(EngineConfig::default());
+        let quick = ["continue".to_owned(), "yes".to_owned()];
+        let off = status_json(&engine, false, false, &quick, 0);
+        assert_eq!(off["quick_replies"], json!([]));
+        let on = status_json(&engine, true, false, &quick, 0);
+        assert_eq!(on["quick_replies"], json!(["continue", "yes"]));
     }
 
     /// A device store and status, and a way to ask `answer` things.
@@ -1922,6 +1947,7 @@ mod tests {
                 &self.status,
                 7878,
                 gates,
+                &[],
                 now_ms(),
             );
             let Answer::Full(out) = answered else {
@@ -2031,6 +2057,7 @@ mod tests {
                     reply: on,
                     spawn: false,
                 },
+                &[],
                 now_ms(),
             );
             let Answer::Events { cookie, gates } = answered else {
@@ -2370,11 +2397,11 @@ mod tests {
             }
         };
         wait_for("Esc to cancel").await;
-        let status = status_json(engine, true, false, now_ms());
+        let status = status_json(engine, true, false, &[], now_ms());
         assert_eq!(status["panes"][0]["menu"], Value::Null);
 
         engine.hook(id, HookEvent::Waiting, None, None).unwrap();
-        let status = status_json(engine, true, false, now_ms());
+        let status = status_json(engine, true, false, &[], now_ms());
         let menu = &status["panes"][0]["menu"];
         assert_eq!(menu["selected"], 0);
         assert_eq!(
@@ -2441,7 +2468,7 @@ mod tests {
         let rig = Rig::new();
         let token = rig.pair(false);
         let (server, mut phone) = tokio::io::duplex(64 * 1024);
-        let streaming = stream_events(server, &rig.engine, &rig.devices, &token, READ_ONLY);
+        let streaming = stream_events(server, &rig.engine, &rig.devices, &token, READ_ONLY, &[]);
         let watching = async {
             let first = read_until(&mut phone, "\"panes\":[]").await;
             assert!(first.starts_with("data: {"), "{first}");
@@ -2458,7 +2485,7 @@ mod tests {
         let rig = Rig::new();
         let token = rig.pair(false);
         let (server, mut phone) = tokio::io::duplex(64 * 1024);
-        let streaming = stream_events(server, &rig.engine, &rig.devices, &token, READ_ONLY);
+        let streaming = stream_events(server, &rig.engine, &rig.devices, &token, READ_ONLY, &[]);
         let watching = async {
             let mut got = read_until(&mut phone, "data:").await;
             if !got.contains(": ping") {
@@ -2476,7 +2503,7 @@ mod tests {
         let rig = Rig::new();
         let token = rig.pair(false);
         let (server, mut phone) = tokio::io::duplex(64 * 1024);
-        let streaming = stream_events(server, &rig.engine, &rig.devices, &token, READ_ONLY);
+        let streaming = stream_events(server, &rig.engine, &rig.devices, &token, READ_ONLY, &[]);
         let watching = async {
             read_until(&mut phone, "data:").await;
             lock(&rig.devices).revoke(None).unwrap();
@@ -2520,7 +2547,27 @@ mod tests {
     fn page_opens_the_linked_pane() {
         assert!(PAGE.contains(r"/^#pane=(\d+)$/.exec(location.hash)"));
         assert!(PAGE.contains("openLinked();"));
+        assert!(PAGE.contains(r##"history.pushState(state, "", "#pane=" + row.id)"##));
         assert!(PAGE.contains(r#"key: "stop""#));
+    }
+
+    #[test]
+    fn page_closes_the_view_on_back() {
+        assert!(PAGE.contains(r#"addEventListener("popstate", closeView)"#));
+        assert!(PAGE.contains(r#"event.key === "Escape") closeView();"#));
+    }
+
+    #[test]
+    fn page_tracks_the_visual_viewport() {
+        assert!(PAGE.contains(r#"visualViewport.addEventListener("resize", fitView)"#));
+        assert!(PAGE.contains("var(--vh, 100dvh)"));
+        assert!(PAGE.contains("new output"));
+    }
+
+    #[test]
+    fn page_sends_quick_replies() {
+        assert!(PAGE.contains("status.quick_replies"));
+        assert!(PAGE.contains("post(id, row, { text })"));
     }
 
     #[test]
@@ -2617,7 +2664,7 @@ mod tests {
         assert_eq!(tail_plain(&engine, PaneId(999), 2), None);
 
         let since = engine.panes()[0].state_since;
-        let status = status_json(&engine, false, false, since + 5_000);
+        let status = status_json(&engine, false, false, &[], since + 5_000);
         let pane = &status["panes"][0];
         assert_eq!(pane["id"], id.0);
         assert_eq!(pane["workspace"], ws.0);
