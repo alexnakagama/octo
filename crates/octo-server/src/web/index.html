@@ -132,7 +132,8 @@ pre .u { text-decoration: underline; }
 .reply .chips button { flex: none; border-radius: 22px; white-space: nowrap; }
 .keys { display: flex; flex: 1; gap: 8px; }
 .keys button { flex: 1; }
-.reply .stop { width: 100%; }
+.reply .stop, .reply .close { width: 100%; }
+.reply .close { border-color: var(--error); color: var(--error); }
 .options { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; }
 .options button { flex: 1; min-width: 48px; }
 .options .selected { border-color: var(--accent); }
@@ -457,6 +458,20 @@ function addReply(id, row) {
     }
   });
   row.buttons.push(row.stop);
+  row.close = el("button", "close", row.reply);
+  row.close.type = "button";
+  row.closing = 0;
+  disarmClose(row);
+  row.close.addEventListener("click", () => {
+    if (row.closing) {
+      disarmClose(row);
+      closeAgent(id, row);
+    } else {
+      row.close.textContent = "Delete agent? Tap again";
+      row.closing = setTimeout(() => disarmClose(row), 3000);
+    }
+  });
+  row.buttons.push(row.close);
   row.fixed = row.buttons.slice();
   row.options = el("div", "options", row.reply);
   row.menu = row.menuId = row.typing = null;
@@ -469,6 +484,42 @@ function disarm(row) {
   clearTimeout(row.armed);
   row.armed = 0;
   row.stop.textContent = "Stop";
+}
+
+function disarmClose(row) {
+  clearTimeout(row.closing);
+  row.closing = 0;
+  row.close.textContent = "Delete agent";
+}
+
+async function closeAgent(id, row) {
+  setSending(row, true);
+  setText(row.note, "");
+  const stop = new AbortController();
+  const limit = setTimeout(() => stop.abort(), 5000);
+  try {
+    const res = await fetch("/api/panes/" + id + "/close", {
+      method: "POST",
+      headers: { "X-Octo-Reply": "1" },
+      body: "{}",
+      signal: stop.signal,
+    });
+    if (res.status === 200 || res.status === 204) {
+      if (res.status === 200) setText(row.note, await res.text());
+      // The stream may have removed the row already, and another may be open.
+      if (opened === row) closeView();
+      refresh();
+    } else if (res.status === 422) {
+      setText(row.note, await res.text());
+    } else {
+      setText(row.note, "not deleted (" + res.status + ")");
+    }
+  } catch (e) {
+    setText(row.note, "no answer, check the list before trying again");
+  } finally {
+    clearTimeout(limit);
+    setSending(row, false);
+  }
 }
 
 // Rebuilt only for another list, so a poll doesn't reset the row's scroll.

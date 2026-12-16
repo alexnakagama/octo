@@ -1,6 +1,7 @@
 # ADR 0061: Stop a working agent from the phone
 
-Status: Accepted
+Status: Accepted (amended by [ADR 0066](0066-phone-close-agent.md): an agent can also be
+closed)
 Date: 2026-12-16
 Amends: [ADR 0052](0052-phone-reply.md) (reply from the phone view)
 

@@ -1,6 +1,7 @@
 # ADR 0063: Full-screen agent view and quick replies on the phone
 
-Status: Accepted
+Status: Accepted (amended by [ADR 0066](0066-phone-close-agent.md): a Delete button in the
+view)
 Date: 2026-12-16
 Extends: [ADR 0052](0052-phone-reply.md) (reply from the phone view),
 [ADR 0057](0057-phone-menu-choice.md) (menu choices from the phone),

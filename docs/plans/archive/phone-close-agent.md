@@ -1,3 +1,4 @@
+Status: done 2026-12-16
 # Close (delete) an agent from the phone view
 **Goal:** let a paired phone that may reply close an agent, the same as the TUI's `ClientMsg::Close`. No protocol change.
 **ADR:** amends [0061](../../decisions/0061-phone-stop.md) and [0063](../../decisions/0063-phone-agent-view.md)

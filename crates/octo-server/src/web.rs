@@ -656,6 +656,8 @@ enum Route {
     Tail(PaneId),
     Diff(PaneId),
     Reply(PaneId),
+    /// Closes a pane.
+    Close(PaneId),
     /// Starts an agent.
     Spawn,
     /// `/api/act/<token>`: a button of a push notification.
@@ -724,7 +726,12 @@ fn parse_head(head: &[u8], port: u16) -> Result<Req, Reject> {
             .or_else(|| pane_route(path))
             .ok_or(Reject::NotFound)?,
     };
-    if (method == "POST") != matches!(route, Route::Reply(_) | Route::Spawn | Route::Act(_)) {
+    if (method == "POST")
+        != matches!(
+            route,
+            Route::Reply(_) | Route::Close(_) | Route::Spawn | Route::Act(_)
+        )
+    {
         return Err(Reject::Method);
     }
     let code = query
@@ -764,7 +771,7 @@ fn parse_head(head: &[u8], port: u16) -> Result<Req, Reject> {
     }
     let announced = |value: &[u8]| std::str::from_utf8(value).ok()?.parse::<usize>().ok();
     let body_len = match route {
-        Route::Reply(_) | Route::Spawn => length
+        Route::Reply(_) | Route::Close(_) | Route::Spawn => length
             .and_then(announced)
             .filter(|&length| length <= MAX_BODY)
             .ok_or(Reject::BadRequest)?,
@@ -798,6 +805,7 @@ fn pane_route(path: &str) -> Option<Route> {
         "tail" => Some(Route::Tail(id)),
         "diff" => Some(Route::Diff(id)),
         "reply" => Some(Route::Reply(id)),
+        "close" => Some(Route::Close(id)),
         _ => None,
     }
 }
@@ -1057,6 +1065,22 @@ fn outcome(sent: Result<(), CoreError>) -> Vec<u8> {
     }
 }
 
+/// Closes the pane as the TUI does. 204 when it is gone, 200 with the notice
+/// when its worktree or branch was kept.
+fn close_pane(engine: &Engine, pane: PaneId) -> Vec<u8> {
+    match engine.close(pane) {
+        Ok(None) => refusal(204),
+        Ok(Some(notice)) => response(200, "text/plain; charset=utf-8", "", notice.as_bytes()),
+        Err(CoreError::NoSuchPane(_)) => refusal(404),
+        Err(e) => response(
+            422,
+            "text/plain; charset=utf-8",
+            "",
+            e.to_string().as_bytes(),
+        ),
+    }
+}
+
 /// What the page sends to the spawn route. There is no way to say what to
 /// run or where: only a configured profile and an existing workspace.
 #[derive(Deserialize)]
@@ -1233,6 +1257,9 @@ fn answer(
         Route::Reply(_) if !gates.reply => refusal(404),
         Route::Reply(_) if !device_reply || !req.reply_header => refusal(403),
         Route::Reply(pane) => reply_to(engine, pane, body),
+        Route::Close(_) if !gates.reply => refusal(404),
+        Route::Close(_) if !device_reply || !req.reply_header => refusal(403),
+        Route::Close(pane) => close_pane(engine, pane),
         Route::Spawn if gates.spawn.is_err() => refusal(404),
         Route::Spawn if !device_reply || !req.reply_header => refusal(403),
         Route::Spawn => spawn_agent(engine, body),
@@ -1534,6 +1561,22 @@ mod tests {
         assert_eq!(post("Content-Length: 4097\r\n"), Err(Reject::BadRequest));
         assert_eq!(post("Content-Length: -1\r\n"), Err(Reject::BadRequest));
         let get = req("GET /api/panes/7/reply HTTP/1.1");
+        assert_eq!(get, Err(Reject::Method));
+    }
+
+    #[test]
+    fn parses_the_close_request() {
+        let post = |headers: &str| {
+            let head = format!("POST /api/panes/7/close HTTP/1.1\r\n{headers}\r\n");
+            parse_head(head.as_bytes(), 7878)
+        };
+        let full = post("Content-Length: 2\r\nX-Octo-Reply: 1\r\n").unwrap();
+        assert_eq!(full.route, Route::Close(PaneId(7)));
+        assert_eq!((full.body_len, full.reply_header), (2, true));
+
+        assert_eq!(post(""), Err(Reject::BadRequest));
+        assert_eq!(post("Content-Length: 4097\r\n"), Err(Reject::BadRequest));
+        let get = req("GET /api/panes/7/close HTTP/1.1");
         assert_eq!(get, Err(Reject::Method));
     }
 
@@ -2447,6 +2490,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_close_route_removes_the_pane() {
+        let rig = Rig::new();
+        let read = rig.pair(false);
+        let write = rig.pair(true);
+        let engine = &rig.engine;
+        let id = engine
+            .spawn(SpawnRequest {
+                command: vec!["sh".into(), "-c".into(), "sleep 30".into()],
+                ..SpawnRequest::profile("test")
+            })
+            .unwrap();
+        let close = |token: &str, on: bool, header: &str| {
+            let head = format!(
+                "POST /api/panes/{id}/close HTTP/1.1\r\n\
+                 Cookie: octo_7878={token}\r\n\
+                 Content-Length: 2\r\n{header}\r\n"
+            );
+            rig.ask(&head, b"{}", on)[9..12].to_owned()
+        };
+        let ok = "X-Octo-Reply: 1\r\n";
+
+        assert_eq!(close(&write, false, ok), "404");
+        assert_eq!(close(&read, true, ok), "403");
+        assert_eq!(close(&write, true, ""), "403");
+        assert_eq!(engine.panes().len(), 1);
+        assert_eq!(close(&write, true, ok), "204");
+        assert!(engine.panes().is_empty());
+        assert_eq!(close(&write, true, ok), "404");
+        engine.shutdown();
+    }
+
+    #[tokio::test]
     async fn the_reply_route_picks_from_the_menu_on_screen() {
         let rig = Rig::new();
         let token = rig.pair(true);
@@ -2675,6 +2750,12 @@ mod tests {
         assert!(PAGE.contains("openLinked();"));
         assert!(PAGE.contains(r##"history.pushState(state, "", "#pane=" + row.id)"##));
         assert!(PAGE.contains(r#"key: "stop""#));
+    }
+
+    #[test]
+    fn page_deletes_an_agent() {
+        assert!(PAGE.contains(r#""/api/panes/" + id + "/close""#));
+        assert!(PAGE.contains("Delete agent? Tap again"));
     }
 
     #[test]
