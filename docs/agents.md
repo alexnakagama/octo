@@ -567,6 +567,7 @@ enabled = true              # default false: on as soon as the daemon starts
 port = 7878                 # default; 0 picks a free port
 bind = "0.0.0.0"            # default, every interface; must be an IP address
 reply = false               # default; true lets the page type into agents
+spawn = false               # default; true (with reply) lets the page start agents
 ```
 
 - `layout` and `max_tiles` are still accepted but ignored; split with prefix `|` or `-`
@@ -629,6 +630,10 @@ reply = false               # default; true lets the page type into agents
   multi-select menus aren't detected. The 1, 2, 3 keys appear only at a permission prompt
   with no detected menu; check the screen first, as 3 isn't always "No"
   ([ADR 0057](decisions/0057-phone-menu-choice.md)).
+- With `spawn = true` and `reply = true`, devices paired as can-reply get a
+  "+ New agent" button that starts a configured profile (not `shell`) on a prompt, in an
+  existing workspace and without a worktree
+  ([ADR 0062](decisions/0062-phone-spawn.md)).
 - Profiles are added to the built-ins. A request's own `env` wins over a profile's.
 - Precedence: `OCTO_NOTIFY_CMD` and `OCTO_AGENT_HOOKS` win over the file.
 - `C-[`, `C-m` and `C-i` are not valid prefixes (they are Esc, Enter and Tab).

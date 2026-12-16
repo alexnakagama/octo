@@ -54,7 +54,7 @@ h2::after { content: ""; flex: 1; height: 1px; background: var(--border); }
   border-color: var(--waiting); background: #231d33;
 }
 button { cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
-button:focus-visible, textarea:focus-visible {
+button:focus-visible, textarea:focus-visible, select:focus-visible, input:focus-visible {
   outline: 2px solid var(--accent); outline-offset: -2px;
 }
 .head {
@@ -134,6 +134,23 @@ pre .u { text-decoration: underline; }
 .options .selected { border-color: var(--accent); }
 .options .cancel { color: var(--error); text-align: center; }
 .note { width: 100%; color: var(--waiting); font-size: 13px; overflow-wrap: anywhere; }
+#new-open, #new-form select, #new-form input, #new-form textarea, #new-form button {
+  width: 100%; min-height: 44px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--base); color: var(--text); font: inherit; font-size: 16px;
+  padding: 9px 12px;
+}
+#new-open, #new-form button { background: var(--raised); font-weight: 600; }
+#new-open { margin-top: 12px; }
+#new-form {
+  display: flex; flex-direction: column; gap: 10px; margin-top: 12px; padding: 12px;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
+}
+#new-form label {
+  display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 13px;
+}
+#new-form textarea { resize: vertical; }
+#new-form .send { border-color: var(--accent); background: var(--accent); color: var(--dark); }
+#new-form button:disabled { opacity: .5; }
 [hidden] { display: none !important; }
 </style>
 </head>
@@ -144,6 +161,15 @@ pre .u { text-decoration: underline; }
 <div id="summary"></div>
 </header>
 <div id="banner" hidden></div>
+<button id="new-open" type="button" aria-expanded="false" aria-controls="new-form" hidden>+ New agent</button>
+<form id="new-form" hidden>
+<label>Workspace<select id="new-workspace"></select></label>
+<label>Profile<select id="new-profile"></select></label>
+<label>Name (optional)<input id="new-name" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+<label>Prompt<textarea id="new-prompt" rows="3" placeholder="What should the agent do?"></textarea></label>
+<button id="new-start" class="send">Start</button>
+<div id="new-note" class="note" role="status" hidden></div>
+</form>
 <main id="list"></main>
 <p id="empty" hidden>No agents running.</p>
 <script>
@@ -567,6 +593,119 @@ function render(status) {
   document.title = count ? "(" + count + ") octo" : "octo";
 }
 
+const newOpen = document.getElementById("new-open");
+const newForm = document.getElementById("new-form");
+const newWorkspace = document.getElementById("new-workspace");
+const newProfile = document.getElementById("new-profile");
+const newName = document.getElementById("new-name");
+const newPrompt = document.getElementById("new-prompt");
+const newStart = document.getElementById("new-start");
+const newNote = document.getElementById("new-note");
+// The pane a Start answered with, until its row shows up.
+let spawned = null;
+
+// Rebuilt only when the choices change, so a status doesn't close an open picker.
+function fillSelect(select, choices) {
+  const key = JSON.stringify(choices);
+  if (select.dataset.key === key) return;
+  select.dataset.key = key;
+  const chosen = select.value;
+  select.replaceChildren();
+  for (const [value, label] of choices) {
+    const option = el("option", "", select);
+    option.value = value;
+    option.textContent = label;
+  }
+  if (choices.some(([value]) => value === chosen)) select.value = chosen;
+}
+
+function showSpawn(status) {
+  newOpen.hidden = !status.spawn;
+  if (!status.spawn) {
+    newForm.hidden = true;
+    newOpen.setAttribute("aria-expanded", "false");
+    return;
+  }
+  fillSelect(newWorkspace, status.workspaces.map((ws) => [String(ws.id), ws.name]));
+  fillSelect(newProfile, status.profiles.map((name) => [name, name]));
+}
+
+function openRow(row) {
+  if (row.tail.hidden) row.root.firstElementChild.click();
+  row.root.scrollIntoView({ block: "start" });
+}
+
+function openSpawned() {
+  const row = rows.get(spawned);
+  if (!row) return;
+  spawned = null;
+  openRow(row);
+}
+
+function spawnError(status, text) {
+  switch (status) {
+    case 400: return "not started: check the profile, or shorten the prompt";
+    case 403: return "not started: this phone can't start agents";
+    case 404: return "not started: the workspace is gone or starting agents is off";
+    case 500: return "not started: " + (text.trim() || "server error");
+    default: return "not started (" + status + ")";
+  }
+}
+
+async function startAgent() {
+  if (newStart.disabled) return;
+  if (!newWorkspace.value || !newProfile.value) {
+    setText(newNote, "pick a workspace and a profile");
+    return;
+  }
+  if (!newPrompt.value.trim()) {
+    setText(newNote, "write a prompt first");
+    return;
+  }
+  newStart.disabled = true;
+  setText(newNote, "");
+  const stop = new AbortController();
+  const limit = setTimeout(() => stop.abort(), 5000);
+  try {
+    const res = await fetch("/api/spawn", {
+      method: "POST",
+      headers: { "X-Octo-Reply": "1" },
+      body: JSON.stringify({
+        workspace: Number(newWorkspace.value),
+        profile: newProfile.value,
+        prompt: newPrompt.value,
+        name: newName.value,
+      }),
+      signal: stop.signal,
+    });
+    if (res.status === 200) {
+      spawned = JSON.parse(await res.text()).pane;
+      newName.value = newPrompt.value = "";
+      newForm.hidden = true;
+      newOpen.setAttribute("aria-expanded", "false");
+      openSpawned();
+      poll();
+    } else {
+      setText(newNote, spawnError(res.status, await res.text()));
+    }
+  } catch (e) {
+    setText(newNote, "no answer, check the list before starting again");
+  } finally {
+    clearTimeout(limit);
+    newStart.disabled = false;
+  }
+}
+
+newOpen.addEventListener("click", () => {
+  newForm.hidden = !newForm.hidden;
+  newOpen.setAttribute("aria-expanded", !newForm.hidden);
+  setText(newNote, "");
+});
+newForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  startAgent();
+});
+
 // A push notification links to its agent as #pane=<id>.
 let linked = false;
 function openLinked() {
@@ -575,14 +714,15 @@ function openLinked() {
   const match = /^#pane=(\d+)$/.exec(location.hash);
   const row = match && rows.get(Number(match[1]));
   if (!row) return;
-  if (row.tail.hidden) row.root.firstElementChild.click();
-  row.root.scrollIntoView({ block: "start" });
+  openRow(row);
   history.replaceState(null, "", location.pathname);
 }
 
 function show(status) {
   render(status);
+  showSpawn(status);
   openLinked();
+  openSpawned();
   unpaired = false;
   banner.hidden = true;
 }

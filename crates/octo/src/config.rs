@@ -63,6 +63,8 @@ pub struct Web {
     pub reply: bool,
     /// Allows replies on a bind the local network can reach. Default off.
     pub allow_lan_reply: bool,
+    /// Lets the page start agents; needs `reply` too. Default off.
+    pub spawn: bool,
 }
 
 impl Default for Web {
@@ -73,6 +75,7 @@ impl Default for Web {
             port: 7878,
             reply: false,
             allow_lan_reply: false,
+            spawn: false,
         }
     }
 }
@@ -144,6 +147,7 @@ struct RawWeb {
     bind: Option<String>,
     reply: Option<bool>,
     allow_lan_reply: Option<bool>,
+    spawn: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -367,6 +371,7 @@ fn parse_web(raw: RawWeb) -> Result<Web> {
         port: raw.port.unwrap_or(default.port),
         reply: raw.reply.unwrap_or(default.reply),
         allow_lan_reply: raw.allow_lan_reply.unwrap_or(default.allow_lan_reply),
+        spawn: raw.spawn.unwrap_or(default.spawn),
     })
 }
 
@@ -428,7 +433,7 @@ mod tests {
     #[test]
     fn the_web_section_is_read() {
         let config = parse(
-            "[web]\nenabled = true\nport = 0\nbind = \"::1\"\nreply = true\nallow_lan_reply = true",
+            "[web]\nenabled = true\nport = 0\nbind = \"::1\"\nreply = true\nallow_lan_reply = true\nspawn = true",
         )
         .unwrap();
         assert_eq!(
@@ -439,6 +444,7 @@ mod tests {
                 port: 0,
                 reply: true,
                 allow_lan_reply: true,
+                spawn: true,
             }
         );
         let config = parse("[web]\nenabled = true").unwrap();
@@ -446,6 +452,7 @@ mod tests {
         assert_eq!(config.web.port, 7878);
         assert!(!config.web.reply);
         assert!(!config.web.allow_lan_reply);
+        assert!(!config.web.spawn);
         let config = parse("[web]\nbind = \"Tailscale\"").unwrap();
         assert_eq!(config.web.bind, WebBind::Tailscale);
     }

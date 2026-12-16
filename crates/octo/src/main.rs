@@ -517,6 +517,7 @@ async fn server(
             port: config.web.port,
             reply: config.web.reply,
             allow_lan_reply: config.web.allow_lan_reply,
+            spawn: config.web.spawn,
             devices_path: paths::web_devices_path(session),
         }),
     })

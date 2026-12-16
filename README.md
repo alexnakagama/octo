@@ -258,6 +258,7 @@ port = 7878                   # 0 picks a free port
 bind = "0.0.0.0"              # IP address to listen on, or "tailscale"
 reply = false                 # let the page type into agents
 allow_lan_reply = false       # serve replies beyond tailscale/loopback
+spawn = false                 # let the page start agents; needs reply too
 
 [push]                        # phone notifications through ntfy; off without a url
 url = "https://ntfy.sh/octo-REPLACE-WITH-A-LONG-RANDOM-STRING"
@@ -340,6 +341,13 @@ replies need bind = "tailscale" or a loopback address; set allow_lan_reply = tru
 On a café or other public Wi-Fi, keep the default and never set `allow_lan_reply = true`.
 Run `octo kill-server` to apply a change
 ([ADR 0052](docs/decisions/0052-phone-reply.md)).
+
+With `spawn = true` as well as `reply = true`, can-reply devices also get a "+ New agent"
+button: pick a workspace and a profile, write a prompt, and optionally give a name. The
+agent starts without a worktree of its own, and `shell` can't be picked. A profile that
+takes no prompt starts idle. **Warning:** whoever holds such a device can start any
+number of agents on your computer
+([ADR 0062](docs/decisions/0062-phone-spawn.md)).
 
 **Away from home.** Phone view works over [Tailscale](https://tailscale.com):
 

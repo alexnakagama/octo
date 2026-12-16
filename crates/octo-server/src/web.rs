@@ -1,5 +1,5 @@
 //! The phone view: a status page served over HTTP to the devices paired with
-//! the session. It only reads, apart from the reply route. Every
+//! the session. It only reads, apart from the reply and spawn routes. Every
 //! connection closes after one response, except an event stream.
 
 use std::io;
@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use octo_core::term::Color;
 use octo_core::{CoreError, Engine, Menu};
-use octo_protocol::{ActivityKind, ClientMsg, PaneId, PaneInfo, WebPairCode, WebStatus, now_ms};
+use octo_protocol::{
+    ActivityKind, ClientMsg, PaneId, PaneInfo, SpawnRequest, WebPairCode, WebStatus, WorkspaceId,
+    now_ms,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -126,8 +129,19 @@ pub struct WebConfig {
     pub reply: bool,
     /// Allows replies on a bind the local network can reach.
     pub allow_lan_reply: bool,
+    /// Lets the page start agents; only with `reply`.
+    pub spawn: bool,
     /// The file the paired devices are saved in.
     pub devices_path: PathBuf,
+}
+
+/// What the config lets a paired device do besides reading.
+#[derive(Debug, Clone, Copy)]
+struct Gates {
+    /// Type into agents.
+    reply: bool,
+    /// Start agents.
+    spawn: bool,
 }
 
 /// What a connection asks of the phone view.
@@ -323,7 +337,10 @@ impl WebControl {
             Arc::clone(&self.actions),
             Arc::clone(&self.status),
             port,
-            config.reply,
+            Gates {
+                reply: config.reply,
+                spawn: config.reply && config.spawn,
+            },
         )));
         Ok(WebStatus {
             enabled: true,
@@ -358,7 +375,7 @@ async fn accept(
     actions: Arc<Mutex<Actions>>,
     status: Arc<watch::Sender<WebStatus>>,
     port: u16,
-    reply_on: bool,
+    gates: Gates,
 ) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let streams = Arc::new(Semaphore::new(MAX_STREAMS));
@@ -377,8 +394,7 @@ async fn accept(
                 let streams = Arc::clone(&streams);
                 connections.spawn(async move {
                     let served = serve(
-                        stream, permit, streams, &engine, &devices, &actions, &status, port,
-                        reply_on,
+                        stream, permit, streams, &engine, &devices, &actions, &status, port, gates,
                     );
                     if let Err(e) = served.await {
                         tracing::debug!("web connection ended: {e}");
@@ -409,7 +425,7 @@ async fn serve(
     actions: &Mutex<Actions>,
     status: &watch::Sender<WebStatus>,
     port: u16,
-    reply_on: bool,
+    gates: Gates,
 ) -> io::Result<()> {
     let answering = async {
         let response = match read_request(&mut stream).await? {
@@ -422,13 +438,13 @@ async fn serve(
                     actions,
                     status,
                     port,
-                    reply_on,
+                    gates,
                     now_ms(),
                 );
                 match answered {
                     Answer::Full(response) => response,
-                    Answer::Events { cookie, reply } => match streams.try_acquire_owned() {
-                        Ok(slot) => return Ok(Some((slot, cookie, reply))),
+                    Answer::Events { cookie, gates } => match streams.try_acquire_owned() {
+                        Ok(slot) => return Ok(Some((slot, cookie, gates))),
                         Err(_) => refusal(503),
                     },
                 }
@@ -442,14 +458,14 @@ async fn serve(
     let events = tokio::time::timeout(TIMEOUT, answering)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out"))??;
-    let Some((_slot, cookie, reply)) = events else {
+    let Some((_slot, cookie, gates)) = events else {
         return Ok(());
     };
     drop(permit);
     tokio::time::timeout(TIMEOUT, stream.write_all(&events_head()))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out"))??;
-    stream_events(stream, engine, devices, &cookie, reply).await
+    stream_events(stream, engine, devices, &cookie, gates).await
 }
 
 /// Sends the status over `stream` whenever it changes, until the phone hangs
@@ -459,7 +475,7 @@ async fn stream_events<S: AsyncRead + AsyncWrite + Unpin>(
     engine: &Engine,
     devices: &Mutex<Devices>,
     cookie: &str,
-    reply: bool,
+    gates: Gates,
 ) -> io::Result<()> {
     let (mut input, mut output) = tokio::io::split(stream);
     // Before the first snapshot, so no change falls between the two.
@@ -477,7 +493,7 @@ async fn stream_events<S: AsyncRead + AsyncWrite + Unpin>(
         let frame = if pinging {
             Some(b": ping\n\n".to_vec())
         } else {
-            let body = status_json(engine, reply, now_ms()).to_string();
+            let body = status_json(engine, gates.reply, gates.spawn, now_ms()).to_string();
             (body != sent).then(|| {
                 sent = body;
                 event_frame(&sent)
@@ -608,6 +624,8 @@ enum Route {
     Tail(PaneId),
     Diff(PaneId),
     Reply(PaneId),
+    /// Starts an agent.
+    Spawn,
     /// `/api/act/<token>`: a button of a push notification.
     Act(String),
 }
@@ -669,11 +687,12 @@ fn parse_head(head: &[u8], port: u16) -> Result<Req, Reject> {
         "/pair" => Route::Pair,
         "/api/status" => Route::Status,
         "/api/events" => Route::Events,
+        "/api/spawn" => Route::Spawn,
         _ => act_route(path)
             .or_else(|| pane_route(path))
             .ok_or(Reject::NotFound)?,
     };
-    if (method == "POST") != matches!(route, Route::Reply(_) | Route::Act(_)) {
+    if (method == "POST") != matches!(route, Route::Reply(_) | Route::Spawn | Route::Act(_)) {
         return Err(Reject::Method);
     }
     let code = query
@@ -713,7 +732,7 @@ fn parse_head(head: &[u8], port: u16) -> Result<Req, Reject> {
     }
     let announced = |value: &[u8]| std::str::from_utf8(value).ok()?.parse::<usize>().ok();
     let body_len = match route {
-        Route::Reply(_) => length
+        Route::Reply(_) | Route::Spawn => length
             .and_then(announced)
             .filter(|&length| length <= MAX_BODY)
             .ok_or(Reject::BadRequest)?,
@@ -765,7 +784,9 @@ fn token_ok(given: &str, want: &str) -> bool {
 }
 
 /// The workspaces and panes as the page shows them.
-fn status_json(engine: &Engine, reply: bool, now_ms: u64) -> Value {
+fn status_json(engine: &Engine, reply: bool, spawn: bool, now_ms: u64) -> Value {
+    let mut profiles = if spawn { engine.profiles() } else { Vec::new() };
+    profiles.retain(|name| name != "shell");
     let workspaces: Vec<Value> = engine
         .workspaces()
         .iter()
@@ -780,7 +801,13 @@ fn status_json(engine: &Engine, reply: bool, now_ms: u64) -> Value {
             out
         })
         .collect();
-    json!({ "workspaces": workspaces, "panes": panes, "reply": reply })
+    json!({
+        "workspaces": workspaces,
+        "panes": panes,
+        "reply": reply,
+        "spawn": spawn,
+        "profiles": profiles,
+    })
 }
 
 fn menu_json(menu: Option<Menu>) -> Value {
@@ -975,6 +1002,49 @@ fn outcome(sent: Result<(), CoreError>) -> Vec<u8> {
     }
 }
 
+/// What the page sends to the spawn route. There is no way to say what to
+/// run or where: only a configured profile and an existing workspace.
+#[derive(Deserialize)]
+struct SpawnBody {
+    workspace: u32,
+    profile: String,
+    prompt: String,
+    name: Option<String>,
+}
+
+/// Starts an agent on a task and answers with its pane id.
+fn spawn_agent(engine: &Engine, body: &[u8]) -> Vec<u8> {
+    let Ok(asked) = serde_json::from_slice::<SpawnBody>(body) else {
+        return refusal(400);
+    };
+    let prompt = asked.prompt.trim();
+    if prompt.is_empty() || asked.profile == "shell" {
+        return refusal(400);
+    }
+    let name = asked.name.as_deref().map(str::trim);
+    let request = SpawnRequest {
+        workspace: Some(WorkspaceId(asked.workspace)),
+        prompt: Some(prompt.to_owned()),
+        name: name.filter(|name| !name.is_empty()).map(str::to_owned),
+        worktree: false,
+        ..SpawnRequest::profile(asked.profile)
+    };
+    match engine.spawn(request) {
+        Ok(pane) => {
+            let body = json!({ "pane": pane.0 }).to_string();
+            response(200, "application/json", "", body.as_bytes())
+        }
+        Err(CoreError::UnknownProfile(_)) => refusal(400),
+        Err(CoreError::NoSuchWorkspace(_)) => refusal(404),
+        Err(e) => response(
+            500,
+            "text/plain; charset=utf-8",
+            "",
+            e.to_string().as_bytes(),
+        ),
+    }
+}
+
 /// A whole response, after which the connection is closed. `extra_headers`
 /// is zero or more complete header lines, each ending in `\r\n`.
 fn response(code: u16, ctype: &str, extra_headers: &str, body: &[u8]) -> Vec<u8> {
@@ -988,6 +1058,7 @@ fn response(code: u16, ctype: &str, extra_headers: &str, body: &[u8]) -> Vec<u8>
         405 => "Method Not Allowed",
         409 => "Conflict",
         422 => "Unprocessable Content",
+        500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Error",
     };
@@ -1037,7 +1108,7 @@ enum Answer {
     /// A whole response, after which the connection is closed.
     Full(Vec<u8>),
     /// A stream of status events for the device holding `cookie`.
-    Events { cookie: String, reply: bool },
+    Events { cookie: String, gates: Gates },
 }
 
 /// The answer to the request starting with `head`. Everything but the page
@@ -1051,7 +1122,7 @@ fn answer(
     actions: &Mutex<Actions>,
     status: &watch::Sender<WebStatus>,
     port: u16,
-    reply_on: bool,
+    gates: Gates,
     now_ms: u64,
 ) -> Answer {
     let req = match parse_head(head, port) {
@@ -1060,7 +1131,7 @@ fn answer(
     };
     match &req.route {
         Route::Act(token) => {
-            return Answer::Full(act(engine, actions, &req, token, reply_on, now_ms));
+            return Answer::Full(act(engine, actions, &req, token, gates.reply, now_ms));
         }
         Route::Page => {
             let page = response(200, "text/html; charset=utf-8", "", PAGE.as_bytes());
@@ -1076,16 +1147,21 @@ fn answer(
     let Some(device_reply) = paired else {
         return Answer::Full(refusal(403));
     };
+    // What this device may do: the config's gates and its own permission.
+    let allowed = Gates {
+        reply: gates.reply && device_reply,
+        spawn: gates.spawn && device_reply,
+    };
     let full = match req.route {
         Route::Events => {
             return Answer::Events {
                 cookie: req.cookie.unwrap_or_default(),
-                reply: reply_on && device_reply,
+                gates: allowed,
             };
         }
         Route::Page | Route::Pair | Route::Act(_) => refusal(404),
         Route::Status => {
-            let body = status_json(engine, reply_on && device_reply, now_ms).to_string();
+            let body = status_json(engine, allowed.reply, allowed.spawn, now_ms).to_string();
             response(200, "application/json", "", body.as_bytes())
         }
         Route::Tail(pane) => match tail_json(engine, pane, TAIL_LINES) {
@@ -1093,9 +1169,12 @@ fn answer(
             None => refusal(404),
         },
         Route::Diff(pane) => diff_json(engine, pane),
-        Route::Reply(_) if !reply_on => refusal(404),
+        Route::Reply(_) if !gates.reply => refusal(404),
         Route::Reply(_) if !device_reply || !req.reply_header => refusal(403),
         Route::Reply(pane) => reply_to(engine, pane, body),
+        Route::Spawn if !gates.spawn => refusal(404),
+        Route::Spawn if !device_reply || !req.reply_header => refusal(403),
+        Route::Spawn => spawn_agent(engine, body),
     };
     Answer::Full(full)
 }
@@ -1169,7 +1248,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use octo_core::EngineConfig;
-    use octo_protocol::{HookEvent, SpawnRequest};
+    use octo_protocol::HookEvent;
 
     use super::*;
 
@@ -1398,6 +1477,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_spawn_request() {
+        let post = |headers: &str| {
+            let head = format!("POST /api/spawn HTTP/1.1\r\n{headers}\r\n");
+            parse_head(head.as_bytes(), 7878)
+        };
+        let full = post("Content-Length: 12\r\nX-Octo-Reply: 1\r\n").unwrap();
+        assert_eq!(full.route, Route::Spawn);
+        assert_eq!((full.body_len, full.reply_header), (12, true));
+        assert_eq!(post("Content-Length: 4096\r\n").unwrap().body_len, MAX_BODY);
+
+        assert_eq!(post(""), Err(Reject::BadRequest));
+        assert_eq!(post("Content-Length: 4097\r\n"), Err(Reject::BadRequest));
+        assert_eq!(post("Content-Length: x\r\n"), Err(Reject::BadRequest));
+        let get = req("GET /api/spawn HTTP/1.1");
+        assert_eq!(get, Err(Reject::Method));
+    }
+
+    #[test]
     fn refuses_what_it_does_not_serve() {
         assert_eq!(req("POST /?t=abc HTTP/1.1"), Err(Reject::Method));
         assert_eq!(req("GET /nope HTTP/1.1"), Err(Reject::NotFound));
@@ -1463,6 +1560,7 @@ mod tests {
             port,
             reply: false,
             allow_lan_reply: false,
+            spawn: false,
             devices_path: dir.join("state/web-devices"),
         };
         WebControl::new(
@@ -1750,6 +1848,7 @@ mod tests {
             port: 0,
             reply: true,
             allow_lan_reply: false,
+            spawn: false,
             devices_path: dir.path().join("state/web-devices"),
         };
         let engine = Engine::new(EngineConfig::default());
@@ -1758,6 +1857,29 @@ mod tests {
         assert!(!status.enabled);
         assert_eq!(status.url, None);
         assert!(status.error.unwrap().contains("allow_lan_reply"));
+    }
+
+    const READ_ONLY: Gates = Gates {
+        reply: false,
+        spawn: false,
+    };
+
+    #[test]
+    fn status_offers_spawn_only_when_on() {
+        let profile = |name: &str| octo_core::profile::AgentProfile {
+            name: name.to_owned(),
+            ..EngineConfig::default().profiles[0].clone()
+        };
+        let engine = Engine::new(EngineConfig {
+            profiles: vec![profile("claude"), profile("shell"), profile("codex")],
+            ..EngineConfig::default()
+        });
+        let off = status_json(&engine, true, false, 0);
+        assert_eq!(off["spawn"], false);
+        assert_eq!(off["profiles"], json!([]));
+        let on = status_json(&engine, true, true, 0);
+        assert_eq!(on["spawn"], true);
+        assert_eq!(on["profiles"], json!(["claude", "codex"]));
     }
 
     /// A device store and status, and a way to ask `answer` things.
@@ -1783,6 +1905,14 @@ mod tests {
         }
 
         fn ask(&self, head: &str, body: &[u8], reply_on: bool) -> String {
+            let gates = Gates {
+                reply: reply_on,
+                spawn: false,
+            };
+            self.ask_gates(head, body, gates)
+        }
+
+        fn ask_gates(&self, head: &str, body: &[u8], gates: Gates) -> String {
             let answered = answer(
                 &self.engine,
                 head.as_bytes(),
@@ -1791,7 +1921,7 @@ mod tests {
                 &self.actions,
                 &self.status,
                 7878,
-                reply_on,
+                gates,
                 now_ms(),
             );
             let Answer::Full(out) = answered else {
@@ -1897,13 +2027,16 @@ mod tests {
                 &rig.actions,
                 &rig.status,
                 7878,
-                on,
+                Gates {
+                    reply: on,
+                    spawn: false,
+                },
                 now_ms(),
             );
-            let Answer::Events { cookie, reply } = answered else {
+            let Answer::Events { cookie, gates } = answered else {
                 panic!("expected a stream");
             };
-            assert_eq!((cookie, reply), (token, want));
+            assert_eq!((cookie, gates.reply), (token, want));
         }
     }
 
@@ -1932,6 +2065,117 @@ mod tests {
         // Past the permission checks, the body is what is refused.
         assert!(reply(&write, true).starts_with("HTTP/1.1 400"));
         assert!(reply("nope", true).starts_with("HTTP/1.1 403"));
+    }
+
+    impl Rig {
+        /// Asks to start an agent; the whole response.
+        fn start(&self, token: &str, headers: &str, gates: Gates, body: &Value) -> String {
+            let body = body.to_string();
+            let head = format!(
+                "POST /api/spawn HTTP/1.1\r\nCookie: octo_7878={token}\r\n{headers}\
+                 Content-Length: {}\r\n\r\n",
+                body.len()
+            );
+            self.ask_gates(&head, body.as_bytes(), gates)
+        }
+    }
+
+    const SPAWNING: Gates = Gates {
+        reply: true,
+        spawn: true,
+    };
+
+    /// A rig whose `test` profile prints the prompt it was started with.
+    fn spawning_rig() -> (Rig, WorkspaceId) {
+        let profile = octo_core::profile::AgentProfile {
+            name: "test".into(),
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                r#"printf 'got:%s' "$1"; sleep 30"#.into(),
+            ],
+            hooks: octo_core::profile::AgentHooks::None,
+            env: Vec::new(),
+            prompt: octo_core::profile::PromptMode::Argument,
+        };
+        let mut rig = Rig::new();
+        rig.engine = Engine::new(EngineConfig {
+            profiles: vec![profile],
+            ..EngineConfig::default()
+        });
+        rig.engine.create_workspace(Some("first".into()), None);
+        rig.engine.create_workspace(Some("second".into()), None);
+        let workspace = rig.engine.workspaces().last().unwrap().id;
+        (rig, workspace)
+    }
+
+    #[tokio::test]
+    async fn the_spawn_route_starts_an_agent_with_its_prompt() {
+        let (rig, workspace) = spawning_rig();
+        let token = rig.pair(true);
+        let body = json!({
+            "workspace": workspace.0,
+            "profile": "test",
+            "prompt": "  fix the build  ",
+            "name": "fixer",
+        });
+        let out = rig.start(&token, "X-Octo-Reply: 1\r\n", SPAWNING, &body);
+        assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
+        let panes = rig.engine.panes();
+        assert_eq!(panes.len(), 1);
+        assert_eq!(panes[0].name, "fixer");
+        assert_eq!(panes[0].workspace, workspace);
+        let id = panes[0].id;
+        assert!(out.ends_with(&format!("{{\"pane\":{}}}", id.0)), "{out}");
+        let until = Instant::now() + Duration::from_secs(10);
+        while !tail_plain(&rig.engine, id, 30).is_some_and(|t| t.contains("got:fix the build")) {
+            assert!(Instant::now() < until, "the agent never got its prompt");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        rig.engine.close(id).ok();
+
+        // A blank name is left to the engine.
+        let body = json!({
+            "workspace": workspace.0, "profile": "test", "prompt": "again", "name": "  ",
+        });
+        let out = rig.start(&token, "X-Octo-Reply: 1\r\n", SPAWNING, &body);
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        let panes = rig.engine.panes();
+        let pane = panes.iter().find(|pane| pane.id != id).unwrap();
+        assert_eq!(pane.name, "test");
+        rig.engine.close(pane.id).ok();
+    }
+
+    #[test]
+    fn the_spawn_route_is_gated() {
+        let (rig, workspace) = spawning_rig();
+        let write = rig.pair(true);
+        let read = rig.pair(false);
+        let header = "X-Octo-Reply: 1\r\n";
+        let good = json!({ "workspace": workspace.0, "profile": "test", "prompt": "hi" });
+        let off = Gates {
+            reply: true,
+            spawn: false,
+        };
+        let code = |token: &str, headers: &str, gates, body: &Value| {
+            rig.start(token, headers, gates, body)[9..12].to_owned()
+        };
+        assert_eq!(code(&write, header, off, &good), "404");
+        assert_eq!(code(&read, header, SPAWNING, &good), "403");
+        assert_eq!(code(&write, "", SPAWNING, &good), "403");
+        assert_eq!(code("nope", header, SPAWNING, &good), "403");
+
+        let with = |key: &str, value: Value| {
+            let mut body = good.clone();
+            body[key] = value;
+            code(&write, header, SPAWNING, &body)
+        };
+        assert_eq!(with("profile", json!("shell")), "400");
+        assert_eq!(with("profile", json!("unknown")), "400");
+        assert_eq!(with("prompt", json!("   ")), "400");
+        assert_eq!(with("workspace", json!("one")), "400");
+        assert_eq!(with("workspace", json!(9999)), "404");
+        assert!(rig.engine.panes().is_empty());
     }
 
     #[test]
@@ -2126,11 +2370,11 @@ mod tests {
             }
         };
         wait_for("Esc to cancel").await;
-        let status = status_json(engine, true, now_ms());
+        let status = status_json(engine, true, false, now_ms());
         assert_eq!(status["panes"][0]["menu"], Value::Null);
 
         engine.hook(id, HookEvent::Waiting, None, None).unwrap();
-        let status = status_json(engine, true, now_ms());
+        let status = status_json(engine, true, false, now_ms());
         let menu = &status["panes"][0]["menu"];
         assert_eq!(menu["selected"], 0);
         assert_eq!(
@@ -2197,7 +2441,7 @@ mod tests {
         let rig = Rig::new();
         let token = rig.pair(false);
         let (server, mut phone) = tokio::io::duplex(64 * 1024);
-        let streaming = stream_events(server, &rig.engine, &rig.devices, &token, false);
+        let streaming = stream_events(server, &rig.engine, &rig.devices, &token, READ_ONLY);
         let watching = async {
             let first = read_until(&mut phone, "\"panes\":[]").await;
             assert!(first.starts_with("data: {"), "{first}");
@@ -2214,7 +2458,7 @@ mod tests {
         let rig = Rig::new();
         let token = rig.pair(false);
         let (server, mut phone) = tokio::io::duplex(64 * 1024);
-        let streaming = stream_events(server, &rig.engine, &rig.devices, &token, false);
+        let streaming = stream_events(server, &rig.engine, &rig.devices, &token, READ_ONLY);
         let watching = async {
             let mut got = read_until(&mut phone, "data:").await;
             if !got.contains(": ping") {
@@ -2232,7 +2476,7 @@ mod tests {
         let rig = Rig::new();
         let token = rig.pair(false);
         let (server, mut phone) = tokio::io::duplex(64 * 1024);
-        let streaming = stream_events(server, &rig.engine, &rig.devices, &token, false);
+        let streaming = stream_events(server, &rig.engine, &rig.devices, &token, READ_ONLY);
         let watching = async {
             read_until(&mut phone, "data:").await;
             lock(&rig.devices).revoke(None).unwrap();
@@ -2373,7 +2617,7 @@ mod tests {
         assert_eq!(tail_plain(&engine, PaneId(999), 2), None);
 
         let since = engine.panes()[0].state_since;
-        let status = status_json(&engine, false, since + 5_000);
+        let status = status_json(&engine, false, false, since + 5_000);
         let pane = &status["panes"][0];
         assert_eq!(pane["id"], id.0);
         assert_eq!(pane["workspace"], ws.0);

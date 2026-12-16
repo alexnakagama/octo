@@ -1,3 +1,4 @@
+Status: done 2026-12-16
 # Start an agent from the phone
 **Goal:** the phone view can start a new agent in a workspace octo already has, with a chosen profile, an initial prompt and an optional name.   **ADR:** to write as `docs/decisions/0062-phone-spawn.md` (extends 0052, 0054, 0055, 0034)
 
