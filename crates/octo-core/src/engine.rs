@@ -43,6 +43,16 @@ const RESUME_GRACE: Duration = Duration::from_secs(2);
 /// Environment variables to set for a pane, as name and value.
 type Env = Vec<(String, String)>;
 
+/// How long a menu that was just answered is refused, so that a second tap
+/// doesn't type into it before the agent has redrawn.
+const CHOOSE_SETTLE: Duration = Duration::from_secs(1);
+
+/// Whether a pane in `state` may be waiting at a menu. Answering one question
+/// of several makes the pane idle, and no hook says that the next one is up.
+fn may_show_menu(state: AgentState) -> bool {
+    matches!(state, AgentState::Waiting | AgentState::Idle)
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     /// Exported to panes as `OCTO_SOCKET` so `octo hook` can reach the daemon.
@@ -706,6 +716,7 @@ impl Engine {
             scan_prompts,
             unscanned: false,
             scanned_at: None,
+            chosen: None,
         };
 
         // Register and announce before the reader starts, so PaneAdded
@@ -769,7 +780,7 @@ impl Engine {
     pub fn menu(&self, pane: PaneId) -> Option<Menu> {
         let pane = self.pane(pane).ok()?;
         let st = lock(&pane.state);
-        if st.info.state != AgentState::Waiting {
+        if !may_show_menu(st.info.state) {
             return None;
         }
         prompt::menu(&st.emulator.text(false))
@@ -780,8 +791,12 @@ impl Engine {
     pub fn choose(&self, pane: PaneId, menu: &str, n: Option<u8>) -> Result<(), CoreError> {
         let pane = self.pane(pane)?;
         // Checked and sent under one lock, so output can't slip in between.
-        let st = lock(&pane.state);
-        let shown = (st.info.state == AgentState::Waiting)
+        let mut st = lock(&pane.state);
+        let answered = st
+            .chosen
+            .as_ref()
+            .is_some_and(|(id, at)| id == menu && at.elapsed() < CHOOSE_SETTLE);
+        let shown = (may_show_menu(st.info.state) && !answered)
             .then(|| prompt::menu(&st.emulator.text(false)))
             .flatten()
             .filter(|m| m.id == menu)
@@ -795,6 +810,7 @@ impl Engine {
             Some(_) => return Err(CoreError::Queue("option out of reach")),
         };
         pane.send_input(vec![key]);
+        st.chosen = Some((shown.id, Instant::now()));
         self.after_input(st);
         Ok(())
     }
@@ -2480,6 +2496,43 @@ mod tests {
             out.push_str(&output_text(std::slice::from_ref(ev), id));
             out.contains("2\r\n")
         });
+        engine.shutdown();
+    }
+
+    #[test]
+    fn choose_answers_the_next_question_of_the_same_prompt() {
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let id = engine
+            .spawn(sh("stty -icanon -echo; \
+                 printf '> 1. SQLite\\n  2. Postgres\\n\\nEsc to cancel'; \
+                 dd bs=1 count=1 2>/dev/null; sleep 0.5; \
+                 printf '\\033[2J\\033[H> 1. Plain\\n  2. JSON\\n\\nEsc to cancel second'; \
+                 sleep 30"))
+            .unwrap();
+        let mut text = String::new();
+        let mut until = |rx: &mut broadcast::Receiver<EngineEvent>, needle: &str| {
+            wait_for(rx, |ev| {
+                text.push_str(&output_text(std::slice::from_ref(ev), id));
+                text.contains(needle)
+            });
+        };
+        until(&mut rx, "cancel");
+        engine.hook(id, HookEvent::Waiting, None, None).unwrap();
+        let first = engine.menu(id).unwrap();
+        engine.choose(id, &first.id, Some(1)).unwrap();
+        // Still on screen until the agent redraws: a second tap is refused.
+        assert!(matches!(
+            engine.choose(id, &first.id, Some(1)),
+            Err(CoreError::Stale)
+        ));
+
+        // No hook fires between the questions, so the pane stays idle.
+        until(&mut rx, "second");
+        assert_eq!(engine.panes()[0].state, AgentState::Idle);
+        let second = engine.menu(id).unwrap();
+        assert_eq!(second.options[0].label, "Plain");
+        engine.choose(id, &second.id, Some(2)).unwrap();
         engine.shutdown();
     }
 

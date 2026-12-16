@@ -77,6 +77,9 @@ pub(crate) struct PaneState {
     /// The screen has changed since it was last scanned.
     pub unscanned: bool,
     pub scanned_at: Option<Instant>,
+    /// Id of the menu last answered with [`Engine::choose`](crate::Engine::choose),
+    /// and when.
+    pub chosen: Option<(String, Instant)>,
 }
 
 /// Summary of a todo list; `None` if it is empty.
@@ -434,6 +437,7 @@ mod tests {
             scan_prompts: false,
             unscanned: false,
             scanned_at: None,
+            chosen: None,
         };
         st.emulator.process(b"\x1b[?2004h");
         hook(&mut st, HookEvent::Waiting, now);

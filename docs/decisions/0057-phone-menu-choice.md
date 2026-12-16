@@ -22,7 +22,8 @@ output has no cursor and is not one. The label of an option is its first row, wi
 trailing `(y)` or `(esc)`.
 
 **On demand.** `Engine::menu` scans under the pane lock, and only while the pane is
-waiting. `/api/status` calls it and gains per pane `"menu": {"id", "selected",
+waiting or idle. Idle is included because answering makes the pane idle, and the next
+question of a multi-question prompt comes up without any hook. `/api/status` calls it and gains per pane `"menu": {"id", "selected",
 "options": [{"n", "label"}]}` or `null`. Nothing is added to `PaneInfo`, so
 `PROTOCOL_VERSION` is unchanged.
 
@@ -37,7 +38,8 @@ waiting. `/api/status` calls it and gains per pane `"menu": {"id", "selected",
 
 **Stale answers.** `id` is a hash of the option labels, without the cursor.
 `Engine::choose` detects the menu again and compares the id under the same pane lock
-that sends the key. No menu, another menu or an agent that is no longer waiting is 409.
+that sends the key. No menu, another menu, an agent that is working, or the menu that
+was answered less than a second ago (a double tap, before the agent redraws) is 409.
 `since` is still required in the body but is not compared for a menu.
 
 Digits were chosen over arrows and Enter: they work in both agents, and the emulator
