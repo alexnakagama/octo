@@ -128,6 +128,10 @@ pre .u { text-decoration: underline; }
 .reply button:disabled { opacity: .5; }
 .keys { display: flex; flex: 1; gap: 8px; }
 .keys button { flex: 1; }
+.options { display: flex; flex-direction: column; gap: 8px; width: 100%; }
+.options button { text-align: left; overflow-wrap: anywhere; }
+.options .selected { border-color: var(--accent); }
+.options .cancel { color: var(--error); text-align: center; }
 .note { width: 100%; color: var(--waiting); font-size: 13px; overflow-wrap: anywhere; }
 [hidden] { display: none !important; }
 </style>
@@ -293,19 +297,59 @@ function addReply(id, row) {
     button.addEventListener("click", () => post(id, row, { key }));
     row.buttons.push(button);
   }
+  row.fixed = row.buttons.slice();
+  row.options = el("div", "options", row.reply);
+  row.menu = row.menuId = row.typing = null;
   row.note = el("div", "note", row.reply);
   row.note.hidden = true;
   row.reply.hidden = true;
 }
 
-// The box goes with an open tail; a permission prompt takes keys, not text.
+// Rebuilt only for another menu, so a poll doesn't take focus from a button.
+function fillMenu(id, row) {
+  const menu = row.menu;
+  if (!menu) return;
+  if (row.menuId !== menu.id) {
+    row.menuId = menu.id;
+    row.typing = null;
+    row.options.replaceChildren();
+    for (const { n, label } of menu.options) {
+      const button = el("button", "", row.options);
+      button.type = "button";
+      button.textContent = n + ". " + label;
+      button.addEventListener("click", async () => {
+        const sent = await post(id, row, { menu: menu.id, choose: n });
+        if (sent && /^(type something|other)\b/i.test(label)) {
+          row.typing = menu.id;
+          showReply(row);
+        }
+      });
+    }
+    const cancel = el("button", "cancel", row.options);
+    cancel.type = "button";
+    cancel.textContent = "Cancel";
+    cancel.addEventListener("click", () => post(id, row, { menu: menu.id, cancel: true }));
+    row.buttons = [...row.fixed, ...row.options.children];
+    for (const button of row.buttons) button.disabled = row.sending;
+  }
+  [...row.options.children].forEach((button, i) => {
+    button.classList.toggle("selected", i === menu.selected);
+  });
+}
+
+// The box goes with an open tail; a menu takes its options and a permission
+// prompt takes keys, not text, until an option that asks for text is picked.
 function showReply(row) {
   row.reply.hidden = row.tail.hidden || !row.canReply;
-  row.input.hidden = row.send.hidden = row.prompt;
-  row.keys.hidden = !row.prompt;
+  const menu = !!row.menu && !row.typing;
+  const keys = !row.menu && !row.typing && row.prompt;
+  row.options.hidden = !menu;
+  row.input.hidden = row.send.hidden = menu || keys;
+  row.keys.hidden = !keys;
 }
 
 function setSending(row, sending) {
+  row.sending = sending;
   row.input.readOnly = sending;
   for (const button of row.buttons) button.disabled = sending;
 }
@@ -323,8 +367,12 @@ async function post(id, row, answer) {
       signal: stop.signal,
     });
     if (res.status === 204) {
-      if (answer.text !== undefined) row.input.value = "";
+      if (answer.text !== undefined) {
+        row.input.value = "";
+        row.typing = null;
+      }
       poll();
+      return true;
     } else if (res.status === 409) {
       setText(row.note, "moved on, check again");
       poll();
@@ -339,6 +387,7 @@ async function post(id, row, answer) {
     clearTimeout(limit);
     setSending(row, false);
   }
+  return false;
 }
 
 const STEPS = [0, 95, 135, 175, 215, 255];
@@ -409,6 +458,8 @@ async function loadTail(id, row, jump) {
 }
 
 function fillRow(row, pane, reply) {
+  row.menu = pane.state === "waiting" ? pane.menu : null;
+  fillMenu(pane.id, row);
   row.root.className = "pane " + pane.state;
   setText(row.name, pane.name);
   setText(row.state, pane.state + " · " + elapsed(pane.since_s));

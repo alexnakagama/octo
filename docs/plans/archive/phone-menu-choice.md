@@ -1,3 +1,4 @@
+Status: done 2026-12-16
 # Phone menu choice
 **Goal:** When an agent shows a numbered selection menu (Claude Code questions, plan approval, permissions; Codex approvals), the phone page lists its options as labelled buttons and a tap picks one.   **ADR:** amends [0052](../../decisions/0052-phone-reply.md); new 0057 at the end.
 

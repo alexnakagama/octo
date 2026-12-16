@@ -1,0 +1,24 @@
+
+ ▐▛███▛█   Claude Code v2.1.348
+▝▜██████▀  Sonnet 5.5 · Claude Pro
+ ▝▝   ▝▝   /mnt/hdd/repositorios/octo
+
+
+❯ Use the AskUserQuestion tool to ask me one single-select question: where      
+  should sessions be stored, options SQLite, Flat JSON files, Postgres. Do      
+  nothing else, no other tools.                                                 
+
+
+────────────────────────────────────────────────────────────────────────────────
+  Ask · Storage
+
+  Where should sessions be stored?
+  ❯ 1. SQLite
+       Embedded database in a single local file.
+    2. Flat JSON files
+       Plain JSON files on disk.
+    3. Postgres
+       External database server.
+    4. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel

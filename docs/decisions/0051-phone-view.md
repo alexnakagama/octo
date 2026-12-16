@@ -3,8 +3,9 @@
 Status: Accepted. Amended by [ADR 0052](0052-phone-reply.md),
 [ADR 0053](0053-tailscale-phone-view.md) and
 [ADR 0055](0055-device-pairing.md) (the `?t=` token and the routes below
-are replaced by paired devices) and [ADR 0056](0056-phone-screen-view.md)
-(the tail is styled JSON; adds a diff route)
+are replaced by paired devices), [ADR 0056](0056-phone-screen-view.md)
+(the tail is styled JSON; adds a diff route) and
+[ADR 0057](0057-phone-menu-choice.md) (the status carries an agent's menu)
 Date: 2026-12-14
 Extends: [ADR 0001](0001-process-architecture.md) (client/server),
 [ADR 0009](0009-config-file.md) (config file),

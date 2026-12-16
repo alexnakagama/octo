@@ -1,0 +1,10 @@
+● There are three ways to fix it:
+
+  1. Retry the request
+  2. Raise the timeout
+  3. Cache the response
+
+────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────
+  ? for shortcuts

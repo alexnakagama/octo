@@ -623,6 +623,12 @@ reply = false               # default; true lets the page type into agents
   with 1, 2, 3 or Deny. Shells and exited agents get no box. **Anyone with the URL can
   then run commands on your computer through your agents**
   ([ADR 0052](decisions/0052-phone-reply.md)).
+- When a waiting agent shows a numbered menu (a question, a plan approval, a permission
+  prompt), the page lists its options as buttons instead, plus Cancel (Esc). A tap picks
+  the option, unless the menu has changed since. Options above 9 can't be picked and
+  multi-select menus aren't detected. The 1, 2, 3 keys appear only at a permission prompt
+  with no detected menu; check the screen first, as 3 isn't always "No"
+  ([ADR 0057](decisions/0057-phone-menu-choice.md)).
 - Profiles are added to the built-ins. A request's own `env` wins over a profile's.
 - Precedence: `OCTO_NOTIFY_CMD` and `OCTO_AGENT_HOOKS` win over the file.
 - `C-[`, `C-m` and `C-i` are not valid prefixes (they are Esc, Enter and Tab).

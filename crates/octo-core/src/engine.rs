@@ -19,6 +19,7 @@ use crate::overlap::{self, Work};
 use crate::pane::{Pane, PaneParts, PaneState, progress};
 use crate::pr;
 use crate::profile::{self, AgentProfile, PromptMode};
+use crate::prompt::{self, Menu};
 use crate::sync::lock;
 use crate::term::Emulator;
 use crate::term::StyledLine;
@@ -758,6 +759,41 @@ impl Engine {
         if st.info.state != AgentState::Waiting || !permission {
             return Err(CoreError::Queue("there is no permission prompt"));
         }
+        pane.send_input(vec![key]);
+        self.after_input(st);
+        Ok(())
+    }
+
+    /// The selection menu the pane is waiting at, read from its screen under
+    /// the pane lock.
+    pub fn menu(&self, pane: PaneId) -> Option<Menu> {
+        let pane = self.pane(pane).ok()?;
+        let st = lock(&pane.state);
+        if st.info.state != AgentState::Waiting {
+            return None;
+        }
+        prompt::menu(&st.emulator.text(false))
+    }
+
+    /// Picks option `n` of the menu `menu`, or cancels it with Esc for `None`,
+    /// and sends nothing if the pane no longer shows that menu.
+    pub fn choose(&self, pane: PaneId, menu: &str, n: Option<u8>) -> Result<(), CoreError> {
+        let pane = self.pane(pane)?;
+        // Checked and sent under one lock, so output can't slip in between.
+        let st = lock(&pane.state);
+        let shown = (st.info.state == AgentState::Waiting)
+            .then(|| prompt::menu(&st.emulator.text(false)))
+            .flatten()
+            .filter(|m| m.id == menu)
+            .ok_or(CoreError::Stale)?;
+        let key = match n {
+            None => 0x1b,
+            Some(n) if !shown.options.iter().any(|o| o.n == n) => {
+                return Err(CoreError::Queue("no such option"));
+            }
+            Some(n @ 1..=9) => b'0' + n,
+            Some(_) => return Err(CoreError::Queue("option out of reach")),
+        };
         pane.send_input(vec![key]);
         self.after_input(st);
         Ok(())
@@ -2411,6 +2447,93 @@ mod tests {
             out.contains("2\r\n")
         });
         assert!(!out.contains("22"));
+        engine.shutdown();
+    }
+
+    /// An agent that shows a menu of `count` options and prints what it receives.
+    fn menu_reader(engine: &Engine, count: u8) -> (PaneId, broadcast::Receiver<EngineEvent>) {
+        let rows: String = (1..=count)
+            .map(|n| format!("{} {n}. Option {n}\\n", if n == 1 { '>' } else { ' ' }))
+            .collect();
+        let mut rx = engine.subscribe();
+        let script = format!("stty -echo; printf '{rows}\\nEsc to cancel ready'; cat -v");
+        let id = engine.spawn(sh(&script)).unwrap();
+        let mut text = String::new();
+        wait_for(&mut rx, |ev| {
+            text.push_str(&output_text(std::slice::from_ref(ev), id));
+            text.contains("ready")
+        });
+        engine.hook(id, HookEvent::Waiting, None, None).unwrap();
+        (id, rx)
+    }
+
+    #[test]
+    fn choose_sends_the_digit_of_the_option() {
+        let engine = Engine::new(EngineConfig::default());
+        let (id, mut rx) = menu_reader(&engine, 3);
+        let menu = engine.menu(id).unwrap();
+        assert_eq!(menu.options.len(), 3);
+        engine.choose(id, &menu.id, Some(2)).unwrap();
+        engine.write(id, b"\r".to_vec()).unwrap();
+        let mut out = String::new();
+        wait_for(&mut rx, |ev| {
+            out.push_str(&output_text(std::slice::from_ref(ev), id));
+            out.contains("2\r\n")
+        });
+        engine.shutdown();
+    }
+
+    #[test]
+    fn choose_cancels_with_escape() {
+        let engine = Engine::new(EngineConfig::default());
+        let (id, mut rx) = menu_reader(&engine, 3);
+        let menu = engine.menu(id).unwrap();
+        engine.choose(id, &menu.id, None).unwrap();
+        engine.write(id, b"\r".to_vec()).unwrap();
+        let mut out = String::new();
+        wait_for(&mut rx, |ev| {
+            out.push_str(&output_text(std::slice::from_ref(ev), id));
+            out.contains("^[\r\n")
+        });
+        engine.shutdown();
+    }
+
+    #[test]
+    fn choose_sends_nothing_for_another_menu_or_a_bad_option() {
+        let engine = Engine::new(EngineConfig::default());
+        let (id, mut rx) = menu_reader(&engine, 10);
+        let menu = engine.menu(id).unwrap();
+        let refused = |menu: &str, n| engine.choose(id, menu, Some(n)).unwrap_err();
+        assert!(matches!(refused("0000000000000000", 1), CoreError::Stale));
+        assert!(matches!(
+            refused(&menu.id, 11),
+            CoreError::Queue("no such option")
+        ));
+        assert!(matches!(
+            refused(&menu.id, 10),
+            CoreError::Queue("option out of reach")
+        ));
+        engine.write(id, b"end\r".to_vec()).unwrap();
+        let mut out = String::new();
+        wait_for(&mut rx, |ev| {
+            out.push_str(&output_text(std::slice::from_ref(ev), id));
+            out.contains("end\r\n")
+        });
+        assert!(!out.contains("1end") && !out.contains("0end"));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn choose_finds_no_menu_on_a_busy_pane() {
+        let engine = Engine::new(EngineConfig::default());
+        let (id, _rx) = menu_reader(&engine, 3);
+        let menu = engine.menu(id).unwrap();
+        engine.hook(id, HookEvent::Working, None, None).unwrap();
+        assert_eq!(engine.menu(id), None);
+        assert!(matches!(
+            engine.choose(id, &menu.id, Some(1)),
+            Err(CoreError::Stale)
+        ));
         engine.shutdown();
     }
 

@@ -2,7 +2,8 @@
 
 Status: Accepted (amended by [ADR 0054](0054-reply-needs-tailscale.md) and
 [ADR 0055](0055-device-pairing.md): the reply route takes a device cookie, not `?t=`,
-and a device may be read-only)
+and a device may be read-only; and by [ADR 0057](0057-phone-menu-choice.md): the reply
+route also picks an option of the menu on screen)
 Date: 2026-12-14
 Amends: [ADR 0051](0051-phone-view.md) (phone view)
 Extends: [ADR 0029](0029-overview-reply.md) (reply from the overview),

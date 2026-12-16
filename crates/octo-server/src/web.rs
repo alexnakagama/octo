@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use octo_core::term::Color;
-use octo_core::{CoreError, Engine};
+use octo_core::{CoreError, Engine, Menu};
 use octo_protocol::{ActivityKind, ClientMsg, PaneId, PaneInfo, WebPairCode, WebStatus, now_ms};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -634,9 +634,25 @@ fn status_json(engine: &Engine, reply: bool, now_ms: u64) -> Value {
     let panes: Vec<Value> = engine
         .panes()
         .iter()
-        .map(|pane| pane_json(pane, now_ms))
+        .map(|pane| {
+            let mut out = pane_json(pane, now_ms);
+            out["menu"] = menu_json(engine.menu(pane.id));
+            out
+        })
         .collect();
     json!({ "workspaces": workspaces, "panes": panes, "reply": reply })
+}
+
+fn menu_json(menu: Option<Menu>) -> Value {
+    let Some(menu) = menu else {
+        return Value::Null;
+    };
+    let options: Vec<Value> = menu
+        .options
+        .iter()
+        .map(|o| json!({ "n": o.n, "label": o.label }))
+        .collect();
+    json!({ "id": menu.id, "selected": menu.selected, "options": options })
 }
 
 fn pane_json(pane: &PaneInfo, now_ms: u64) -> Value {
@@ -745,12 +761,16 @@ fn diff_json(engine: &Engine, pane: PaneId) -> Vec<u8> {
 }
 
 /// What the page sends to the reply route: the `state_since` it showed, and
-/// either a line of text or a key.
+/// either a line of text, a key, or the id of a menu with the option to
+/// choose or `cancel`. A menu is checked by its id instead of by `since`.
 #[derive(Deserialize)]
 struct Answer {
     since: u64,
     text: Option<String>,
     key: Option<String>,
+    menu: Option<String>,
+    choose: Option<u8>,
+    cancel: Option<bool>,
 }
 
 /// Passes an answer on to the pane, unless it has moved on since the page
@@ -759,13 +779,20 @@ fn reply_to(engine: &Engine, pane: PaneId, body: &[u8]) -> Vec<u8> {
     let Ok(answer) = serde_json::from_slice::<Answer>(body) else {
         return refusal(400);
     };
-    let sent = match (answer.text, answer.key.as_deref()) {
-        (Some(text), None) => match engine.panes().iter().find(|info| info.id == pane) {
+    let choosing = answer.choose.is_some() || answer.cancel.is_some();
+    let sent = match (answer.text, answer.key.as_deref(), answer.menu) {
+        (None, None, Some(menu)) => match (answer.choose, answer.cancel) {
+            (Some(n), None) => engine.choose(pane, &menu, Some(n)),
+            (None, Some(true)) => engine.choose(pane, &menu, None),
+            _ => return refusal(400),
+        },
+        _ if choosing => return refusal(400),
+        (Some(text), None, None) => match engine.panes().iter().find(|info| info.id == pane) {
             Some(info) if info.state_since != answer.since => Err(CoreError::Stale),
             Some(_) => engine.queue(pane, text),
             None => Err(CoreError::NoSuchPane(pane)),
         },
-        (None, Some(key)) => {
+        (None, Some(key), None) => {
             let key = match key {
                 "1" => b'1',
                 "2" => b'2',
@@ -921,7 +948,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use octo_core::EngineConfig;
-    use octo_protocol::SpawnRequest;
+    use octo_protocol::{HookEvent, SpawnRequest};
 
     use super::*;
 
@@ -1547,6 +1574,73 @@ mod tests {
         let key = format!(r#"{{"since":{since},"key":"deny"}}"#);
         assert_eq!(code(send(id, true, ok, &key)), "422");
         assert_eq!(code(send(id, true, ok, &text)), "204");
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn the_reply_route_picks_from_the_menu_on_screen() {
+        let rig = Rig::new();
+        let token = rig.pair(true);
+        let read = rig.pair(false);
+        let engine = &rig.engine;
+        let script = "stty -echo; printf '> 1. Yes\\n  2. No\\n\\nEsc to cancel'; cat -v";
+        let id = engine
+            .spawn(SpawnRequest {
+                command: vec!["sh".into(), "-c".into(), script.into()],
+                ..SpawnRequest::profile("test")
+            })
+            .unwrap();
+        let wait_for = async |want: &str| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !tail_plain(engine, id, 30).is_some_and(|t| t.contains(want)) {
+                assert!(Instant::now() < until, "the pane never showed {want}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        wait_for("Esc to cancel").await;
+        let status = status_json(engine, true, now_ms());
+        assert_eq!(status["panes"][0]["menu"], Value::Null);
+
+        engine.hook(id, HookEvent::Waiting, None, None).unwrap();
+        let status = status_json(engine, true, now_ms());
+        let menu = &status["panes"][0]["menu"];
+        assert_eq!(menu["selected"], 0);
+        assert_eq!(
+            menu["options"],
+            json!([{ "n": 1, "label": "Yes" }, { "n": 2, "label": "No" }])
+        );
+        let menu = menu["id"].as_str().unwrap().to_owned();
+
+        let since = engine.panes()[0].state_since;
+        let send = |token: &str, rest: &str| {
+            let body = format!(r#"{{"since":{since},{rest}}}"#);
+            let head = format!(
+                "POST /api/panes/{id}/reply HTTP/1.1\r\n\
+                 Cookie: octo_7878={token}\r\n\
+                 X-Octo-Reply: 1\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            rig.ask(&head, body.as_bytes(), true)[9..12].to_owned()
+        };
+        let m = format!(r#""menu":"{menu}""#);
+        for bad in [
+            m.clone(),
+            format!(r#"{m},"choose":2,"cancel":true"#),
+            format!(r#"{m},"cancel":false"#),
+            format!(r#"{m},"choose":2,"text":"a""#),
+            format!(r#"{m},"choose":2,"key":"1""#),
+            r#""choose":2"#.to_owned(),
+            r#""text":"a","cancel":true"#.to_owned(),
+        ] {
+            assert_eq!(send(&token, &bad), "400", "{bad}");
+        }
+        let choose = format!(r#"{m},"choose":2"#);
+        assert_eq!(send(&read, &choose), "403");
+        assert_eq!(send(&token, r#""menu":"0000","choose":2"#), "409");
+        assert_eq!(send(&token, &format!(r#"{m},"choose":7"#)), "422");
+        assert_eq!(send(&token, &choose), "204");
+        engine.write(id, b"\r".to_vec()).unwrap();
+        wait_for("Esc to cancel2").await;
         engine.shutdown();
     }
 

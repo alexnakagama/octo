@@ -18,3 +18,4 @@ mod worktree;
 
 pub use engine::{CoreError, Engine, EngineConfig, EngineEvent, Snapshot};
 pub use overlap::default_ignore;
+pub use prompt::{Menu, MenuOption};
