@@ -128,6 +128,7 @@ pre .u { text-decoration: underline; }
 .reply button:disabled { opacity: .5; }
 .keys { display: flex; flex: 1; gap: 8px; }
 .keys button { flex: 1; }
+.reply .stop { width: 100%; }
 .options { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; }
 .options button { flex: 1; min-width: 48px; }
 .options .selected { border-color: var(--accent); }
@@ -299,12 +300,32 @@ function addReply(id, row) {
     button.addEventListener("click", () => post(id, row, { key }));
     row.buttons.push(button);
   }
+  row.stop = el("button", "deny stop", row.reply);
+  row.stop.type = "button";
+  row.armed = 0;
+  disarm(row);
+  row.stop.addEventListener("click", () => {
+    if (row.armed) {
+      disarm(row);
+      post(id, row, { key: "stop" });
+    } else {
+      row.stop.textContent = "Confirm stop?";
+      row.armed = setTimeout(() => disarm(row), 3000);
+    }
+  });
+  row.buttons.push(row.stop);
   row.fixed = row.buttons.slice();
   row.options = el("div", "options", row.reply);
   row.menu = row.menuId = row.typing = null;
   row.note = el("div", "note", row.reply);
   row.note.hidden = true;
   row.reply.hidden = true;
+}
+
+function disarm(row) {
+  clearTimeout(row.armed);
+  row.armed = 0;
+  row.stop.textContent = "Stop";
 }
 
 // Rebuilt only for another menu, so a poll doesn't take focus from a button.
@@ -349,6 +370,7 @@ function showReply(row) {
   row.options.hidden = !menu;
   row.input.hidden = row.send.hidden = menu || keys;
   row.keys.hidden = !keys;
+  row.stop.hidden = !(row.canReply && row.working);
 }
 
 function setSending(row, sending) {
@@ -493,6 +515,8 @@ function fillRow(row, pane, reply) {
   row.since = pane.state_since;
   row.canReply = reply && pane.profile !== "shell" && pane.state !== "exited";
   row.prompt = pane.state === "waiting" && pane.activity_kind === "permission";
+  row.working = pane.state === "working";
+  if (!row.working) disarm(row);
   showReply(row);
 }
 

@@ -1,3 +1,4 @@
+Status: done 2026-12-16
 # Stop a working agent from the phone
 **Goal:** A Stop button on the phone view sends Esc to an agent that is working, so a run going the wrong way can be halted away from the computer.   **ADR:** none yet (extends 0052 reply route; new ADR 0061 at the end)
 

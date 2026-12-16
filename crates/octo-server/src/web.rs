@@ -933,14 +933,15 @@ fn reply_to(engine: &Engine, pane: PaneId, body: &[u8]) -> Vec<u8> {
             None => Err(CoreError::NoSuchPane(pane)),
         },
         (None, Some(key), None) => {
-            let key = match key {
-                "1" => b'1',
-                "2" => b'2',
-                "3" => b'3',
-                "deny" => 0x1b,
+            let act = match key {
+                "1" => Act::Key(b'1'),
+                "2" => Act::Key(b'2'),
+                "3" => Act::Key(b'3'),
+                "deny" => Act::Key(0x1b),
+                "stop" => Act::Stop,
                 _ => return refusal(400),
             };
-            perform(engine, pane, answer.since, &Act::Key(key))
+            perform(engine, pane, answer.since, &act)
         }
         _ => return refusal(400),
     };
@@ -952,6 +953,7 @@ fn perform(engine: &Engine, pane: PaneId, since: u64, act: &Act) -> Result<(), C
     match act {
         Act::Key(key) => engine.answer_prompt(pane, since, *key),
         Act::Choose { menu, n } => engine.choose_in_wait(pane, since, menu, *n),
+        Act::Stop => engine.interrupt(pane, since),
     }
 }
 
@@ -2071,6 +2073,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_reply_route_stops_a_working_agent() {
+        let rig = Rig::new();
+        let read = rig.pair(false);
+        let write = rig.pair(true);
+        let engine = &rig.engine;
+        let id = engine
+            .spawn(SpawnRequest {
+                command: vec!["sh".into(), "-c".into(), "sleep 30".into()],
+                ..SpawnRequest::profile("test")
+            })
+            .unwrap();
+        let stop = |token: &str, since: u64| {
+            let body = format!(r#"{{"since":{since},"key":"stop"}}"#);
+            let head = format!(
+                "POST /api/panes/{id}/reply HTTP/1.1\r\n\
+                 Cookie: octo_7878={token}\r\nX-Octo-Reply: 1\r\n\
+                 Content-Length: {}\r\n\r\n",
+                body.len()
+            );
+            rig.ask(&head, body.as_bytes(), true)[9..12].to_owned()
+        };
+        let since = || engine.panes()[0].state_since;
+
+        engine.hook(id, HookEvent::Idle, None, None).unwrap();
+        assert_eq!(stop(&write, since()), "422");
+        engine.hook(id, HookEvent::Working, None, None).unwrap();
+        assert_eq!(stop(&read, since()), "403");
+        assert_eq!(stop(&write, since() - 1), "409");
+        assert_eq!(stop(&write, since()), "204");
+        engine.shutdown();
+    }
+
+    #[tokio::test]
     async fn the_reply_route_picks_from_the_menu_on_screen() {
         let rig = Rig::new();
         let token = rig.pair(true);
@@ -2241,6 +2276,7 @@ mod tests {
     fn page_opens_the_linked_pane() {
         assert!(PAGE.contains(r"/^#pane=(\d+)$/.exec(location.hash)"));
         assert!(PAGE.contains("openLinked();"));
+        assert!(PAGE.contains(r#"key: "stop""#));
     }
 
     #[test]

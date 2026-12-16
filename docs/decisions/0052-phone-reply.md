@@ -5,7 +5,8 @@ Status: Accepted (amended by [ADR 0054](0054-reply-needs-tailscale.md) and
 and a device may be read-only; and by [ADR 0057](0057-phone-menu-choice.md): the reply
 route also picks an option of the menu on screen; and by
 [ADR 0060](0060-push-actions.md): a push notification's buttons answer with a
-single-use token instead of a cookie)
+single-use token instead of a cookie; and by [ADR 0061](0061-phone-stop.md): the reply
+route also stops a working agent)
 Date: 2026-12-14
 Amends: [ADR 0051](0051-phone-view.md) (phone view)
 Extends: [ADR 0029](0029-overview-reply.md) (reply from the overview),

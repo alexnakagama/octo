@@ -23,6 +23,8 @@ pub(crate) enum Act {
     Key(u8),
     /// Chooses option `n` of the menu with id `menu`.
     Choose { menu: String, n: u8 },
+    /// Stops the turn the agent is working on.
+    Stop,
 }
 
 #[derive(Debug)]

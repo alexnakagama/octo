@@ -775,6 +775,26 @@ impl Engine {
         Ok(())
     }
 
+    /// Presses Esc to stop the turn an agent has been working on since `since`,
+    /// and sends nothing if the pane has moved on or isn't working.
+    pub fn interrupt(&self, pane: PaneId, since: u64) -> Result<(), CoreError> {
+        let pane = self.pane(pane)?;
+        // Checked and sent under one lock, so a hook can't slip in between.
+        let st = lock(&pane.state);
+        if st.info.state_since != since {
+            return Err(CoreError::Stale);
+        }
+        if st.tracker.is_shell() {
+            return Err(CoreError::Queue("a shell has no turns"));
+        }
+        if st.info.state != AgentState::Working {
+            return Err(CoreError::Queue("it is not working"));
+        }
+        pane.send_input(vec![0x1b]);
+        self.after_input(st);
+        Ok(())
+    }
+
     /// The selection menu the pane is waiting at, read from its screen under
     /// the pane lock.
     pub fn menu(&self, pane: PaneId) -> Option<Menu> {
@@ -2488,6 +2508,47 @@ mod tests {
             out.contains("2\r\n")
         });
         assert!(!out.contains("22"));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn interrupt_only_stops_a_working_agent() {
+        let engine = Engine::new(EngineConfig::default());
+        let (id, mut rx) = prompt_reader(&engine);
+        let since = || engine.panes()[0].state_since;
+        let refused = |since| engine.interrupt(id, since).unwrap_err();
+
+        engine.hook(id, HookEvent::Idle, None, None).unwrap();
+        assert!(matches!(refused(since()), CoreError::Queue(_)));
+
+        engine.hook(id, HookEvent::Working, None, None).unwrap();
+        let perm = act(ActivityKind::Permission, "needs permission");
+        engine.hook(id, HookEvent::Waiting, None, perm).unwrap();
+        assert!(matches!(refused(since()), CoreError::Queue(_)));
+
+        engine.hook(id, HookEvent::Working, None, None).unwrap();
+        assert!(matches!(refused(since() - 1), CoreError::Stale));
+        engine.interrupt(id, since()).unwrap();
+        engine.write(id, b"\r".to_vec()).unwrap();
+        let mut out = String::new();
+        wait_for(&mut rx, |ev| {
+            out.push_str(&output_text(std::slice::from_ref(ev), id));
+            out.contains("^[\r\n")
+        });
+        // None of the refused calls typed anything.
+        assert_eq!(out.matches("^[").count(), 1);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn interrupt_refuses_a_shell() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(SpawnRequest::profile("shell")).unwrap();
+        let since = engine.panes()[0].state_since;
+        assert!(matches!(
+            engine.interrupt(id, since),
+            Err(CoreError::Queue("a shell has no turns"))
+        ));
         engine.shutdown();
     }
 
