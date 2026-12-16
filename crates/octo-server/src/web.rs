@@ -19,8 +19,10 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+pub(crate) mod actions;
 mod devices;
 
+use actions::{Act, Actions};
 use devices::Devices;
 
 /// The page a phone opens.
@@ -184,6 +186,8 @@ pub(crate) struct WebControl {
     engine: Engine,
     /// Accepts connections while the page is on; aborting it also aborts them.
     listener: Option<JoinHandle<()>>,
+    /// The working buttons of pushed notifications.
+    actions: Arc<Mutex<Actions>>,
     /// The paired devices while the page is on.
     devices: Option<Arc<Mutex<Devices>>>,
     /// The address (and the other one) of the page while it is on.
@@ -193,10 +197,15 @@ pub(crate) struct WebControl {
 
 impl WebControl {
     /// Off, whatever the config says, until [`WebControl::set`].
-    pub(crate) fn new(config: Option<WebConfig>, engine: Engine) -> Self {
+    pub(crate) fn new(
+        config: Option<WebConfig>,
+        engine: Engine,
+        actions: Arc<Mutex<Actions>>,
+    ) -> Self {
         WebControl {
             config,
             engine,
+            actions,
             listener: None,
             devices: None,
             base_urls: None,
@@ -233,6 +242,7 @@ impl WebControl {
                     // Awaited, so the port is closed before anyone is told.
                     let _ = task.await;
                 }
+                lock(&self.actions).clear();
                 WebStatus::default()
             }
         };
@@ -310,6 +320,7 @@ impl WebControl {
             listener,
             self.engine.clone(),
             devices,
+            Arc::clone(&self.actions),
             Arc::clone(&self.status),
             port,
             config.reply,
@@ -344,6 +355,7 @@ async fn accept(
     listener: TcpListener,
     engine: Engine,
     devices: Arc<Mutex<Devices>>,
+    actions: Arc<Mutex<Actions>>,
     status: Arc<watch::Sender<WebStatus>>,
     port: u16,
     reply_on: bool,
@@ -360,11 +372,13 @@ async fn accept(
             Ok((stream, _)) => {
                 let engine = engine.clone();
                 let devices = Arc::clone(&devices);
+                let actions = Arc::clone(&actions);
                 let status = Arc::clone(&status);
                 let streams = Arc::clone(&streams);
                 connections.spawn(async move {
                     let served = serve(
-                        stream, permit, streams, &engine, &devices, &status, port, reply_on,
+                        stream, permit, streams, &engine, &devices, &actions, &status, port,
+                        reply_on,
                     );
                     if let Err(e) = served.await {
                         tracing::debug!("web connection ended: {e}");
@@ -392,6 +406,7 @@ async fn serve(
     streams: Arc<Semaphore>,
     engine: &Engine,
     devices: &Mutex<Devices>,
+    actions: &Mutex<Actions>,
     status: &watch::Sender<WebStatus>,
     port: u16,
     reply_on: bool,
@@ -404,6 +419,7 @@ async fn serve(
                     &head,
                     &body,
                     devices,
+                    actions,
                     status,
                     port,
                     reply_on,
@@ -581,7 +597,7 @@ fn tailscale_ip(strict: bool) -> Option<IpAddr> {
 }
 
 /// What a request asks for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Route {
     Page,
     /// `/pair?c=<code>`: trades a pairing code for a cookie.
@@ -592,6 +608,8 @@ enum Route {
     Tail(PaneId),
     Diff(PaneId),
     Reply(PaneId),
+    /// `/api/act/<token>`: a button of a push notification.
+    Act(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -651,9 +669,11 @@ fn parse_head(head: &[u8], port: u16) -> Result<Req, Reject> {
         "/pair" => Route::Pair,
         "/api/status" => Route::Status,
         "/api/events" => Route::Events,
-        _ => pane_route(path).ok_or(Reject::NotFound)?,
+        _ => act_route(path)
+            .or_else(|| pane_route(path))
+            .ok_or(Reject::NotFound)?,
     };
-    if (method == "POST") != matches!(route, Route::Reply(_)) {
+    if (method == "POST") != matches!(route, Route::Reply(_) | Route::Act(_)) {
         return Err(Reject::Method);
     }
     let code = query
@@ -691,14 +711,17 @@ fn parse_head(head: &[u8], port: u16) -> Result<Req, Reject> {
             user_agent = String::from_utf8_lossy(value).chars().take(200).collect();
         }
     }
-    let body_len = if method == "POST" {
-        length
-            .and_then(|value| std::str::from_utf8(value).ok())
-            .and_then(|value| value.parse().ok())
+    let announced = |value: &[u8]| std::str::from_utf8(value).ok()?.parse::<usize>().ok();
+    let body_len = match route {
+        Route::Reply(_) => length
+            .and_then(announced)
             .filter(|&length| length <= MAX_BODY)
-            .ok_or(Reject::BadRequest)?
-    } else {
-        0
+            .ok_or(Reject::BadRequest)?,
+        // A button says all it has to in its path.
+        Route::Act(_) if length.is_some_and(|value| announced(value) != Some(0)) => {
+            return Err(Reject::BadRequest);
+        }
+        _ => 0,
     };
     Ok(Req {
         route,
@@ -708,6 +731,12 @@ fn parse_head(head: &[u8], port: u16) -> Result<Req, Reject> {
         body_len,
         reply_header,
     })
+}
+
+/// The route of a path under `/api/act/`.
+fn act_route(path: &str) -> Option<Route> {
+    let token = path.strip_prefix("/api/act/")?;
+    (!token.is_empty() && !token.contains('/')).then(|| Route::Act(token.to_owned()))
 }
 
 /// The route of a path under `/api/panes/`.
@@ -911,10 +940,23 @@ fn reply_to(engine: &Engine, pane: PaneId, body: &[u8]) -> Vec<u8> {
                 "deny" => 0x1b,
                 _ => return refusal(400),
             };
-            engine.answer_prompt(pane, answer.since, key)
+            perform(engine, pane, answer.since, &Act::Key(key))
         }
         _ => return refusal(400),
     };
+    outcome(sent)
+}
+
+/// Does what a button asks (the page's keys go through here too), unless the pane has moved on.
+fn perform(engine: &Engine, pane: PaneId, since: u64, act: &Act) -> Result<(), CoreError> {
+    match act {
+        Act::Key(key) => engine.answer_prompt(pane, since, *key),
+        Act::Choose { menu, n } => engine.choose_in_wait(pane, since, menu, *n),
+    }
+}
+
+/// The response to an answer that was passed on, or wasn't.
+fn outcome(sent: Result<(), CoreError>) -> Vec<u8> {
     match sent {
         Ok(()) => refusal(204),
         Err(CoreError::NoSuchPane(_)) => refusal(404),
@@ -997,13 +1039,14 @@ enum Answer {
 }
 
 /// The answer to the request starting with `head`. Everything but the page
-/// itself needs a paired device's cookie.
+/// itself and a notification's button needs a paired device's cookie.
 #[allow(clippy::too_many_arguments)]
 fn answer(
     engine: &Engine,
     head: &[u8],
     body: &[u8],
     devices: &Mutex<Devices>,
+    actions: &Mutex<Actions>,
     status: &watch::Sender<WebStatus>,
     port: u16,
     reply_on: bool,
@@ -1013,7 +1056,10 @@ fn answer(
         Ok(req) => req,
         Err(reject) => return Answer::Full(refusal(reject.code())),
     };
-    match req.route {
+    match &req.route {
+        Route::Act(token) => {
+            return Answer::Full(act(engine, actions, &req, token, reply_on, now_ms));
+        }
         Route::Page => {
             let page = response(200, "text/html; charset=utf-8", "", PAGE.as_bytes());
             return Answer::Full(page);
@@ -1035,7 +1081,7 @@ fn answer(
                 reply: reply_on && device_reply,
             };
         }
-        Route::Page | Route::Pair => refusal(404),
+        Route::Page | Route::Pair | Route::Act(_) => refusal(404),
         Route::Status => {
             let body = status_json(engine, reply_on && device_reply, now_ms).to_string();
             response(200, "application/json", "", body.as_bytes())
@@ -1050,6 +1096,30 @@ fn answer(
         Route::Reply(pane) => reply_to(engine, pane, body),
     };
     Answer::Full(full)
+}
+
+/// Does what a notification's button says. Its token stands in for a cookie,
+/// which the app showing the notification doesn't have.
+fn act(
+    engine: &Engine,
+    actions: &Mutex<Actions>,
+    req: &Req,
+    token: &str,
+    reply_on: bool,
+    now_ms: u64,
+) -> Vec<u8> {
+    if !reply_on {
+        return refusal(404);
+    }
+    if !req.reply_header {
+        return refusal(403);
+    }
+    // Unlocked again before the engine is asked anything.
+    let taken = lock(actions).take(token, now_ms);
+    match taken {
+        Some((pane, since, act)) => outcome(perform(engine, pane, since, &act)),
+        None => refusal(403),
+    }
 }
 
 /// Trades a pairing code for a cookie, or says to scan again.
@@ -1393,7 +1463,11 @@ mod tests {
             allow_lan_reply: false,
             devices_path: dir.join("state/web-devices"),
         };
-        WebControl::new(Some(config), Engine::new(EngineConfig::default()))
+        WebControl::new(
+            Some(config),
+            Engine::new(EngineConfig::default()),
+            Arc::default(),
+        )
     }
 
     /// The `host:port` of an advertised URL.
@@ -1676,7 +1750,8 @@ mod tests {
             allow_lan_reply: false,
             devices_path: dir.path().join("state/web-devices"),
         };
-        let mut web = WebControl::new(Some(config), Engine::new(EngineConfig::default()));
+        let engine = Engine::new(EngineConfig::default());
+        let mut web = WebControl::new(Some(config), engine, Arc::default());
         let status = web.set(true).await;
         assert!(!status.enabled);
         assert_eq!(status.url, None);
@@ -1688,6 +1763,7 @@ mod tests {
         _dir: tempfile::TempDir,
         engine: Engine,
         devices: Mutex<Devices>,
+        actions: Mutex<Actions>,
         status: watch::Sender<WebStatus>,
     }
 
@@ -1699,6 +1775,7 @@ mod tests {
                 _dir: dir,
                 engine: Engine::new(EngineConfig::default()),
                 devices: Mutex::new(devices),
+                actions: Mutex::default(),
                 status: watch::channel(WebStatus::default()).0,
             }
         }
@@ -1709,6 +1786,7 @@ mod tests {
                 head.as_bytes(),
                 body,
                 &self.devices,
+                &self.actions,
                 &self.status,
                 7878,
                 reply_on,
@@ -1814,6 +1892,7 @@ mod tests {
                 head.as_bytes(),
                 b"",
                 &rig.devices,
+                &rig.actions,
                 &rig.status,
                 7878,
                 on,
@@ -1851,6 +1930,96 @@ mod tests {
         // Past the permission checks, the body is what is refused.
         assert!(reply(&write, true).starts_with("HTTP/1.1 400"));
         assert!(reply("nope", true).starts_with("HTTP/1.1 403"));
+    }
+
+    #[test]
+    fn parses_the_act_request() {
+        let parse = |head: &str| parse_head(head.as_bytes(), 7878);
+        let bare = parse("POST /api/act/abc HTTP/1.1\r\nX-Octo-Reply: 1\r\n\r\n").unwrap();
+        assert_eq!(bare.route, Route::Act("abc".to_owned()));
+        assert_eq!((bare.body_len, bare.reply_header), (0, true));
+        let zero = parse("POST /api/act/abc HTTP/1.1\r\nContent-Length: 0\r\n\r\n").unwrap();
+        assert_eq!(zero.body_len, 0);
+        for length in ["2", "x"] {
+            let head = format!("POST /api/act/abc HTTP/1.1\r\nContent-Length: {length}\r\n\r\n");
+            assert_eq!(parse(&head), Err(Reject::BadRequest));
+        }
+        let get = parse("GET /api/act/abc HTTP/1.1\r\n\r\n");
+        assert_eq!(get, Err(Reject::Method));
+        for path in ["/api/act/", "/api/act/a/b"] {
+            let head = format!("POST {path} HTTP/1.1\r\n\r\n");
+            assert_eq!(parse(&head), Err(Reject::NotFound));
+        }
+        // The reply route still has to announce its body.
+        let reply = parse("POST /api/panes/1/reply HTTP/1.1\r\n\r\n");
+        assert_eq!(reply, Err(Reject::BadRequest));
+    }
+
+    impl Rig {
+        /// Mints one Allow button for `pane`; its token.
+        fn button(&self, pane: PaneId, since: u64) -> String {
+            let acts = vec![("Allow".to_owned(), Act::Key(b'1'))];
+            let minted = lock(&self.actions).mint(pane, since, acts, now_ms());
+            minted.unwrap().remove(0).1
+        }
+
+        /// Presses a button, with no cookie; the status code.
+        fn press(&self, token: &str, headers: &str, reply_on: bool) -> String {
+            let head = format!("POST /api/act/{token} HTTP/1.1\r\n{headers}\r\n");
+            self.ask(&head, b"", reply_on)[9..12].to_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_act_route_answers_once() {
+        let rig = Rig::new();
+        let engine = &rig.engine;
+        let id = engine
+            .spawn(SpawnRequest {
+                command: vec!["sh".into(), "-c".into(), "sleep 30".into()],
+                ..SpawnRequest::profile("test")
+            })
+            .unwrap();
+        let prompt = octo_protocol::Activity {
+            kind: ActivityKind::Permission,
+            text: "needs permission".into(),
+        };
+        engine
+            .hook(id, HookEvent::Waiting, None, Some(prompt))
+            .unwrap();
+        let token = rig.button(id, engine.panes()[0].state_since);
+        let ok = "X-Octo-Reply: 1\r\n";
+        assert_eq!(rig.press(&token, ok, true), "204");
+        assert_eq!(rig.press(&token, ok, true), "403");
+        assert_eq!(rig.press("unknown", ok, true), "403");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn the_act_route_needs_reply_on() {
+        let rig = Rig::new();
+        let token = rig.button(PaneId(999), 0);
+        let ok = "X-Octo-Reply: 1\r\n";
+        assert_eq!(rig.press(&token, ok, false), "404");
+        assert_eq!(rig.press(&token, "", true), "403");
+        // Neither refusal spent the token.
+        assert!(lock(&rig.actions).take(&token, now_ms()).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_stale_act_is_409() {
+        let rig = Rig::new();
+        let engine = &rig.engine;
+        let id = engine
+            .spawn(SpawnRequest {
+                command: vec!["sh".into(), "-c".into(), "sleep 30".into()],
+                ..SpawnRequest::profile("test")
+            })
+            .unwrap();
+        engine.hook(id, HookEvent::Waiting, None, None).unwrap();
+        let token = rig.button(id, engine.panes()[0].state_since - 1);
+        assert_eq!(rig.press(&token, "X-Octo-Reply: 1\r\n", true), "409");
+        engine.shutdown();
     }
 
     #[tokio::test]

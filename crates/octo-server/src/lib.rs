@@ -101,7 +101,8 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
         Some(state_path) => start_persistence(&engine, state_path).await,
         None => None,
     };
-    let mut web = web::WebControl::new(config.web, engine.clone());
+    let actions = Arc::default();
+    let mut web = web::WebControl::new(config.web, engine.clone(), Arc::clone(&actions));
     if web.wanted_at_start() {
         web.set(true).await;
     }
@@ -115,6 +116,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
             engine.clone(),
             cfg,
             web.subscribe(),
+            actions,
         ))
     });
     let shutdown = Arc::new(Notify::new());

@@ -47,6 +47,8 @@ pub struct Push {
     pub url: String,
     pub token: Option<String>,
     pub delay: Duration,
+    /// Adds answer buttons to the notification. Default off.
+    pub actions: bool,
 }
 
 /// Where the daemon serves the phone view, and whether it does from the start.
@@ -130,6 +132,8 @@ struct RawPush {
     url: Option<String>,
     token: Option<String>,
     delay_s: Option<u64>,
+    #[serde(default)]
+    actions: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -344,6 +348,7 @@ fn parse_push(raw: RawPush) -> Result<Option<Push>> {
         url,
         token: raw.token,
         delay: Duration::from_secs(raw.delay_s.unwrap_or(30)),
+        actions: raw.actions,
     }))
 }
 
@@ -456,14 +461,17 @@ mod tests {
     fn the_push_section_is_read() {
         assert_eq!(parse("").unwrap().push, None);
         assert_eq!(parse("[push]\ndelay_s = 5").unwrap().push, None);
-        let config =
-            parse("[push]\nurl = \"https://ntfy.sh/t\"\ntoken = \"tk\"\ndelay_s = 0").unwrap();
+        let config = parse(
+            "[push]\nurl = \"https://ntfy.sh/t\"\ntoken = \"tk\"\ndelay_s = 0\nactions = true",
+        )
+        .unwrap();
         assert_eq!(
             config.push,
             Some(Push {
                 url: "https://ntfy.sh/t".to_owned(),
                 token: Some("tk".to_owned()),
                 delay: Duration::ZERO,
+                actions: true,
             })
         );
         let config = parse("[push]\nurl = \"http://100.64.0.1/t\"").unwrap();
@@ -473,6 +481,7 @@ mod tests {
                 url: "http://100.64.0.1/t".to_owned(),
                 token: None,
                 delay: Duration::from_secs(30),
+                actions: false,
             })
         );
     }
@@ -482,6 +491,7 @@ mod tests {
         assert!(error("[push]\nurl = \"ntfy.sh/t\"").contains("invalid push url"));
         assert!(error("[push]\ntoken = \"tk\"").contains("no `url`"));
         assert!(error("[push]\ntopic = \"t\"").contains("topic"));
+        assert!(error("[push]\nactions = \"yes\"").contains("actions"));
     }
 
     #[test]

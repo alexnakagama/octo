@@ -789,9 +789,34 @@ impl Engine {
     /// Picks option `n` of the menu `menu`, or cancels it with Esc for `None`,
     /// and sends nothing if the pane no longer shows that menu.
     pub fn choose(&self, pane: PaneId, menu: &str, n: Option<u8>) -> Result<(), CoreError> {
+        self.answer_menu(pane, None, menu, n)
+    }
+
+    /// Like [`Engine::choose`], but only in the wait that began at `since`: the
+    /// same options asked again later have the same id.
+    pub fn choose_in_wait(
+        &self,
+        pane: PaneId,
+        since: u64,
+        menu: &str,
+        n: u8,
+    ) -> Result<(), CoreError> {
+        self.answer_menu(pane, Some(since), menu, Some(n))
+    }
+
+    fn answer_menu(
+        &self,
+        pane: PaneId,
+        since: Option<u64>,
+        menu: &str,
+        n: Option<u8>,
+    ) -> Result<(), CoreError> {
         let pane = self.pane(pane)?;
-        // Checked and sent under one lock, so output can't slip in between.
+        // Checked and sent under one lock, so output or a hook can't slip in between.
         let mut st = lock(&pane.state);
+        if since.is_some_and(|since| st.info.state_since != since) {
+            return Err(CoreError::Stale);
+        }
         let answered = st
             .chosen
             .as_ref()
@@ -2573,6 +2598,29 @@ mod tests {
             out.contains("end\r\n")
         });
         assert!(!out.contains("1end") && !out.contains("0end"));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn choose_in_wait_refuses_the_same_menu_in_a_later_wait() {
+        let engine = Engine::new(EngineConfig::default());
+        let (id, _rx) = menu_reader(&engine, 3);
+        let menu = engine.menu(id).unwrap();
+        let first = engine.panes()[0].state_since;
+
+        std::thread::sleep(Duration::from_millis(5));
+        engine.hook(id, HookEvent::Working, None, None).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        engine.hook(id, HookEvent::Waiting, None, None).unwrap();
+        let second = engine.panes()[0].state_since;
+        assert_ne!(first, second);
+        assert_eq!(engine.menu(id).unwrap().id, menu.id);
+
+        assert!(matches!(
+            engine.choose_in_wait(id, first, &menu.id, 1),
+            Err(CoreError::Stale)
+        ));
+        engine.choose_in_wait(id, second, &menu.id, 1).unwrap();
         engine.shutdown();
     }
 

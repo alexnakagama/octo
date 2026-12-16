@@ -1,6 +1,7 @@
 # ADR 0058: Push notifications to a phone
 
-Status: Accepted
+Status: Accepted (amended by [ADR 0060](0060-push-actions.md): opt-in answer buttons,
+which also send menu option text)
 Date: 2026-12-16
 Extends: [ADR 0007](0007-daemon-notifications.md) (notifications while detached),
 [ADR 0051](0051-phone-view.md) (phone view)

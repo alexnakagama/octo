@@ -263,6 +263,7 @@ allow_lan_reply = false       # serve replies beyond tailscale/loopback
 url = "https://ntfy.sh/octo-REPLACE-WITH-A-LONG-RANDOM-STRING"
 # token = "tk_..."            # optional, sent as a bearer token
 delay_s = 30                  # push if still waiting after this long; 0 = at once
+actions = false               # answer buttons on the push; needs [web] reply
 ```
 
 Agents are marked `✻` (claude), `❂` (codex), `$` (shell) or `›` (any other).
@@ -284,9 +285,17 @@ stays attached after you walk away, and the delay is what keeps it quiet while y
 at the desk. Only the agent's name and that it is waiting are sent. While the phone
 view is on, the message also carries its address, and tapping it opens that agent.
 
+With `actions = true`, and the phone view on with `reply = true`, the push also has
+buttons that answer the agent: Allow and Deny for a permission prompt, or the first
+three options of a menu, whose text is then sent too. They work once, for 30 minutes,
+and your phone must be able to reach the computer (for example over Tailscale). Tested
+with the Android app; iOS is untested
+([ADR 0060](docs/decisions/0060-push-actions.md)).
+
 **Warning:** on ntfy.sh the topic name is the only secret, and anyone who knows or
-guesses it can read your pushes. Use a long random topic (`openssl rand -hex 16`), or
-self-host ntfy. Run `octo kill-server` to apply a change
+guesses it can read your pushes. With `actions = true` they can also press the buttons,
+which includes allowing a command to run. Use a long random topic
+(`openssl rand -hex 16`), or self-host ntfy. Run `octo kill-server` to apply a change
 ([ADR 0058](docs/decisions/0058-push-notifications.md)).
 
 Once an hour the daemon asks `api.github.com` for the latest octo release, and the

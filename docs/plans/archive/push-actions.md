@@ -1,3 +1,4 @@
+Status: done 2026-12-16
 # Push action buttons
 **Goal:** A waiting agent's ntfy push carries up to 3 buttons (Allow/Deny or menu options) that answer it from the notification, with no need to open the page.
 **ADR:** extends `docs/decisions/0058-push-notifications.md`, `0052-phone-reply.md`, `0057-phone-menu-choice.md`; new ADR 0060 at the end.

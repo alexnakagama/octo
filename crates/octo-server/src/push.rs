@@ -4,15 +4,19 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use octo_core::{Engine, EngineEvent};
-use octo_protocol::{AgentState, PaneId, PaneInfo, WebStatus};
+use octo_core::{Engine, EngineEvent, Menu};
+use octo_protocol::{ActivityKind, AgentState, PaneId, PaneInfo, WebStatus, now_ms};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
 
+use crate::web::actions::{Act, Actions};
 use crate::web::lock;
 
 /// Minimum time between two pushes sent for the same pane.
 const COOLDOWN: Duration = Duration::from_secs(10);
+
+/// How many buttons ntfy shows on one notification.
+const MAX_BUTTONS: usize = 3;
 
 /// How long one request to the ntfy server may take.
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -26,6 +30,8 @@ pub struct PushConfig {
     pub token: Option<String>,
     /// How long a pane must keep waiting before it is pushed.
     pub delay: Duration,
+    /// Adds buttons that answer the pane from the notification.
+    pub actions: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +39,8 @@ pub(crate) struct PushMsg {
     title: String,
     body: String,
     click: Option<String>,
+    /// Each button's label and the URL it posts to.
+    actions: Vec<(String, String)>,
 }
 
 /// The push announcing that `info` is waiting. Only the pane's name and state
@@ -44,7 +52,78 @@ pub(crate) fn message(info: &PaneInfo, page: Option<&str>) -> PushMsg {
         title: format!("{name} is waiting"),
         body: "waiting for you".to_owned(),
         click: page.map(|page| format!("{page}#pane={}", info.id)),
+        actions: Vec::new(),
     }
+}
+
+/// Gives `msg` the buttons that answer `info`, if the phone view is served and
+/// takes replies. A push that can't have them still goes out.
+fn add_buttons(
+    msg: &mut PushMsg,
+    info: &PaneInfo,
+    menu: Option<&Menu>,
+    web: &WebStatus,
+    actions: &Mutex<Actions>,
+    now_ms: u64,
+) {
+    let Some(page) = web.url.as_deref().filter(|_| web.reply) else {
+        return;
+    };
+    let minted = lock(actions).mint(info.id, info.state_since, buttons(info, menu), now_ms);
+    match minted {
+        Ok(minted) => {
+            msg.actions = minted
+                .into_iter()
+                .map(|(label, token)| (label, format!("{page}api/act/{token}")))
+                .collect();
+        }
+        Err(error) => tracing::warn!("push buttons could not be made: {error}"),
+    }
+}
+
+/// The buttons that answer what `info` is waiting for, with their labels.
+pub(crate) fn buttons(info: &PaneInfo, menu: Option<&Menu>) -> Vec<(String, Act)> {
+    if let Some(menu) = menu {
+        let choose = |n| Act::Choose {
+            menu: menu.id.clone(),
+            n,
+        };
+        return menu
+            .options
+            .iter()
+            .take(MAX_BUTTONS)
+            .map(|option| (label(&option.label, option.n), choose(option.n)))
+            .collect();
+    }
+    match &info.activity {
+        Some(activity) if activity.kind == ActivityKind::Permission => vec![
+            ("Allow".to_owned(), Act::Key(b'1')),
+            ("Deny".to_owned(), Act::Key(0x1b)),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// `raw` as a button label that can't break out of its place in the `Actions`
+/// header, or the option's number if nothing is left of it.
+fn label(raw: &str, n: u8) -> String {
+    let safe: String = raw
+        .chars()
+        .filter(|c| (c.is_ascii_graphic() || *c == ' ') && !",;\"'".contains(*c))
+        .collect();
+    let cut: String = safe.trim().chars().take(40).collect();
+    match cut.trim_end() {
+        "" => n.to_string(),
+        label => label.to_owned(),
+    }
+}
+
+/// The value of ntfy's `Actions` header for `actions`.
+fn actions_header(actions: &[(String, String)]) -> String {
+    let button = |(label, url): &(String, String)| {
+        format!("http, {label}, {url}, method=POST, headers.X-Octo-Reply=1, clear=true")
+    };
+    actions.iter().map(button).collect::<Vec<_>>().join("; ")
 }
 
 /// Posts `msg` to the topic. Blocks for up to [`TIMEOUT`].
@@ -60,6 +139,9 @@ pub(crate) fn send(cfg: &PushConfig, msg: &PushMsg) -> Result<(), String> {
         .header("Tags", "octopus");
     if let Some(click) = &msg.click {
         request = request.header("Click", click);
+    }
+    if !msg.actions.is_empty() {
+        request = request.header("Actions", actions_header(&msg.actions));
     }
     if let Some(token) = &cfg.token {
         request = request.header("Authorization", format!("Bearer {token}"));
@@ -136,6 +218,7 @@ pub(crate) async fn push_when_waiting(
     engine: Engine,
     cfg: PushConfig,
     web: watch::Receiver<WebStatus>,
+    actions: Arc<Mutex<Actions>>,
 ) {
     let mut events = engine.subscribe();
     let mut watcher = PushWatcher::default();
@@ -149,6 +232,7 @@ pub(crate) async fn push_when_waiting(
                         cfg.clone(),
                         web.clone(),
                         cooldown.clone(),
+                        actions.clone(),
                         info.id,
                         since,
                     ));
@@ -183,6 +267,7 @@ async fn push_later(
     cfg: PushConfig,
     web: watch::Receiver<WebStatus>,
     cooldown: Arc<Mutex<Cooldown>>,
+    actions: Arc<Mutex<Actions>>,
     id: PaneId,
     since: u64,
 ) {
@@ -201,7 +286,12 @@ async fn push_later(
             Err(left) => tokio::time::sleep(left).await,
         }
     };
-    let msg = message(&info, web.borrow().url.as_deref());
+    let status = web.borrow().clone();
+    let mut msg = message(&info, status.url.as_deref());
+    if cfg.actions {
+        let menu = engine.menu(id);
+        add_buttons(&mut msg, &info, menu.as_ref(), &status, &actions, now_ms());
+    }
     match tokio::task::spawn_blocking(move || send(&cfg, &msg)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!("push notification failed: {error}"),
@@ -347,6 +437,7 @@ mod tests {
             url,
             token: Some("tk_abc".to_owned()),
             delay: Duration::ZERO,
+            actions: false,
         }
     }
 
@@ -367,7 +458,126 @@ mod tests {
         ] {
             assert!(head.lines().any(|line| line == header), "{header}: {head}");
         }
+        assert!(!head.contains("actions:"), "{head}");
         assert_eq!(body, "waiting for you");
+    }
+
+    #[test]
+    fn send_posts_the_actions() {
+        let (url, server) = serve("200 OK");
+        let mut msg = message(&pane(AgentState::Waiting), Some("http://host/"));
+        msg.actions = vec![
+            ("Allow".to_owned(), "http://host/api/act/abc".to_owned()),
+            ("Deny".to_owned(), "http://host/api/act/def".to_owned()),
+        ];
+        send(&config(url), &msg).unwrap();
+        let raw = server.join().unwrap();
+        let expected = "http, Allow, http://host/api/act/abc, method=POST, \
+            headers.X-Octo-Reply=1, clear=true; http, Deny, http://host/api/act/def, \
+            method=POST, headers.X-Octo-Reply=1, clear=true";
+        let value = raw.lines().find_map(|line| {
+            let (name, value) = line.split_once(": ")?;
+            name.eq_ignore_ascii_case("actions").then_some(value)
+        });
+        assert_eq!(value, Some(expected), "{raw}");
+    }
+
+    #[test]
+    fn buttons_prefer_the_menu() {
+        let mut info = pane(AgentState::Waiting);
+        info.activity = Some(Activity {
+            kind: ActivityKind::Permission,
+            text: String::new(),
+        });
+        let option = |n: u8, label: &str| octo_core::MenuOption {
+            n,
+            label: label.to_owned(),
+        };
+        let menu = Menu {
+            id: "m1".to_owned(),
+            selected: 0,
+            options: vec![
+                option(1, "Yes"),
+                option(2, "Yes, always"),
+                option(3, "No"),
+                option(4, "Later"),
+            ],
+        };
+        let choose = |n| Act::Choose {
+            menu: "m1".to_owned(),
+            n,
+        };
+        assert_eq!(
+            buttons(&info, Some(&menu)),
+            [
+                ("Yes".to_owned(), choose(1)),
+                ("Yes always".to_owned(), choose(2)),
+                ("No".to_owned(), choose(3)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_permission_prompt_gets_allow_and_deny() {
+        let mut info = pane(AgentState::Waiting);
+        assert!(buttons(&info, None).is_empty());
+        info.activity = Some(Activity {
+            kind: ActivityKind::Permission,
+            text: String::new(),
+        });
+        assert_eq!(
+            buttons(&info, None),
+            [
+                ("Allow".to_owned(), Act::Key(b'1')),
+                ("Deny".to_owned(), Act::Key(0x1b)),
+            ]
+        );
+    }
+
+    #[test]
+    fn buttons_need_a_page_that_takes_replies() {
+        let mut info = pane(AgentState::Waiting);
+        info.activity = Some(Activity {
+            kind: ActivityKind::Permission,
+            text: String::new(),
+        });
+        let actions = Mutex::new(Actions::default());
+        let mut web = WebStatus {
+            url: Some("http://host/".to_owned()),
+            reply: false,
+            ..WebStatus::default()
+        };
+        let mut msg = message(&info, web.url.as_deref());
+        add_buttons(&mut msg, &info, None, &web, &actions, 0);
+        assert!(msg.actions.is_empty());
+
+        web.reply = true;
+        web.url = None;
+        add_buttons(&mut msg, &info, None, &web, &actions, 0);
+        assert!(msg.actions.is_empty());
+
+        web.url = Some("http://host/".to_owned());
+        add_buttons(&mut msg, &info, None, &web, &actions, 0);
+        let [(allow, url), (deny, _)] = msg.actions.as_slice() else {
+            panic!("{msg:?}");
+        };
+        assert_eq!((allow.as_str(), deny.as_str()), ("Allow", "Deny"));
+        let token = url.strip_prefix("http://host/api/act/").unwrap();
+        assert_eq!(
+            lock(&actions).take(token, 1),
+            Some((PaneId(1), 0, Act::Key(b'1')))
+        );
+    }
+
+    #[test]
+    fn labels_are_header_safe() {
+        assert_eq!(
+            label(" Yes, don't ask; \"ever\"\r\n ", 2),
+            "Yes dont ask ever"
+        );
+        assert_eq!(label("Sí ✓", 1), "S");
+        assert_eq!(label(",;✓", 3), "3");
+        assert_eq!(label(&"a".repeat(60), 1), "a".repeat(40));
     }
 
     #[test]

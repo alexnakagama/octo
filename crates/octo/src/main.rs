@@ -504,6 +504,7 @@ async fn server(
             url: push.url,
             token: push.token,
             delay: push.delay,
+            actions: push.actions,
         }),
         update_cache: update_cache(
             config.update_check,

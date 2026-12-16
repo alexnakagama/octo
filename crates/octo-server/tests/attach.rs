@@ -1397,6 +1397,7 @@ async fn push_is_posted_when_a_pane_starts_waiting() {
             url,
             token: None,
             delay: Duration::ZERO,
+            actions: false,
         }),
     };
     tokio::spawn(run(config));
@@ -1454,6 +1455,7 @@ async fn push_is_posted_for_a_wait_that_follows_a_brief_one() {
             url,
             token: None,
             delay: Duration::from_secs(1),
+            actions: false,
         }),
     };
     tokio::spawn(run(config));
