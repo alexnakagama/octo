@@ -461,7 +461,8 @@ async function loadTail(id, row, jump) {
 }
 
 function fillRow(row, pane, reply) {
-  row.menu = pane.state === "waiting" ? pane.menu : null;
+  // Whatever the state: the next question of a prompt comes up while idle.
+  row.menu = pane.menu;
   fillMenu(pane.id, row);
   row.root.className = "pane " + pane.state;
   setText(row.name, pane.name);

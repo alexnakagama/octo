@@ -2243,6 +2243,13 @@ mod tests {
         assert!(PAGE.contains("openLinked();"));
     }
 
+    #[test]
+    fn page_shows_a_menu_whatever_the_state() {
+        // The server decides which states may have one; the second question of
+        // a prompt comes up while the pane is idle.
+        assert!(PAGE.contains("row.menu = pane.menu;"));
+    }
+
     /// The tail's text with the styling dropped, one line per row.
     fn tail_plain(engine: &Engine, pane: PaneId, lines: usize) -> Option<String> {
         let json = tail_json(engine, pane, lines)?;
