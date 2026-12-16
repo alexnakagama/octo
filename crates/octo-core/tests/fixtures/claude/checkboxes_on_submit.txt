@@ -1,0 +1,23 @@
+  ⎿  · Which extras? → Metrics, Tracing
+
+● You picked Metrics and Tracing.
+
+✻ Crunched for 2s · done 3:47 PM
+
+❯ Ask the same multiSelect question again with the AskUserQuestion tool, then
+  tell me exactly what I picked.
+
+────────────────────────────────────────────────────────────────────────────────
+  Ask · Extras
+
+  Which extras?
+    1. [ ] Logging
+           Record events and messages
+    2. [✔] Metrics
+           Collect counters and measurements
+    3. [ ] Tracing
+           Follow requests across components
+    4. [ ] Type something else
+  ❯    Submit
+
+  ↑/↓ to navigate · enter to confirm · esc to cancel

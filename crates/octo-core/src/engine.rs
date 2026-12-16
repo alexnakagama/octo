@@ -53,6 +53,68 @@ fn may_show_menu(state: AgentState) -> bool {
     matches!(state, AgentState::Waiting | AgentState::Idle)
 }
 
+/// What answers a menu.
+enum MenuAnswer<'a> {
+    /// Esc.
+    Cancel,
+    /// The option numbered so.
+    Choose(u8),
+    /// Exactly the options numbered so, in a menu of checkboxes.
+    Check(&'a [u8]),
+}
+
+/// The keys that tick exactly the options at `picks` of a menu of checkboxes
+/// and confirm them, in one write. Claude Code takes a run of characters in one
+/// write as text, so each tick is a Space with arrow keys between them, never
+/// a digit.
+fn check_keys(menu: &Menu, picks: &[usize]) -> Result<Vec<u8>, CoreError> {
+    let Some(checks) = &menu.checks else {
+        return Err(CoreError::Queue("not a menu of checkboxes"));
+    };
+    let mut keys = Vec::new();
+    let mut cursor = menu.selected;
+    let mut move_to = |keys: &mut Vec<u8>, to: usize| {
+        let arrow: &[u8] = if to > cursor { b"\x1b[B" } else { b"\x1b[A" };
+        keys.extend(arrow.repeat(to.abs_diff(cursor)));
+        cursor = to;
+    };
+    for (at, option) in menu.options.iter().enumerate() {
+        let want = picks.contains(&at);
+        if want == checks.checked.get(at).copied().unwrap_or(false) {
+            continue;
+        }
+        // Ticking it would open a text field instead.
+        if want && prompt::asks_for_text(&option.label) {
+            return Err(CoreError::Queue("that option needs typing at the computer"));
+        }
+        move_to(&mut keys, at);
+        keys.push(b' ');
+    }
+    // The confirming row comes after the last option.
+    move_to(&mut keys, menu.options.len());
+    keys.push(b'\r');
+    Ok(keys)
+}
+
+/// The keys that pick option `at` of `menu`: its digit, or for a menu without
+/// numbers the arrow keys from the cursor to it, then Enter, in one write.
+fn menu_keys(menu: &Menu, at: usize) -> Result<Vec<u8>, CoreError> {
+    if menu.numbered {
+        return match menu.options[at].n {
+            n @ 1..=9 => Ok(vec![b'0' + n]),
+            _ => Err(CoreError::Queue("option out of reach")),
+        };
+    }
+    let arrow: &[u8] = if at > menu.selected {
+        b"\x1b[B"
+    } else {
+        b"\x1b[A"
+    };
+    let mut keys = arrow.repeat(at.abs_diff(menu.selected));
+    keys.push(b'\r');
+    Ok(keys)
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     /// Exported to panes as `OCTO_SOCKET` so `octo hook` can reach the daemon.
@@ -809,7 +871,14 @@ impl Engine {
     /// Picks option `n` of the menu `menu`, or cancels it with Esc for `None`,
     /// and sends nothing if the pane no longer shows that menu.
     pub fn choose(&self, pane: PaneId, menu: &str, n: Option<u8>) -> Result<(), CoreError> {
-        self.answer_menu(pane, None, menu, n)
+        let answer = n.map_or(MenuAnswer::Cancel, MenuAnswer::Choose);
+        self.answer_menu(pane, None, menu, answer)
+    }
+
+    /// Ticks exactly the options numbered in `picks` of the menu of checkboxes
+    /// `menu`, then confirms them, and sends nothing if the pane no longer shows it.
+    pub fn check(&self, pane: PaneId, menu: &str, picks: &[u8]) -> Result<(), CoreError> {
+        self.answer_menu(pane, None, menu, MenuAnswer::Check(picks))
     }
 
     /// Like [`Engine::choose`], but only in the wait that began at `since`: the
@@ -821,7 +890,7 @@ impl Engine {
         menu: &str,
         n: u8,
     ) -> Result<(), CoreError> {
-        self.answer_menu(pane, Some(since), menu, Some(n))
+        self.answer_menu(pane, Some(since), menu, MenuAnswer::Choose(n))
     }
 
     fn answer_menu(
@@ -829,7 +898,7 @@ impl Engine {
         pane: PaneId,
         since: Option<u64>,
         menu: &str,
-        n: Option<u8>,
+        answer: MenuAnswer<'_>,
     ) -> Result<(), CoreError> {
         let pane = self.pane(pane)?;
         // Checked and sent under one lock, so output or a hook can't slip in between.
@@ -846,15 +915,28 @@ impl Engine {
             .flatten()
             .filter(|m| m.id == menu)
             .ok_or(CoreError::Stale)?;
-        let key = match n {
-            None => 0x1b,
-            Some(n) if !shown.options.iter().any(|o| o.n == n) => {
-                return Err(CoreError::Queue("no such option"));
-            }
-            Some(n @ 1..=9) => b'0' + n,
-            Some(_) => return Err(CoreError::Queue("option out of reach")),
+        let at = |n: u8| {
+            shown
+                .options
+                .iter()
+                .position(|o| o.n == n)
+                .ok_or(CoreError::Queue("no such option"))
         };
-        pane.send_input(vec![key]);
+        let keys = match answer {
+            MenuAnswer::Cancel => vec![0x1b],
+            MenuAnswer::Choose(_) if shown.checks.is_some() => {
+                return Err(CoreError::Queue("pick the options, then confirm"));
+            }
+            MenuAnswer::Choose(n) => menu_keys(&shown, at(n)?)?,
+            MenuAnswer::Check(picks) => {
+                let picks = picks
+                    .iter()
+                    .map(|&n| at(n))
+                    .collect::<Result<Vec<_>, _>>()?;
+                check_keys(&shown, &picks)?
+            }
+        };
+        pane.send_input(keys);
         st.chosen = Some((shown.id, Instant::now()));
         self.after_input(st);
         Ok(())
@@ -2619,6 +2701,88 @@ mod tests {
         let second = engine.menu(id).unwrap();
         assert_eq!(second.options[0].label, "Plain");
         engine.choose(id, &second.id, Some(2)).unwrap();
+        engine.shutdown();
+    }
+
+    #[test]
+    fn choose_moves_the_cursor_of_a_menu_without_numbers() {
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let id = engine
+            .spawn(sh("stty -echo; \
+                 printf 'Trust?\\n\\n   No\\n \\342\\235\\257 Maybe\\n   Yes\\n\\nEnter to confirm'; \
+                 cat -v"))
+            .unwrap();
+        let mut out = String::new();
+        let mut until = |rx: &mut broadcast::Receiver<EngineEvent>, needle: &str| {
+            wait_for(rx, |ev| {
+                out.push_str(&output_text(std::slice::from_ref(ev), id));
+                out.contains(needle)
+            });
+        };
+        until(&mut rx, "confirm");
+        engine.hook(id, HookEvent::Waiting, None, None).unwrap();
+        let menu = engine.menu(id).unwrap();
+        assert_eq!((menu.selected, menu.numbered), (1, false));
+        engine.choose(id, &menu.id, Some(3)).unwrap();
+        until(&mut rx, "^[[B\r\n");
+        assert_eq!(
+            menu_keys(&menu, 0).unwrap(),
+            b"\x1b[A\r",
+            "up to an option above the cursor"
+        );
+        assert_eq!(menu_keys(&menu, 1).unwrap(), b"\r", "Enter on the cursor");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn check_keys_tick_with_space_between_arrows_then_confirm() {
+        let screen = "  1. [x] One\n❯ 2. [ ] Two\n  3. [ ] Three\n  4. [ ] Type something else\n     Submit\n\nesc to cancel\n";
+        let menu = prompt::menu(screen).unwrap();
+        let (up, down) = ("\x1b[A", "\x1b[B");
+        let keys = |picks: &[usize]| String::from_utf8(check_keys(&menu, picks).unwrap()).unwrap();
+        // Untick One, tick Three: never two characters in a row.
+        assert_eq!(keys(&[2]), format!("{up} {down}{down} {down}{down}\r"));
+        // Already as wanted: only go to Submit.
+        assert_eq!(keys(&[0]), format!("{down}{down}{down}\r"));
+        assert_eq!(keys(&[0, 1]), format!(" {down}{down}{down}\r"));
+        assert!(matches!(
+            check_keys(&menu, &[3]),
+            Err(CoreError::Queue("that option needs typing at the computer"))
+        ));
+        let plain = prompt::menu("❯ 1. One\n  2. Two\n").unwrap();
+        assert!(check_keys(&plain, &[0]).is_err());
+    }
+
+    #[test]
+    fn check_sends_the_keys_and_choose_refuses_checkboxes() {
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let id = engine
+            .spawn(sh("stty -echo; \
+                 printf '\\342\\235\\257 1. [ ] One\\n  2. [ ] Two\\n     Submit\\n\\nesc to cancel'; \
+                 cat -v"))
+            .unwrap();
+        let mut out = String::new();
+        let mut until = |rx: &mut broadcast::Receiver<EngineEvent>, needle: &str| {
+            wait_for(rx, |ev| {
+                out.push_str(&output_text(std::slice::from_ref(ev), id));
+                out.contains(needle)
+            });
+        };
+        until(&mut rx, "cancel");
+        engine.hook(id, HookEvent::Waiting, None, None).unwrap();
+        let menu = engine.menu(id).unwrap();
+        assert!(matches!(
+            engine.choose(id, &menu.id, Some(2)),
+            Err(CoreError::Queue(_))
+        ));
+        assert!(matches!(
+            engine.check(id, &menu.id, &[7]),
+            Err(CoreError::Queue("no such option"))
+        ));
+        engine.check(id, &menu.id, &[2]).unwrap();
+        until(&mut rx, "^[[B ^[[B\r\n");
         engine.shutdown();
     }
 

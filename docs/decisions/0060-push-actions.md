@@ -1,6 +1,7 @@
 # ADR 0060: Answer buttons on push notifications
 
-Status: Accepted
+Status: Accepted (amended by [ADR 0065](0065-phone-checkbox-menus.md): no buttons for a
+menu of checkboxes)
 Date: 2026-12-16
 Extends: [ADR 0058](0058-push-notifications.md) (push notifications),
 [ADR 0052](0052-phone-reply.md) (phone reply), [ADR 0057](0057-phone-menu-choice.md)

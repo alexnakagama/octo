@@ -1,6 +1,8 @@
 # ADR 0057: Choose from an agent's menu on the phone
 
-Status: Accepted
+Status: Accepted. Amended by [ADR 0064](0064-menus-without-numbers.md) (menus without
+numbers, picked with the arrow keys; a numbered menu may take the whole screen), and by
+[ADR 0065](0065-phone-checkbox-menus.md) (menus of checkboxes are answered too).
 Date: 2026-12-16
 Amends: [ADR 0051](0051-phone-view.md) (phone view),
 [ADR 0052](0052-phone-reply.md) (reply from the phone view)

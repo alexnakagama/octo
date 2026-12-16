@@ -41,6 +41,10 @@ source is closed by the browser (403, 503 or another non-200) or errs 3 times wi
 message in between, the page falls back to polling every 2 s. The next time the page
 becomes visible it tries the stream again.
 
+**No side fetches.** While the stream is open, the page doesn't fetch `/api/status` after
+an answer or a start: that response could arrive after a newer status from the stream and
+put an answered question back, and the stream sends only changes, so it would stay.
+
 ## Consequences
 
 - The status contains `since_s`, so with agents listed it differs from one second to the

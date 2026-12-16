@@ -41,7 +41,9 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0048](decisions/0048-codex-approvals.md) (Codex approval prompts and hooks),
 [0051](decisions/0051-phone-view.md) (phone view),
 [0052](decisions/0052-phone-reply.md) (phone reply),
-[0063](decisions/0063-phone-agent-view.md) (phone agent view and quick replies).
+[0063](decisions/0063-phone-agent-view.md) (phone agent view and quick replies),
+[0064](decisions/0064-menus-without-numbers.md) (menus without numbers),
+[0065](decisions/0065-phone-checkbox-menus.md) (menus of checkboxes on the phone).
 
 ## Processes
 

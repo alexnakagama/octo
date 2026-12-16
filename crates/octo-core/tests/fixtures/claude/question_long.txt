@@ -1,0 +1,23 @@
+────────────────────────────────────────────────────────────────────────────────
+  Ask  Language ✔   Architecture   Extras   Submit
+
+  Which architecture should the new sync service use?
+  ❯ 1. Central server
+       A single authoritative server receives every change and orders them
+       globally. Clients stay simple, but they cannot sync with each other
+       while the server is down.
+    2. Event log
+       Every change is appended to a durable log that clients replay in order.
+       History and auditing come free, but compaction and snapshots add real
+       operational work.
+    3. CRDT peer-to-peer
+       Clients exchange conflict-free replicated data types directly and merge
+       changes locally. Offline editing works very well, but metadata grows
+       and debugging merges is harder.
+    4. Polling with versions
+       Clients periodically ask the server for anything newer than their last
+       known version. It is easy to build and test, but updates arrive with
+       noticeable delay.
+    5. Type something else
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel

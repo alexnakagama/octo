@@ -289,7 +289,7 @@ view is on, the message also carries its address, and tapping it opens that agen
 
 With `actions = true`, and the phone view on with `reply = true`, the push also has
 buttons that answer the agent: Allow and Deny for a permission prompt, or the first
-three options of a menu, whose text is then sent too. They work once, for 30 minutes,
+three options of a menu, whose text is then sent too (not for a multi-select question). They work once, for 30 minutes,
 and your phone must be able to reach the computer (for example over Tailscale). Tested
 with the Android app; iOS is untested
 ([ADR 0060](docs/decisions/0060-push-actions.md)).
@@ -330,7 +330,9 @@ pairing limits how long a leaked credential lasts, not who can read the traffic;
 Tailscale ([ADR 0055](docs/decisions/0055-device-pairing.md)).
 
 With `reply = true` the page can also send a prompt to an agent, or answer its
-permission prompt with 1, 2, 3 or Deny, on devices paired as can-reply. The reply box
+permission prompt with 1, 2, 3 or Deny, on devices paired as can-reply. A question's
+options become buttons; for a multi-select question you tick the boxes, then press
+Submit or Next. The reply box
 is pinned to the bottom of the agent's full-screen view, with one-tap chips above it
 that send the phrases in `quick_replies` (up to 8, each at most 40 characters). The chips
 are hidden while the agent shows a menu or a permission prompt. **Warning:** anyone who gets a pairing code or a device cookie, from a
@@ -352,7 +354,8 @@ button: pick a workspace and a profile, write a prompt, and optionally give a na
 agent starts without a worktree of its own, and `shell` can't be picked. A profile that
 takes no prompt starts idle. **Warning:** whoever holds such a device can start any
 number of agents on your computer
-([ADR 0062](docs/decisions/0062-phone-spawn.md)).
+([ADR 0062](docs/decisions/0062-phone-spawn.md)). When the button is missing, the page
+says why: starting agents is off in the config, or the phone was paired read-only.
 
 **Away from home.** Phone view works over [Tailscale](https://tailscale.com):
 

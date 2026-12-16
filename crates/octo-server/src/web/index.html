@@ -137,6 +137,8 @@ pre .u { text-decoration: underline; }
 .options button { flex: 1; min-width: 48px; }
 .options .selected { border-color: var(--accent); }
 .options .cancel { color: var(--error); text-align: center; }
+.options .check { flex-basis: 100%; text-align: left; }
+.options .check[aria-pressed="true"] { border-color: var(--working); }
 .note { width: 100%; color: var(--waiting); font-size: 13px; overflow-wrap: anywhere; }
 #new-open, #new-form select, #new-form input, #new-form textarea, #new-form button {
   width: 100%; min-height: 44px; border: 1px solid var(--border); border-radius: 8px;
@@ -145,6 +147,7 @@ pre .u { text-decoration: underline; }
 }
 #new-open, #new-form button { background: var(--raised); font-weight: 600; }
 #new-open { margin-top: 12px; }
+#new-off { margin: 12px 0 0; color: var(--muted); font-size: 13px; }
 #new-form {
   display: flex; flex-direction: column; gap: 10px; margin-top: 12px; padding: 12px;
   border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
@@ -161,7 +164,7 @@ pre .u { text-decoration: underline; }
   font: 28px/1 var(--mono);
 }
 body.viewing { overflow: hidden; }
-body.viewing > header, body.viewing #new-open, body.viewing #new-form,
+body.viewing > header, body.viewing #new-open, body.viewing #new-off, body.viewing #new-form,
 body.viewing #list > :not(.open) { visibility: hidden; }
 body.viewing #banner { position: fixed; top: 56px; left: 12px; right: 12px; z-index: 3; }
 .pane.open {
@@ -195,6 +198,7 @@ body.viewing #banner { position: fixed; top: 56px; left: 12px; right: 12px; z-in
 </header>
 <div id="banner" hidden></div>
 <button id="new-open" type="button" aria-expanded="false" aria-controls="new-form" hidden>+ New agent</button>
+<p id="new-off" hidden></p>
 <form id="new-form" hidden>
 <label>Workspace<select id="new-workspace"></select></label>
 <label>Profile<select id="new-profile"></select></label>
@@ -482,6 +486,36 @@ function fillChips(id, row, phrases) {
   }
 }
 
+// A menu of checkboxes: the boxes are ticked here and sent together with the
+// confirming row's button. A box that asks for text can only be cleared.
+function fillChecks(id, row, menu) {
+  const picked = new Set(menu.options.filter((_, i) => menu.checked[i]).map((o) => o.n));
+  for (const { n, label } of menu.options) {
+    const button = el("button", "check", row.options);
+    button.type = "button";
+    const show = () => {
+      const on = picked.has(n);
+      button.textContent = (on ? "\u2611 " : "\u2610 ") + label;
+      button.setAttribute("aria-pressed", String(on));
+    };
+    show();
+    if (/^(type something|other)\b/i.test(label) && !picked.has(n)) {
+      button.dataset.locked = "1";
+      button.title = "needs typing at the computer";
+    }
+    button.addEventListener("click", () => {
+      if (picked.has(n)) picked.delete(n);
+      else picked.add(n);
+      show();
+    });
+  }
+  const confirm = el("button", "send", row.options);
+  confirm.type = "button";
+  confirm.textContent = menu.action;
+  confirm.addEventListener("click", () =>
+    post(id, row, { menu: menu.id, check: [...picked].sort((a, b) => a - b) }));
+}
+
 // Rebuilt only for another menu, so a poll doesn't take focus from a button.
 function fillMenu(id, row) {
   const menu = row.menu;
@@ -490,10 +524,12 @@ function fillMenu(id, row) {
     row.menuId = menu.id;
     row.typing = null;
     row.options.replaceChildren();
-    for (const { n, label } of menu.options) {
+    if (menu.checked) fillChecks(id, row, menu);
+    else for (const { n, label } of menu.options) {
       const button = el("button", "", row.options);
       button.type = "button";
-      button.textContent = n;
+      // The screen shows the numbers; a menu without them gets its labels.
+      button.textContent = menu.numbered ? n : label;
       button.setAttribute("aria-label", n + ". " + label);
       button.addEventListener("click", async () => {
         const sent = await post(id, row, { menu: menu.id, choose: n });
@@ -508,7 +544,7 @@ function fillMenu(id, row) {
     cancel.textContent = "Cancel";
     cancel.addEventListener("click", () => post(id, row, { menu: menu.id, cancel: true }));
     row.buttons = [...row.fixed, ...row.options.children];
-    for (const button of row.buttons) button.disabled = row.sending;
+    for (const button of row.buttons) button.disabled = row.sending || !!button.dataset.locked;
   }
   [...row.options.children].forEach((button, i) => {
     button.classList.toggle("selected", i === menu.selected);
@@ -532,7 +568,9 @@ function showReply(row) {
 function setSending(row, sending) {
   row.sending = sending;
   row.input.readOnly = sending;
-  for (const button of [...row.buttons, ...row.chips.children]) button.disabled = sending;
+  for (const button of [...row.buttons, ...row.chips.children]) {
+    button.disabled = sending || !!button.dataset.locked;
+  }
 }
 
 async function post(id, row, answer) {
@@ -553,11 +591,11 @@ async function post(id, row, answer) {
         if (answer.text === row.input.value) row.input.value = "";
         row.typing = null;
       }
-      poll();
+      refresh();
       return true;
     } else if (res.status === 409) {
       setText(row.note, "moved on, check again");
-      poll();
+      refresh();
     } else if (res.status === 422) {
       setText(row.note, await res.text());
     } else {
@@ -736,6 +774,7 @@ function render(status) {
 
 const newOpen = document.getElementById("new-open");
 const newForm = document.getElementById("new-form");
+const newOff = document.getElementById("new-off");
 const newWorkspace = document.getElementById("new-workspace");
 const newProfile = document.getElementById("new-profile");
 const newName = document.getElementById("new-name");
@@ -760,8 +799,15 @@ function fillSelect(select, choices) {
   if (choices.some(([value]) => value === chosen)) select.value = chosen;
 }
 
+// Why "+ New agent" is missing, so the user knows what to change.
+const spawnOff = {
+  config: "Starting agents is off: set [web] spawn = true and reply = true, then run octo kill-server.",
+  device: "This phone is paired read-only: pair it again with reply on to start agents.",
+};
+
 function showSpawn(status) {
   newOpen.hidden = !status.spawn;
+  setText(newOff, spawnOff[status.spawn_off] || "");
   if (!status.spawn) {
     newForm.hidden = true;
     newOpen.setAttribute("aria-expanded", "false");
@@ -825,7 +871,7 @@ async function startAgent() {
       newForm.hidden = true;
       newOpen.setAttribute("aria-expanded", "false");
       openSpawned();
-      poll();
+      refresh();
     } else {
       setText(newNote, spawnError(res.status, await res.text()));
     }
@@ -866,6 +912,13 @@ function show(status) {
   openSpawned();
   unpaired = false;
   banner.hidden = true;
+}
+
+// After an action. The live stream sends the change by itself, and a status
+// fetched on the side could arrive after a newer one from the stream and put
+// an answered question back, which the stream would not send again.
+function refresh() {
+  if (!source) poll();
 }
 
 async function poll() {

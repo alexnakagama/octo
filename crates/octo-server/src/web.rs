@@ -142,8 +142,26 @@ pub struct WebConfig {
 struct Gates {
     /// Type into agents.
     reply: bool,
-    /// Start agents.
-    spawn: bool,
+    /// Start agents, or why not.
+    spawn: Result<(), SpawnOff>,
+}
+
+/// Why the page can't start agents, so it can say what to change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpawnOff {
+    /// `[web] spawn` or `[web] reply` is off.
+    Config,
+    /// This device was paired read-only.
+    Device,
+}
+
+impl SpawnOff {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Device => "device",
+        }
+    }
 }
 
 /// What a connection asks of the phone view.
@@ -341,7 +359,11 @@ impl WebControl {
             port,
             Gates {
                 reply: config.reply,
-                spawn: config.reply && config.spawn,
+                spawn: if config.reply && config.spawn {
+                    Ok(())
+                } else {
+                    Err(SpawnOff::Config)
+                },
             },
             config.quick_replies.as_slice().into(),
         )));
@@ -794,9 +816,19 @@ fn token_ok(given: &str, want: &str) -> bool {
 }
 
 /// The workspaces and panes as the page shows them.
-fn status_json(engine: &Engine, reply: bool, spawn: bool, quick: &[String], now_ms: u64) -> Value {
+fn status_json(
+    engine: &Engine,
+    reply: bool,
+    spawn: Result<(), SpawnOff>,
+    quick: &[String],
+    now_ms: u64,
+) -> Value {
     let quick = if reply { quick } else { &[] };
-    let mut profiles = if spawn { engine.profiles() } else { Vec::new() };
+    let mut profiles = if spawn.is_ok() {
+        engine.profiles()
+    } else {
+        Vec::new()
+    };
     profiles.retain(|name| name != "shell");
     let workspaces: Vec<Value> = engine
         .workspaces()
@@ -816,7 +848,8 @@ fn status_json(engine: &Engine, reply: bool, spawn: bool, quick: &[String], now_
         "workspaces": workspaces,
         "panes": panes,
         "reply": reply,
-        "spawn": spawn,
+        "spawn": spawn.is_ok(),
+        "spawn_off": spawn.err().map(SpawnOff::as_str),
         "profiles": profiles,
         "quick_replies": quick,
     })
@@ -831,7 +864,14 @@ fn menu_json(menu: Option<Menu>) -> Value {
         .iter()
         .map(|o| json!({ "n": o.n, "label": o.label }))
         .collect();
-    json!({ "id": menu.id, "selected": menu.selected, "options": options })
+    json!({
+        "id": menu.id,
+        "selected": menu.selected,
+        "options": options,
+        "numbered": menu.numbered,
+        "checked": menu.checks.as_ref().map(|c| &c.checked),
+        "action": menu.checks.as_ref().map(|c| &c.action),
+    })
 }
 
 fn pane_json(pane: &PaneInfo, now_ms: u64) -> Value {
@@ -950,6 +990,8 @@ struct ReplyBody {
     menu: Option<String>,
     choose: Option<u8>,
     cancel: Option<bool>,
+    /// The options to tick in a menu of checkboxes; the rest are unticked.
+    check: Option<Vec<u8>>,
 }
 
 /// Passes an answer on to the pane, unless it has moved on since the page
@@ -958,11 +1000,12 @@ fn reply_to(engine: &Engine, pane: PaneId, body: &[u8]) -> Vec<u8> {
     let Ok(answer) = serde_json::from_slice::<ReplyBody>(body) else {
         return refusal(400);
     };
-    let choosing = answer.choose.is_some() || answer.cancel.is_some();
+    let choosing = answer.choose.is_some() || answer.cancel.is_some() || answer.check.is_some();
     let sent = match (answer.text, answer.key.as_deref(), answer.menu) {
-        (None, None, Some(menu)) => match (answer.choose, answer.cancel) {
-            (Some(n), None) => engine.choose(pane, &menu, Some(n)),
-            (None, Some(true)) => engine.choose(pane, &menu, None),
+        (None, None, Some(menu)) => match (answer.choose, answer.cancel, answer.check) {
+            (Some(n), None, None) => engine.choose(pane, &menu, Some(n)),
+            (None, Some(true), None) => engine.choose(pane, &menu, None),
+            (None, None, Some(picks)) => engine.check(pane, &menu, &picks),
             _ => return refusal(400),
         },
         _ if choosing => return refusal(400),
@@ -1163,7 +1206,12 @@ fn answer(
     // What this device may do: the config's gates and its own permission.
     let allowed = Gates {
         reply: gates.reply && device_reply,
-        spawn: gates.spawn && device_reply,
+        // The config's reason wins: pairing again alone wouldn't help.
+        spawn: gates.spawn.and(if device_reply {
+            Ok(())
+        } else {
+            Err(SpawnOff::Device)
+        }),
     };
     let full = match req.route {
         Route::Events => {
@@ -1185,7 +1233,7 @@ fn answer(
         Route::Reply(_) if !gates.reply => refusal(404),
         Route::Reply(_) if !device_reply || !req.reply_header => refusal(403),
         Route::Reply(pane) => reply_to(engine, pane, body),
-        Route::Spawn if !gates.spawn => refusal(404),
+        Route::Spawn if gates.spawn.is_err() => refusal(404),
         Route::Spawn if !device_reply || !req.reply_header => refusal(403),
         Route::Spawn => spawn_agent(engine, body),
     };
@@ -1876,7 +1924,7 @@ mod tests {
 
     const READ_ONLY: Gates = Gates {
         reply: false,
-        spawn: false,
+        spawn: Err(SpawnOff::Config),
     };
 
     #[test]
@@ -1889,10 +1937,10 @@ mod tests {
             profiles: vec![profile("claude"), profile("shell"), profile("codex")],
             ..EngineConfig::default()
         });
-        let off = status_json(&engine, true, false, &[], 0);
+        let off = status_json(&engine, true, Err(SpawnOff::Config), &[], 0);
         assert_eq!(off["spawn"], false);
         assert_eq!(off["profiles"], json!([]));
-        let on = status_json(&engine, true, true, &[], 0);
+        let on = status_json(&engine, true, Ok(()), &[], 0);
         assert_eq!(on["spawn"], true);
         assert_eq!(on["profiles"], json!(["claude", "codex"]));
     }
@@ -1901,9 +1949,9 @@ mod tests {
     fn status_offers_quick_replies_only_with_reply() {
         let engine = Engine::new(EngineConfig::default());
         let quick = ["continue".to_owned(), "yes".to_owned()];
-        let off = status_json(&engine, false, false, &quick, 0);
+        let off = status_json(&engine, false, Err(SpawnOff::Config), &quick, 0);
         assert_eq!(off["quick_replies"], json!([]));
-        let on = status_json(&engine, true, false, &quick, 0);
+        let on = status_json(&engine, true, Err(SpawnOff::Config), &quick, 0);
         assert_eq!(on["quick_replies"], json!(["continue", "yes"]));
     }
 
@@ -1932,7 +1980,7 @@ mod tests {
         fn ask(&self, head: &str, body: &[u8], reply_on: bool) -> String {
             let gates = Gates {
                 reply: reply_on,
-                spawn: false,
+                spawn: Err(SpawnOff::Config),
             };
             self.ask_gates(head, body, gates)
         }
@@ -2055,7 +2103,7 @@ mod tests {
                 7878,
                 Gates {
                     reply: on,
-                    spawn: false,
+                    spawn: Err(SpawnOff::Config),
                 },
                 &[],
                 now_ms(),
@@ -2109,7 +2157,7 @@ mod tests {
 
     const SPAWNING: Gates = Gates {
         reply: true,
-        spawn: true,
+        spawn: Ok(()),
     };
 
     /// A rig whose `test` profile prints the prompt it was started with.
@@ -2182,7 +2230,7 @@ mod tests {
         let good = json!({ "workspace": workspace.0, "profile": "test", "prompt": "hi" });
         let off = Gates {
             reply: true,
-            spawn: false,
+            spawn: Err(SpawnOff::Config),
         };
         let code = |token: &str, headers: &str, gates, body: &Value| {
             rig.start(token, headers, gates, body)[9..12].to_owned()
@@ -2203,6 +2251,28 @@ mod tests {
         assert_eq!(with("workspace", json!("one")), "400");
         assert_eq!(with("workspace", json!(9999)), "404");
         assert!(rig.engine.panes().is_empty());
+    }
+
+    #[test]
+    fn the_status_says_why_spawning_is_off() {
+        let (rig, _) = spawning_rig();
+        let write = rig.pair(true);
+        let read = rig.pair(false);
+        let off = Gates {
+            reply: true,
+            spawn: Err(SpawnOff::Config),
+        };
+        let why = |token: &str, gates| {
+            let head = format!("GET /api/status HTTP/1.1\r\nCookie: octo_7878={token}\r\n\r\n");
+            let out = rig.ask_gates(&head, &[], gates);
+            let body = out.split("\r\n\r\n").nth(1).unwrap();
+            serde_json::from_str::<Value>(body).unwrap()["spawn_off"].clone()
+        };
+        assert_eq!(why(&write, SPAWNING), Value::Null);
+        assert_eq!(why(&read, SPAWNING), "device");
+        assert_eq!(why(&write, off), "config");
+        // Pairing again wouldn't be enough, so the config is named first.
+        assert_eq!(why(&read, off), "config");
     }
 
     #[test]
@@ -2397,13 +2467,18 @@ mod tests {
             }
         };
         wait_for("Esc to cancel").await;
-        let status = status_json(engine, true, false, &[], now_ms());
+        let status = status_json(engine, true, Err(SpawnOff::Config), &[], now_ms());
         assert_eq!(status["panes"][0]["menu"], Value::Null);
 
         engine.hook(id, HookEvent::Waiting, None, None).unwrap();
-        let status = status_json(engine, true, false, &[], now_ms());
+        let status = status_json(engine, true, Err(SpawnOff::Config), &[], now_ms());
         let menu = &status["panes"][0]["menu"];
         assert_eq!(menu["selected"], 0);
+        assert_eq!(menu["numbered"], true);
+        assert_eq!(
+            (&menu["checked"], &menu["action"]),
+            (&Value::Null, &Value::Null)
+        );
         assert_eq!(
             menu["options"],
             json!([{ "n": 1, "label": "Yes" }, { "n": 2, "label": "No" }])
@@ -2428,6 +2503,10 @@ mod tests {
             format!(r#"{m},"cancel":false"#),
             format!(r#"{m},"choose":2,"text":"a""#),
             format!(r#"{m},"choose":2,"key":"1""#),
+            format!(r#"{m},"choose":2,"check":[1]"#),
+            format!(r#"{m},"check":[1],"cancel":true"#),
+            format!(r#"{m},"check":"1""#),
+            r#""check":[1]"#.to_owned(),
             r#""choose":2"#.to_owned(),
             r#""text":"a","cancel":true"#.to_owned(),
         ] {
@@ -2437,9 +2516,56 @@ mod tests {
         assert_eq!(send(&read, &choose), "403");
         assert_eq!(send(&token, r#""menu":"0000","choose":2"#), "409");
         assert_eq!(send(&token, &format!(r#"{m},"choose":7"#)), "422");
+        // Not a menu of checkboxes.
+        assert_eq!(send(&token, &format!(r#"{m},"check":[1]"#)), "422");
         assert_eq!(send(&token, &choose), "204");
         engine.write(id, b"\r".to_vec()).unwrap();
         wait_for("Esc to cancel2").await;
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn the_reply_route_ticks_checkboxes() {
+        let rig = Rig::new();
+        let token = rig.pair(true);
+        let engine = &rig.engine;
+        let script = "stty -echo; \
+             printf '> 1. [ ] Logs\\n  2. [x] Metrics\\n     Next\\n\\nesc to cancel'; cat -v";
+        let id = engine
+            .spawn(SpawnRequest {
+                command: vec!["sh".into(), "-c".into(), script.into()],
+                ..SpawnRequest::profile("test")
+            })
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !tail_plain(engine, id, 30).is_some_and(|t| t.contains("esc to cancel")) {
+            assert!(Instant::now() < until, "the menu never showed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        engine.hook(id, HookEvent::Waiting, None, None).unwrap();
+        let status = status_json(engine, true, Err(SpawnOff::Config), &[], now_ms());
+        let menu = &status["panes"][0]["menu"];
+        assert_eq!(menu["checked"], json!([false, true]));
+        assert_eq!(menu["action"], "Next");
+
+        let body = json!({
+            "since": engine.panes()[0].state_since,
+            "menu": menu["id"],
+            "check": [1],
+        })
+        .to_string();
+        let head = format!(
+            "POST /api/panes/{id}/reply HTTP/1.1\r\nCookie: octo_7878={token}\r\n\
+             X-Octo-Reply: 1\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        assert_eq!(&rig.ask(&head, body.as_bytes(), true)[9..12], "204");
+        // Tick Logs, untick Metrics, go to Next.
+        let until = Instant::now() + Duration::from_secs(10);
+        while !tail_plain(engine, id, 30).is_some_and(|t| t.contains("cancel ^[[B ^[[B")) {
+            assert!(Instant::now() < until, "the keys never arrived");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         engine.shutdown();
     }
 
@@ -2664,7 +2790,7 @@ mod tests {
         assert_eq!(tail_plain(&engine, PaneId(999), 2), None);
 
         let since = engine.panes()[0].state_since;
-        let status = status_json(&engine, false, false, &[], since + 5_000);
+        let status = status_json(&engine, false, Err(SpawnOff::Config), &[], since + 5_000);
         let pane = &status["panes"][0];
         assert_eq!(pane["id"], id.0);
         assert_eq!(pane["workspace"], ws.0);

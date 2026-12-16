@@ -36,9 +36,12 @@ and name are trimmed, a blank name is left to the engine, and there is no worktr
 
 **The status** (`/api/status` and the event stream) gains `"spawn"`, true only when this
 device may start agents, and `"profiles"`, the names it can pick: the configured ones
-without `shell`, and empty when `spawn` is false.
+without `shell`, and empty when `spawn` is false. `"spawn_off"` says why `spawn` is false:
+`"config"` when `[web] spawn` or `reply` is off (named first, since pairing again alone
+wouldn't help), `"device"` when the device is read-only, and `null` when `spawn` is true.
 
-**The page** shows "+ New agent" when `spawn` is true. After a 200 it opens the new
+**The page** shows "+ New agent" when `spawn` is true, and otherwise a short note saying
+what to change. After a 200 it opens the new
 agent's row as soon as it appears in the status, as a `#pane=` link does
 ([ADR 0058](0058-push-notifications.md)). A request with no answer in 5 s is aborted, and
 the page says to check the list before trying again, since the agent may have started.

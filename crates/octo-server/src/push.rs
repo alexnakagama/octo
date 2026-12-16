@@ -84,6 +84,10 @@ fn add_buttons(
 /// The buttons that answer what `info` is waiting for, with their labels.
 pub(crate) fn buttons(info: &PaneInfo, menu: Option<&Menu>) -> Vec<(String, Act)> {
     if let Some(menu) = menu {
+        // One tap can't pick several; the page can.
+        if menu.checks.is_some() {
+            return Vec::new();
+        }
         let choose = |n| Act::Choose {
             menu: menu.id.clone(),
             n,
@@ -502,6 +506,8 @@ mod tests {
                 option(3, "No"),
                 option(4, "Later"),
             ],
+            numbered: true,
+            checks: None,
         };
         let choose = |n| Act::Choose {
             menu: "m1".to_owned(),
@@ -515,6 +521,16 @@ mod tests {
                 ("No".to_owned(), choose(3)),
             ]
         );
+        // A tap would only tick one box, and even the Allow and Deny keys
+        // don't fit a menu of checkboxes.
+        let checkboxes = Menu {
+            checks: Some(octo_core::Checks {
+                checked: vec![false; 4],
+                action: "Submit".to_owned(),
+            }),
+            ..menu
+        };
+        assert_eq!(buttons(&info, Some(&checkboxes)), []);
     }
 
     #[test]
