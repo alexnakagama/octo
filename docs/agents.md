@@ -91,15 +91,18 @@ octo reads when a hook reports its `transcript_path`, so agents without hooks sh
 
 The transcript doesn't record the size of the context window, so for Claude Code octo
 gets it from Claude Code itself, through its status line. octo sets the status line of
-the panes it starts to `octo statusline`. That command reports the window size, then
-runs **your own status line** with the same input and shows its output, so your status
-line looks the same as without octo. It is the one in your project's
+the panes it starts to `octo statusline`. That command reports the window size and
+Claude Code's `used_percentage`, then runs **your own status line** with the same input
+and shows its output, so your status line looks the same as without octo. It is the one in your project's
 `.claude/settings.local.json`, else `.claude/settings.json`, else
 `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`). Its `padding` and
 `refreshInterval` are copied from your user settings when the pane starts. Until the
 first report, or if managed settings replace the status line, octo guesses the size
-from the model. The gauge then shows the percentage that `/context` shows
-([ADR 0069](decisions/0069-context-window-from-claude-code.md)).
+from the model. The gauge shows `used_percentage`, the same number Claude Code's own
+status line shows, which counts toward auto-compact rather than the full window. Without
+a report it falls back to tokens ÷ window size
+([ADR 0069](decisions/0069-context-window-from-claude-code.md),
+[ADR 0070](decisions/0070-context-percentage-from-claude-code.md)).
 
 ## Sub-agents
 

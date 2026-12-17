@@ -198,8 +198,8 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
             .and_then(|()| todo.map_or(Ok(()), |op| engine.todo(pane, op)))
             .and_then(|()| subagent.map_or(Ok(()), |op| engine.subagent(pane, op)))
             .map_err(|e| e.to_string()),
-        ClientMsg::ContextWindow { pane, window } => engine
-            .context_window(pane, window)
+        ClientMsg::ContextWindow { pane, window, used } => engine
+            .context_window(pane, window, used)
             .map_err(|e| e.to_string()),
         ClientMsg::ListPanes => return ServerMsg::Panes(engine.panes()),
         ClientMsg::Queue { pane, text } => engine.queue(pane, text).map_err(|e| e.to_string()),

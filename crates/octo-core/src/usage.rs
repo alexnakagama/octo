@@ -49,6 +49,9 @@ pub struct UsageReader {
     /// The Claude context window Claude Code reported, which beats the guess.
     /// It belongs to the agent, not the transcript, so it survives a reset.
     reported: Option<u64>,
+    /// How full the context is, as Claude Code last reported it (ADR 0070).
+    /// Kept across a reset like `reported`; the next report replaces it.
+    used: Option<u8>,
 }
 
 impl UsageReader {
@@ -109,6 +112,7 @@ impl UsageReader {
                     } else {
                         CLAUDE_WINDOW
                     }));
+                    totals.used_percent = self.used;
                 }
                 Line::Codex(usage) => self.totals = usage,
             }
@@ -128,20 +132,28 @@ impl UsageReader {
     pub fn restart(&mut self) {
         *self = UsageReader {
             reported: self.reported,
+            used: self.used,
             ..UsageReader::default()
         };
     }
 
-    /// Takes the Claude context window Claude Code reported. Returns the
-    /// usage with it, if any has been read and its window changed.
-    pub fn set_window(&mut self, window: u64) -> Option<TokenUsage> {
-        self.reported = Some(window);
+    /// Takes what Claude Code reported about its context: the window's size
+    /// (`None` or 0 keeps the known one) and how full it is (`None` clears
+    /// it). Returns the usage with them, if any has been read and it changed.
+    pub fn set_reported(&mut self, window: Option<u64>, used: Option<u8>) -> Option<TokenUsage> {
+        if let Some(window) = window.filter(|&w| w > 0) {
+            self.reported = Some(window);
+        }
+        self.used = used;
         let last = self.last.as_mut()?;
-        if last.window == Some(window) {
+        let window = self.reported.or(last.window);
+        if last.window == window && last.used_percent == used {
             return None;
         }
-        last.window = Some(window);
-        self.totals.window = Some(window);
+        last.window = window;
+        last.used_percent = used;
+        self.totals.window = window;
+        self.totals.used_percent = used;
         Some(last.clone())
     }
 }
@@ -254,6 +266,7 @@ fn parse_line(s: &str) -> Option<Line> {
                 .input_tokens
                 .saturating_sub(info.total_token_usage.cached_input_tokens),
             output: info.total_token_usage.output_tokens,
+            used_percent: None,
         })),
         _ => None,
     }
@@ -277,6 +290,7 @@ mod tests {
             window: Some(window),
             input,
             output,
+            used_percent: None,
         })
     }
 
@@ -359,7 +373,7 @@ mod tests {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         let mut reader = UsageReader::default();
         // Before anything is read there is no usage to update.
-        assert_eq!(reader.set_window(400_000), None);
+        assert_eq!(reader.set_reported(Some(400_000), None), None);
         let opus = |id: &str| {
             reply(id, 100, 10).replace(r#""usage""#, r#""model":"claude-opus-5-5","usage""#)
         };
@@ -369,8 +383,11 @@ mod tests {
             usage(110, 400_000, 100, 10)
         );
         // A change is returned once; the same window again is nothing new.
-        assert_eq!(reader.set_window(500_000), usage(110, 500_000, 100, 10));
-        assert_eq!(reader.set_window(500_000), None);
+        assert_eq!(
+            reader.set_reported(Some(500_000), None),
+            usage(110, 500_000, 100, 10)
+        );
+        assert_eq!(reader.set_reported(Some(500_000), None), None);
         append(&mut file, &opus("b"));
         assert_eq!(
             reader.poll(file.path()).unwrap().unwrap().window,
@@ -384,6 +401,34 @@ mod tests {
             reader.poll(other.path()).unwrap(),
             usage(110, 500_000, 100, 10)
         );
+    }
+
+    #[test]
+    fn a_reported_percentage_is_kept_until_the_next_report() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let mut reader = UsageReader::default();
+        let used = |u: Option<TokenUsage>| u.and_then(|u| u.used_percent);
+        // Reported before anything is read: kept for the first poll.
+        assert_eq!(reader.set_reported(Some(1_000_000), Some(15)), None);
+        append(&mut file, &reply("a", 100, 10));
+        assert_eq!(used(reader.poll(file.path()).unwrap()), Some(15));
+        // A new percentage is a change; a missing size keeps the known one.
+        let next = reader.set_reported(None, Some(16)).unwrap();
+        assert_eq!(
+            (next.window, next.used_percent),
+            (Some(1_000_000), Some(16))
+        );
+        assert_eq!(reader.set_reported(None, Some(16)), None);
+        // More replies keep it, and so does a new conversation.
+        append(&mut file, &reply("b", 200, 20));
+        assert_eq!(used(reader.poll(file.path()).unwrap()), Some(16));
+        reader.restart();
+        append(&mut file, &reply("c", 300, 30));
+        assert_eq!(used(reader.poll(file.path()).unwrap()), Some(16));
+        // A report without one clears it.
+        assert_eq!(used(reader.set_reported(Some(1_000_000), None)), None);
+        append(&mut file, &reply("d", 400, 40));
+        assert_eq!(used(reader.poll(file.path()).unwrap()), None);
     }
 
     #[test]
@@ -461,6 +506,7 @@ mod tests {
                 window: Some(258_400),
                 input,
                 output,
+                used_percent: None,
             })
         };
         assert_eq!(

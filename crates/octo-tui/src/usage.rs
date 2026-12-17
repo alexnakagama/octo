@@ -22,17 +22,25 @@ pub fn tokens(n: u64) -> String {
     }
 }
 
-/// How full the context window is, then the session's tokens, in at most
-/// `room` columns. The tokens go first. Without a known window, tokens only.
+/// How full the context is, in percent: what the agent reported (ADR 0070),
+/// else the tokens in the window divided by its size. `None` if neither is known.
+pub fn percent(u: &TokenUsage) -> Option<u128> {
+    u.used_percent.map(u128::from).or_else(|| {
+        let window = u.window.filter(|&w| w > 0)?;
+        Some(u128::from(u.context) * 100 / u128::from(window))
+    })
+}
+
+/// How full the context is, then the session's tokens, in at most `room`
+/// columns. The tokens go first. Without a known percentage, tokens only.
 pub fn compact(u: &TokenUsage, room: usize, theme: &Theme) -> Vec<Span<'static>> {
     let total = tokens(u.input.saturating_add(u.output));
-    let Some(window) = u.window.filter(|&w| w > 0) else {
+    let Some(percent) = percent(u) else {
         if width(&total) > room {
             return Vec::new();
         }
         return vec![Span::raw(total).fg(theme.muted)];
     };
-    let percent = u128::from(u.context) * 100 / u128::from(window);
     let color = match percent {
         95.. => theme.error,
         80.. => theme.warn,
@@ -51,14 +59,13 @@ pub fn compact(u: &TokenUsage, room: usize, theme: &Theme) -> Vec<Span<'static>>
     spans
 }
 
-/// A 5-cell bar of how full the context window is, then [`compact`], in at most
-/// `room` columns. Without a known window or room for the bar, [`compact`] alone.
+/// A 5-cell bar of how full the context is, then [`compact`], in at most
+/// `room` columns. Without a known percentage or room for the bar, [`compact`] alone.
 pub fn gauge(u: &TokenUsage, room: usize, theme: &Theme) -> Vec<Span<'static>> {
     const CELLS: usize = 5;
-    let Some(window) = u.window.filter(|&w| w > 0) else {
+    let Some(percent) = percent(u) else {
         return compact(u, room, theme);
     };
-    let percent = u128::from(u.context) * 100 / u128::from(window);
     if room < CELLS + 1 + width(&format!("{percent}%")) {
         return compact(u, room, theme);
     }
@@ -92,6 +99,7 @@ mod tests {
             window,
             input: 100_000,
             output: 20_000,
+            used_percent: None,
         }
     }
 
@@ -170,6 +178,23 @@ mod tests {
     #[test]
     fn gauge_without_a_window_shows_tokens_only() {
         assert_eq!(gauge_text(&usage(124_000, None), 40), "120k");
+    }
+
+    #[test]
+    fn a_reported_percentage_beats_the_computed_one() {
+        // 61k of 1M is 6%, but Claude Code says 15%.
+        let u = TokenUsage {
+            used_percent: Some(15),
+            ..usage(61_000, Some(1_000_000))
+        };
+        assert_eq!(percent(&u), Some(15));
+        assert_eq!(gauge_text(&u, 40), "▰▱▱▱▱ 15% · 120k");
+        // It needs no window either.
+        let u = TokenUsage {
+            used_percent: Some(85),
+            ..usage(61_000, None)
+        };
+        assert_eq!(gauge_text(&u, 40), "▰▰▰▰▰ 85% · 120k");
     }
 
     #[test]

@@ -4502,6 +4502,7 @@ mod tests {
             window: Some(200_000),
             input: 100_000,
             output: 20_000,
+            used_percent: None,
         });
         let buf = overview(&mut app, 0, 100, 10);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
@@ -4521,6 +4522,7 @@ mod tests {
             window: Some(200_000),
             input: 100_000,
             output: 20_000,
+            used_percent: None,
         });
         let mut term = Terminal::new(TestBackend::new(13, 5)).unwrap();
         term.draw(|f| draw_card(f, &app, &app.panes[0], false, f.area()))
@@ -5673,6 +5675,7 @@ mod tests {
             window: Some(200_000),
             input: 100_000,
             output: 20_000,
+            used_percent: None,
         });
         assert_eq!(text(&app, 33), "▌  Edit a.rs     ▰▰▰▰▱ 62% · 120k");
         assert_eq!(text(&app, 22), "▌  E… ▰▰▰▰▱ 62% · 120k");
@@ -5762,6 +5765,7 @@ mod tests {
             window: Some(200_000),
             input: 100_000,
             output: 20_000,
+            used_percent: None,
         });
         for order in [SidebarOrder::Created, SidebarOrder::Attention] {
             app.sidebar_order = order;

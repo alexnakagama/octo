@@ -1,6 +1,6 @@
 # ADR 0069: Context window from Claude Code's status line
 
-Status: Accepted
+Status: Accepted, amended by [ADR 0070](0070-context-percentage-from-claude-code.md)
 Date: 2026-12-17
 
 Amends [ADR 0067](0067-token-usage.md) (where the window size comes from).
@@ -55,8 +55,9 @@ restarts the reader but keeps the size, because it belongs to the running agent,
 the transcript. The pane exiting drops it. Codex reports its own window in its rollout
 and is unchanged. Until the first report, the guess stays as the fallback.
 
-**The percentage** is tokens ÷ `context_window_size`, as `/context` shows it. Claude
-Code's `used_percentage` is measured against the auto-compact window and reads higher.
+**The percentage** is tokens ÷ `context_window_size`. Claude Code's `used_percentage`
+is measured against the auto-compact window and reads higher. (Superseded by
+[ADR 0070](0070-context-percentage-from-claude-code.md), which shows `used_percentage`.)
 
 `PROTOCOL_VERSION` is 25.
 

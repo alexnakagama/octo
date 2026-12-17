@@ -322,6 +322,9 @@ pub struct TokenUsage {
     pub input: u64,
     /// Output tokens over the session.
     pub output: u64,
+    /// How full the context is in percent, as the agent itself reports it
+    /// (ADR 0070). When known, it is shown instead of `context / window`.
+    pub used_percent: Option<u8>,
 }
 
 /// A sub-agent an agent has running.
@@ -521,11 +524,14 @@ pub enum ClientMsg {
         /// Path of the agent's own transcript, which token usage is read from.
         transcript: Option<String>,
     },
-    /// The size of a Claude Code agent's context window, as Claude Code
-    /// reports it to `octo statusline` (ADR 0069).
+    /// A Claude Code agent's context window, as Claude Code reports it to
+    /// `octo statusline` (ADR 0069, 0070).
     ContextWindow {
         pane: PaneId,
-        window: u64,
+        /// Size of the window; `None` (or 0) leaves the known size as it is.
+        window: Option<u64>,
+        /// Claude Code's `used_percentage`, rounded; `None` clears it.
+        used: Option<u8>,
     },
     ListPanes,
     /// Hold `text` and send it to the pane's agent once its turn ends.

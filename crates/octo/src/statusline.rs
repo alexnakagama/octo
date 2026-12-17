@@ -26,12 +26,22 @@ const PAYLOAD_MAX: u64 = 1024 * 1024;
 /// `octo statusline` doesn't run itself forever.
 const ENV_INNER: &str = "OCTO_STATUSLINE";
 
-/// The context window size Claude Code reported, if it has one yet.
-fn window(payload: &Value) -> Option<u64> {
-    payload
-        .pointer("/context_window/context_window_size")?
-        .as_u64()
-        .filter(|&w| w > 0)
+/// What Claude Code says about the context window: its size, if it has one
+/// yet, and how full it is (`used_percentage`, rounded, at most 100). `None`
+/// when the payload has no `context_window` at all, so that nothing is reported.
+fn context(payload: &Value) -> Option<(Option<u64>, Option<u8>)> {
+    let ctx = payload.get("context_window")?.as_object()?;
+    let window = ctx
+        .get("context_window_size")
+        .and_then(Value::as_u64)
+        .filter(|&w| w > 0);
+    let used = ctx
+        .get("used_percentage")
+        .and_then(Value::as_f64)
+        .filter(|p| p.is_finite() && *p >= 0.0)
+        // In 0..=100 after `min`, so the cast can't truncate.
+        .map(|p| p.round().min(100.0) as u8);
+    Some((window, used))
 }
 
 /// The folder whose project settings Claude Code reads.
@@ -72,10 +82,10 @@ async fn read_payload() -> Option<String> {
     tokio::time::timeout(PAYLOAD_TIMEOUT, rx).await.ok()?.ok()?
 }
 
-/// Tells the daemon the pane's window, if we are in an octo pane.
-async fn report(window: Option<u64>) {
-    let (Some(window), Some(pane), Some(socket)) = (
-        window,
+/// Tells the daemon about the pane's window, if we are in an octo pane.
+async fn report(context: Option<(Option<u64>, Option<u8>)>) {
+    let (Some((window, used)), Some(pane), Some(socket)) = (
+        context,
         std::env::var(ENV_PANE_ID)
             .ok()
             .and_then(|s| s.parse::<PaneId>().ok()),
@@ -85,7 +95,7 @@ async fn report(window: Option<u64>) {
     };
     let send = async {
         let (mut conn, _) = connect(&socket, ClientKind::Control).await.ok()?;
-        conn.request(&ClientMsg::ContextWindow { pane, window })
+        conn.request(&ClientMsg::ContextWindow { pane, window, used })
             .await
             .ok()
     };
@@ -143,7 +153,7 @@ pub async fn run(given: Option<String>) -> ExitCode {
             None => (Vec::new(), ExitCode::SUCCESS),
         }
     };
-    let ((out, code), ()) = tokio::join!(user, report(window(&value)));
+    let ((out, code), ()) = tokio::join!(user, report(context(&value)));
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(&out);
     let _ = stdout.flush();
@@ -155,17 +165,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_the_window_size() {
-        let payload = |window: &str| -> Value {
+    fn reads_the_window_size_and_percentage() {
+        let payload = |window: &str, used: &str| -> Value {
             serde_json::from_str(&format!(
-                r#"{{"context_window":{{"context_window_size":{window},"used_percentage":null}}}}"#
+                r#"{{"context_window":{{"context_window_size":{window},"used_percentage":{used}}}}}"#
             ))
             .unwrap()
         };
-        assert_eq!(window(&payload("400000")), Some(400_000));
-        assert_eq!(window(&payload("0")), None);
-        assert_eq!(window(&payload("null")), None);
-        assert_eq!(window(&Value::Null), None);
+        assert_eq!(
+            context(&payload("400000", "null")),
+            Some((Some(400_000), None))
+        );
+        assert_eq!(context(&payload("0", "null")), Some((None, None)));
+        assert_eq!(context(&payload("null", "14.6")), Some((None, Some(15))));
+        assert_eq!(
+            context(&payload("1000000", "15")),
+            Some((Some(1_000_000), Some(15)))
+        );
+        assert_eq!(context(&payload("1", "130.2")), Some((Some(1), Some(100))));
+        assert_eq!(context(&payload("1", "-3")), Some((Some(1), None)));
+        assert_eq!(context(&serde_json::json!({"cwd": "/a"})), None);
+        assert_eq!(context(&Value::Null), None);
     }
 
     #[test]

@@ -1448,19 +1448,22 @@ impl Engine {
         Ok(())
     }
 
-    /// The size of the agent's context window, as Claude Code reported it to
-    /// `octo statusline` (ADR 0069). It replaces the window guessed from the
-    /// model, now and for the rest of the agent's run.
-    pub fn context_window(&self, pane: PaneId, window: u64) -> Result<(), CoreError> {
-        if window == 0 {
-            return Ok(());
-        }
+    /// The agent's context window, as Claude Code reported it to
+    /// `octo statusline` (ADR 0069, 0070). A size replaces the window guessed
+    /// from the model, now and for the rest of the agent's run; the
+    /// percentage replaces the one computed from the tokens.
+    pub fn context_window(
+        &self,
+        pane: PaneId,
+        window: Option<u64>,
+        used: Option<u8>,
+    ) -> Result<(), CoreError> {
         let mut readers = lock(&self.inner.usage);
         let target = self.pane(pane)?;
         if lock(&target.state).info.state.is_exited() {
             return Ok(());
         }
-        let Some(usage) = readers.entry(pane).or_default().set_window(window) else {
+        let Some(usage) = readers.entry(pane).or_default().set_reported(window, used) else {
             return Ok(());
         };
         drop(readers);
@@ -3275,11 +3278,18 @@ mod tests {
             .unwrap();
         engine.transcript(id, file.path()).unwrap();
         assert_eq!(window(), Some(1_000_000));
-        engine.context_window(id, 400_000).unwrap();
+        engine.context_window(id, Some(400_000), None).unwrap();
         assert_eq!(window(), Some(400_000));
         // A size of 0 says nothing.
-        engine.context_window(id, 0).unwrap();
+        engine.context_window(id, Some(0), None).unwrap();
         assert_eq!(window(), Some(400_000));
+        // The percentage is published with it.
+        engine.context_window(id, None, Some(15)).unwrap();
+        let usage = engine.panes()[0].usage.clone().unwrap();
+        assert_eq!(
+            (usage.window, usage.used_percent),
+            (Some(400_000), Some(15))
+        );
 
         // A new conversation in the same agent keeps the window.
         engine
@@ -3288,7 +3298,11 @@ mod tests {
         assert_eq!(engine.panes()[0].usage, None);
         engine.transcript(id, file.path()).unwrap();
         assert_eq!(window(), Some(400_000));
-        assert!(engine.context_window(PaneId(999), 400_000).is_err());
+        assert!(
+            engine
+                .context_window(PaneId(999), Some(400_000), None)
+                .is_err()
+        );
         engine.shutdown();
     }
 
