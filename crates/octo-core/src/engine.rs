@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -23,6 +23,7 @@ use crate::prompt::{self, Menu};
 use crate::sync::lock;
 use crate::term::Emulator;
 use crate::term::StyledLine;
+use crate::usage::UsageReader;
 use crate::worktree::{self, Cleanup, Worktree, WorktreeError};
 
 /// Largest diff handed out, well under the protocol's frame limit.
@@ -238,6 +239,9 @@ struct Inner {
     merging: Mutex<()>,
     /// Panes with a pull request on its way.
     publishing: Mutex<BTreeSet<PaneId>>,
+    /// Where each pane's transcript has been read up to. Held while reading,
+    /// so it is locked before a pane's state and never under it.
+    usage: Mutex<HashMap<PaneId, UsageReader>>,
 }
 
 impl Engine {
@@ -260,6 +264,7 @@ impl Engine {
                 events,
                 merging: Mutex::new(()),
                 publishing: Mutex::new(BTreeSet::new()),
+                usage: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -750,6 +755,7 @@ impl Engine {
             todos: None,
             subagents: Vec::new(),
             queued: Vec::new(),
+            usage: None,
         };
         let state = PaneState {
             emulator: Emulator::new(size),
@@ -1361,6 +1367,7 @@ impl Engine {
             .remove(&pane)
             .ok_or(CoreError::NoSuchPane(pane))?;
         removed.kill();
+        lock(&self.inner.usage).remove(&pane);
         let _ = self.inner.events.send(EngineEvent::PaneRemoved(pane));
         tracing::info!(%pane, "closed");
         Ok(removed)
@@ -1381,11 +1388,13 @@ impl Engine {
         let mut st = lock(&pane.state);
         st.tracker.on_hook(event);
         let mut changed = st.refresh(Instant::now());
-        if session.is_some() && st.agent_session != session {
+        let new_session = session.is_some() && st.agent_session != session;
+        if new_session {
             st.agent_session = session;
-            // Another conversation has another todo list and sub-agents.
+            // Another conversation has another todo list, sub-agents and usage.
             st.todos.clear();
             st.info.todos = None;
+            st.info.usage = None;
             st.info.subagents.clear();
             changed = Some(st.info.clone());
         }
@@ -1403,9 +1412,38 @@ impl Engine {
             changed = Some(st.info.clone());
         }
         drop(st);
+        if new_session {
+            lock(&self.inner.usage).remove(&pane.id);
+        }
         if let Some(info) = changed {
             let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
         }
+        Ok(())
+    }
+
+    /// Reads what the agent has added to its transcript at `path`, as named
+    /// by its hooks, and publishes the pane's token usage if that changed.
+    pub fn transcript(&self, pane: PaneId, path: &Path) -> Result<(), CoreError> {
+        let mut readers = lock(&self.inner.usage);
+        // Looked up under the readers' lock, so a pane removed meanwhile
+        // doesn't get a reader back.
+        let target = self.pane(pane)?;
+        if lock(&target.state).info.state.is_exited() {
+            readers.remove(&pane);
+            return Ok(());
+        }
+        // The read happens without the pane lock (ADR 0002).
+        let Some(usage) = readers.entry(pane).or_default().poll(path)? else {
+            return Ok(());
+        };
+        let mut st = lock(&target.state);
+        if st.info.state.is_exited() || st.info.usage.as_ref() == Some(&usage) {
+            return Ok(());
+        }
+        st.info.usage = Some(usage);
+        let info = st.info.clone();
+        drop(st);
+        let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
         Ok(())
     }
 
@@ -1484,9 +1522,13 @@ impl Engine {
     /// Re-evaluates time-based agent state and follows where each shell is.
     /// Call periodically (e.g. 4×/s).
     pub fn tick(&self, now: Instant) {
+        let mut exited = Vec::new();
         for pane in self.pane_list() {
             let mut st = lock(&pane.state);
             let mut changed = st.refresh(now);
+            if st.info.state.is_exited() {
+                exited.push(pane.id);
+            }
             if deliver(&pane, &mut st, now) {
                 changed = Some(st.info.clone());
             }
@@ -1494,6 +1536,9 @@ impl Engine {
             if let Some(info) = changed {
                 let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
             }
+        }
+        if !exited.is_empty() {
+            lock(&self.inner.usage).retain(|id, _| !exited.contains(id));
         }
         self.refresh_folders();
     }
@@ -3127,6 +3172,83 @@ mod tests {
             |ev| matches!(ev, EngineEvent::PaneUpdated(info) if info.state.is_exited()),
         );
         assert_eq!(engine.panes()[0].todos, None);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn transcript_publishes_once_per_change() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        engine.hook(id, HookEvent::Working, None, None).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut rx = engine.subscribe();
+        let mut poll = |text: &str| {
+            std::fs::write(file.path(), text).unwrap();
+            engine.transcript(id, file.path()).unwrap();
+            let mut published = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                if let EngineEvent::PaneUpdated(info) = event
+                    && let Some(usage) = info.usage
+                {
+                    published.push(usage.output);
+                }
+            }
+            published
+        };
+        let reply = |id: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"{id}","usage":{{"input_tokens":100,"output_tokens":10}}}}}}"#
+            ) + "\n"
+        };
+
+        assert_eq!(poll(&reply("a")), [10]);
+        assert!(poll(&reply("a")).is_empty());
+        assert_eq!(poll(&(reply("a") + &reply("b"))), [20]);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn transcript_usage_is_cleared_by_a_new_conversation() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        let report = |event, session: &str| {
+            engine.hook(id, event, Some(session.into()), None).unwrap();
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let line = r#"{"type":"assistant","message":{"id":"a","usage":{"input_tokens":100,"output_tokens":10}}}"#;
+        std::fs::write(file.path(), format!("{line}\n")).unwrap();
+
+        report(HookEvent::Working, "abc");
+        engine.transcript(id, file.path()).unwrap();
+        report(HookEvent::Idle, "abc");
+        assert!(engine.panes()[0].usage.is_some());
+        report(HookEvent::Idle, "def");
+        assert_eq!(engine.panes()[0].usage, None);
+        // The reader is gone too: the same file is read from the start.
+        engine.transcript(id, file.path()).unwrap();
+        assert!(engine.panes()[0].usage.is_some());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn transcript_usage_is_cleared_when_the_pane_exits() {
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let id = engine.spawn(sh("read line")).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let line = r#"{"type":"assistant","message":{"id":"a","usage":{"input_tokens":100,"output_tokens":10}}}"#;
+        std::fs::write(file.path(), format!("{line}\n")).unwrap();
+        engine.transcript(id, file.path()).unwrap();
+        assert!(engine.panes()[0].usage.is_some());
+        engine.write(id, b"\n".to_vec()).unwrap();
+        wait_for(
+            &mut rx,
+            |ev| matches!(ev, EngineEvent::PaneUpdated(info) if info.state.is_exited()),
+        );
+        assert_eq!(engine.panes()[0].usage, None);
+        engine.transcript(id, file.path()).unwrap();
+        assert_eq!(engine.panes()[0].usage, None);
+        assert!(lock(&engine.inner.usage).is_empty());
         engine.shutdown();
     }
 

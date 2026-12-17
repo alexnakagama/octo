@@ -14,6 +14,7 @@ pub mod profile;
 mod prompt;
 mod sync;
 pub mod term;
+mod usage;
 mod worktree;
 
 pub use engine::{CoreError, Engine, EngineConfig, EngineEvent, Snapshot};

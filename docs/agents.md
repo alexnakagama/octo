@@ -82,6 +82,13 @@ It isn't saved: after a daemon restart, updates to tasks created before it are i
 Agents without hooks show no progress
 ([ADR 0042](decisions/0042-todo-progress.md)).
 
+## Token usage
+
+The sidebar shows how full a Claude Code or Codex agent's context window is and the
+session's tokens, as `62% · 120k`. Usage comes from the agent's own transcript, which
+octo reads when a hook reports its `transcript_path`, so agents without hooks show none
+([ADR 0067](decisions/0067-token-usage.md)).
+
 ## Sub-agents
 
 `octo hook` follows the sub-agents a Claude Code agent starts with its `Agent` (or

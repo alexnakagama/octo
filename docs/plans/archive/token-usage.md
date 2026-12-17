@@ -1,3 +1,4 @@
+Status: done 2026-12-17
 # Token usage and context
 **Goal:** Show each agent's context-window fill and session tokens (e.g. `62% · 120k`) in the sidebar, for Claude Code and Codex.   **ADR:** none yet (task 9 writes 0067)
 ## Decisions
@@ -7,7 +8,7 @@
 - Claude: dedupe assistant lines by `message.id` (one reply is logged once per content block). Context = last reply's `input + cache_read + cache_creation + output`. Totals add up over unique replies.
 - Codex: the last `event_msg`/`token_count` line gives `info.total_token_usage`, `info.last_token_usage` and `info.model_context_window` directly.
 - Shown "tokens" = uncached input + output; cache reads are left out because they balloon the number. Codex `input_tokens` includes `cached_input_tokens`, so subtract it.
-- Claude window: 200k by default, or 1M once context goes past 200k, since the transcript's model id doesn't say "[1m]". Codex uses the window it reports.
+- Claude window: 1M if the last reply's `message.model` is long by default (Fable/Mythos 5.x, Opus 4.7+, Sonnet 5.x, Haiku 5.5); otherwise 200k, or 1M once context has gone past 200k (covers `[1m]`, which isn't logged). `CLAUDE_CODE_DISABLE_1M_CONTEXT` is not detected. Codex uses the window it reports.
 - Ignore `transcript_path` from Codex sub-agent payloads (`from_codex_subagent`), because it points at the child's rollout.
 - On a new session id, clear usage together with todos/subagents. Usage is not persisted; after a restore, the first hook rescans.
 - Protocol: `PaneInfo.usage: Option<TokenUsage>`, `ClientMsg::Hook.transcript: Option<String>`, `PROTOCOL_VERSION` 23→24.

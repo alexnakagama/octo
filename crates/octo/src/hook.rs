@@ -75,6 +75,17 @@ fn from_codex_subagent(payload: &str) -> bool {
         .is_ok_and(|v| v.get("turn_id").is_some() && v.get("agent_id").is_some())
 }
 
+/// Where the agent logs this conversation, token usage included. A Codex
+/// sub-agent's payload names the child's own log, so it gives `None`.
+fn transcript(payload: &str) -> Option<String> {
+    if from_codex_subagent(payload) {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let path = value.get("transcript_path")?.as_str()?;
+    (!path.is_empty()).then(|| path.to_owned())
+}
+
 /// Where Codex saves its conversations.
 fn codex_sessions_dir() -> Option<PathBuf> {
     let set = |key| std::env::var_os(key).filter(|v| !v.is_empty());
@@ -376,6 +387,7 @@ fn message(pane: PaneId, raw_event: &str, payload: Option<&str>) -> ClientMsg {
         activity: activity(raw_event, payload).filter(|_| own),
         todo: todo_op(raw_event, payload).filter(|_| !child),
         subagent: subagent_op(raw_event, payload),
+        transcript: payload.and_then(transcript),
     }
 }
 
@@ -556,6 +568,27 @@ mod tests {
         assert_eq!(event, Some(HookEvent::Waiting));
         assert_eq!(session, None);
         assert_eq!(activity.map(|a| a.kind), Some(ActivityKind::Permission));
+    }
+
+    #[test]
+    fn transcript_path_is_forwarded_except_from_a_codex_subagent() {
+        let payload = r#"{"session_id":"abc","transcript_path":"/t/abc.jsonl"}"#;
+        let ClientMsg::Hook {
+            transcript: path, ..
+        } = message(PaneId(1), "Stop", Some(payload))
+        else {
+            panic!("not a hook message");
+        };
+        assert_eq!(path.as_deref(), Some("/t/abc.jsonl"));
+        for payload in [
+            "",
+            "{}",
+            r#"{"transcript_path":""}"#,
+            r#"{"transcript_path":null}"#,
+            r#"{"turn_id":"1","agent_id":"a1","transcript_path":"/t/child.jsonl"}"#,
+        ] {
+            assert_eq!(transcript(payload), None, "{payload}");
+        }
     }
 
     #[test]

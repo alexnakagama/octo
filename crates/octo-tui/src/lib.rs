@@ -24,6 +24,7 @@ mod status;
 mod subagents;
 mod theme;
 mod todo;
+mod usage;
 mod view;
 mod widget;
 

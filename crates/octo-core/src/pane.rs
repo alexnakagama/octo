@@ -374,7 +374,8 @@ fn read_loop(
         changed = Some(st.info.clone());
     }
     st.todos.clear();
-    if st.info.todos.take().is_some() || !st.info.subagents.is_empty() {
+    let had_usage = st.info.usage.take().is_some();
+    if st.info.todos.take().is_some() || had_usage || !st.info.subagents.is_empty() {
         st.info.subagents.clear();
         changed = Some(st.info.clone());
     }
@@ -417,6 +418,7 @@ mod tests {
             todos: None,
             subagents: Vec::new(),
             queued: prompts.iter().map(|p| (*p).into()).collect(),
+            usage: None,
         };
         let mut st = PaneState {
             emulator: Emulator::new(Size::DEFAULT),

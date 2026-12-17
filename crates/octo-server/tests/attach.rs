@@ -231,6 +231,7 @@ async fn hooks_and_close_update_attached_clients() {
         activity: None,
         todo: None,
         subagent: None,
+        transcript: None,
     };
     assert_eq!(ctl.request(&hook).await.unwrap(), ServerMsg::Ok);
     recv_until(
@@ -277,6 +278,7 @@ async fn hook_todo_updates_attached_clients() {
             status: TodoStatus::InProgress,
         })),
         subagent: None,
+        transcript: None,
     };
     assert_eq!(ctl.request(&hook(pane)).await.unwrap(), ServerMsg::Ok);
     let expected = Some(TodoProgress {
@@ -297,6 +299,46 @@ async fn hook_todo_updates_attached_clients() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn hook_usage_updates_attached_clients() {
+    let (dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let ServerMsg::Spawned { pane } = ctl.request(&sh("sleep 5")).await.unwrap() else {
+        panic!("expected Spawned")
+    };
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+
+    let hook = |path: &Path| ClientMsg::Hook {
+        pane,
+        event: Some(HookEvent::Working),
+        session: Some("abc".into()),
+        activity: None,
+        todo: None,
+        subagent: None,
+        transcript: Some(path.to_str().unwrap().to_owned()),
+    };
+    // A transcript that can't be read doesn't fail the hook.
+    let missing = dir.path().join("missing.jsonl");
+    assert_eq!(ctl.request(&hook(&missing)).await.unwrap(), ServerMsg::Ok);
+
+    let path = dir.path().join("abc.jsonl");
+    std::fs::write(
+        &path,
+        concat!(
+            r#"{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":100,"#,
+            r#""cache_read_input_tokens":1000,"cache_creation_input_tokens":20,"output_tokens":30}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(ctl.request(&hook(&path)).await.unwrap(), ServerMsg::Ok);
+    recv_until(
+        &mut attach,
+        |m| matches!(m, ServerMsg::PaneUpdated(i) if i.usage.as_ref().is_some_and(|u| u.context == 1150)),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn hook_subagent_updates_attached_clients() {
     let (_dir, socket) = start_server().await;
     let mut ctl = control(&socket).await;
@@ -312,6 +354,7 @@ async fn hook_subagent_updates_attached_clients() {
         activity: None,
         todo: None,
         subagent: Some(op),
+        transcript: None,
     };
     let start = SubagentOp::Start {
         id: "t1".into(),
@@ -421,6 +464,7 @@ async fn spawn_waiting_pane(ctl: &mut Connection) {
         activity: None,
         todo: None,
         subagent: None,
+        transcript: None,
     };
     assert_eq!(ctl.request(&hook).await.unwrap(), ServerMsg::Ok);
 }
@@ -835,6 +879,7 @@ async fn hook_with(
         activity,
         todo: None,
         subagent: None,
+        transcript: None,
     };
     assert_eq!(ctl.request(&msg).await.unwrap(), ServerMsg::Ok);
 }
@@ -1353,6 +1398,7 @@ async fn web_reply_reaches_the_agent_only_when_enabled() {
         activity: None,
         todo: None,
         subagent: None,
+        transcript: None,
     };
     assert_eq!(ctl.request(&hook).await.unwrap(), ServerMsg::Ok);
     let since = shown_since(&web, pane).await;

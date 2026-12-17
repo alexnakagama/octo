@@ -34,6 +34,7 @@ use crate::status;
 use crate::subagents;
 use crate::theme::Theme;
 use crate::todo;
+use crate::usage;
 use crate::widget::{Matches, TermView};
 
 const SIDEBAR_WIDTH: u16 = 30;
@@ -1424,7 +1425,19 @@ fn sidebar_line2(
             spans.push(Span::raw(" "));
         }
     }
-    spans.push(Span::raw(truncate(sidebar_status(info), room)).fg(theme.muted));
+    let usage = info
+        .usage
+        .as_ref()
+        .map_or_else(Vec::new, |u| usage::compact(u, room, &theme));
+    let used: usize = usage.iter().map(Span::width).sum();
+    let gap = usize::from(used > 0);
+    let status = truncate(sidebar_status(info), room.saturating_sub(used + gap));
+    let pad = room.saturating_sub(width(&status) + used);
+    spans.push(Span::raw(status).fg(theme.muted));
+    if used > 0 {
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.extend(usage);
+    }
     Line::from(spans)
 }
 
@@ -3421,6 +3434,7 @@ mod tests {
                     todos: None,
                     subagents: Vec::new(),
                     queued: Vec::new(),
+                    usage: None,
                 }],
                 profiles: vec!["claude".into()],
             },
@@ -3540,6 +3554,7 @@ mod tests {
                     todos: None,
                     subagents: Vec::new(),
                     queued: Vec::new(),
+                    usage: None,
                 }],
                 profiles: vec!["claude".into()],
             },
@@ -5312,6 +5327,7 @@ mod tests {
                 todos: None,
                 subagents: Vec::new(),
                 queued: Vec::new(),
+                usage: None,
             })
             .collect();
         App::new(
@@ -5547,6 +5563,32 @@ mod tests {
             let screen = render(&app);
             assert!(screen.contains("▰▱▱ 3/5 Edit a.rs"), "{screen}");
         }
+    }
+
+    #[test]
+    fn sidebar_line_two_ends_with_usage_and_todos_win() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        set_activity(&mut app, octo_protocol::ActivityKind::Tool, "Edit a.rs");
+        let text = |app: &App, total: usize| -> String {
+            sidebar_line2(app, &app.panes[0].info, Span::raw("▌"), 2, total)
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect()
+        };
+        assert_eq!(text(&app, 33), "▌  Edit a.rs");
+        app.panes[0].info.usage = Some(octo_protocol::TokenUsage {
+            context: 124_000,
+            window: Some(200_000),
+            input: 100_000,
+            output: 20_000,
+        });
+        assert_eq!(text(&app, 33), "▌  Edit a.rs           62% · 120k");
+        assert_eq!(text(&app, 22), "▌  Edit a.… 62% · 120k");
+        set_todos(&mut app, 3, 5);
+        assert_eq!(text(&app, 30), "▌  ▰▱▱ 3/5 Edit a.… 62% · 120k");
+        assert_eq!(text(&app, 17), "▌  ▰▱▱ 3/5 E… 62%");
+        assert_eq!(text(&app, 12), "▌  ▰▱▱ 3/5 …");
     }
 
     #[test]

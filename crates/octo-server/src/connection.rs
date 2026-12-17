@@ -1,6 +1,7 @@
 //! One client connection.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -146,6 +147,15 @@ fn welcome(engine: &Engine) -> ServerMsg {
     }
 }
 
+/// Usage is only for display, so a transcript that can't be read must not
+/// fail the agent's hook.
+fn read_usage(engine: &Engine, pane: PaneId, transcript: Option<String>) {
+    let Some(path) = transcript else { return };
+    if let Err(e) = engine.transcript(pane, Path::new(&path)) {
+        tracing::debug!("reading token usage for pane {pane}: {e}");
+    }
+}
+
 /// Applies a client request. `ServerMsg::Ok` means "nothing to report".
 fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
     let result = match msg {
@@ -179,9 +189,12 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
             activity,
             todo,
             subagent,
+            transcript,
         } => event
             .map_or(Ok(()), |event| engine.hook(pane, event, session, activity))
-            // After `hook`, which clears the list of an earlier conversation.
+            // After `hook`, which clears the usage and the list of an earlier
+            // conversation.
+            .map(|()| read_usage(engine, pane, transcript))
             .and_then(|()| todo.map_or(Ok(()), |op| engine.todo(pane, op)))
             .and_then(|()| subagent.map_or(Ok(()), |op| engine.subagent(pane, op)))
             .map_err(|e| e.to_string()),

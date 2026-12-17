@@ -311,6 +311,19 @@ pub struct TodoProgress {
     pub current: Option<String>,
 }
 
+/// How much of its context window and how many tokens an agent has used.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    /// Tokens in the context window as of the last reply.
+    pub context: u64,
+    /// Size of the context window, if known.
+    pub window: Option<u64>,
+    /// Uncached input tokens over the session.
+    pub input: u64,
+    /// Output tokens over the session.
+    pub output: u64,
+}
+
 /// A sub-agent an agent has running.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subagent {
@@ -386,6 +399,8 @@ pub struct PaneInfo {
     pub subagents: Vec<Subagent>,
     /// Prompts waiting for the agent's turn to end, next one first.
     pub queued: Vec<String>,
+    /// Context and token usage, once read from the agent's transcript.
+    pub usage: Option<TokenUsage>,
 }
 
 impl PaneInfo {
@@ -503,6 +518,8 @@ pub enum ClientMsg {
         todo: Option<TodoOp>,
         /// A change to the running sub-agents (`None` leaves them as they are).
         subagent: Option<SubagentOp>,
+        /// Path of the agent's own transcript, which token usage is read from.
+        transcript: Option<String>,
     },
     ListPanes,
     /// Hold `text` and send it to the pane's agent once its turn ends.
@@ -813,6 +830,7 @@ mod tests {
             todos: None,
             subagents: Vec::new(),
             queued: Vec::new(),
+            usage: None,
         };
         assert!(!pane.needs_attention());
         pane.pr_status = Some(status(PrChecks::Failing, false));

@@ -3733,6 +3733,7 @@ mod tests {
             todos: None,
             subagents: Vec::new(),
             queued: Vec::new(),
+            usage: None,
         }
     }
 
