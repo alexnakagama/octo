@@ -1,5 +1,7 @@
 //! Draws the patch of the diff view: a bar per file, line numbers and the code.
 
+use std::ops::Range;
+
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -7,6 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
 use crate::app::DiffView;
+use crate::highlight::Token;
 use crate::review::{Comment, DiffFile, FileChange, RowKind};
 use crate::theme::{ROW_TINT, Theme, WORD_TINT};
 use crate::view::{printable, truncate_start, width};
@@ -154,8 +157,23 @@ fn row(diff: &DiffView, at: usize, line: &str, theme: &Theme) -> Vec<Span<'stati
         let text = format!("{number}⋯ {}", printable(section));
         return vec![Span::styled(text, Style::default().fg(theme.muted))];
     }
+    // The sign is one byte.
+    let (sign, rest) = line.split_at_checked(1).unwrap_or((line, ""));
     let Some(color) = changed_color(kind, theme) else {
-        return vec![Span::raw(number), Span::raw(printable(line))];
+        let tokens = tokens(diff, at, rest);
+        if tokens.is_empty() || theme.syntax.is_none() {
+            return vec![Span::raw(number), Span::raw(printable(line))];
+        }
+        let mut spans = vec![Span::raw(number), Span::raw(printable(sign))];
+        spans.extend(code_spans(
+            rest,
+            tokens,
+            None,
+            theme,
+            Style::default(),
+            None,
+        ));
+        return spans;
     };
     let mark = Style::default().fg(color);
     let word_bg = theme.tint(color, WORD_TINT);
@@ -165,28 +183,67 @@ fn row(diff: &DiffView, at: usize, line: &str, theme: &Theme) -> Vec<Span<'stati
     } else {
         mark
     };
-    // The sign is one byte.
-    let (sign, rest) = line.split_at_checked(1).unwrap_or((line, ""));
     let mut spans = vec![
         Span::styled(number, mark),
         Span::styled(printable(sign), mark),
     ];
-    let split = diff.parsed.words.get(&at).and_then(|words| {
-        let start = words.start.checked_sub(1)?;
-        let end = words.end.checked_sub(1)?;
-        Some((rest.get(..start)?, rest.get(start..end)?, rest.get(end..)?))
+    let word = diff.parsed.words.get(&at).and_then(|words| {
+        let range = words.start.checked_sub(1)?..words.end.checked_sub(1)?;
+        rest.get(range.clone())?;
+        Some(range)
     });
-    let Some((before, word, after)) = split else {
-        spans.push(Span::styled(printable(rest), code));
-        return spans;
-    };
-    let mut marked = code.add_modifier(Modifier::BOLD);
-    if let Some(bg) = word_bg {
-        marked = marked.bg(bg);
+    let tokens = tokens(diff, at, rest);
+    spans.extend(code_spans(rest, tokens, word, theme, code, word_bg));
+    spans
+}
+
+/// The tokens of a row that can be sliced out of its code.
+fn tokens<'a>(diff: &'a DiffView, at: usize, code: &str) -> Vec<&'a (Range<usize>, Token)> {
+    let tokens = diff.tokens.get(at).map_or(&[][..], Vec::as_slice);
+    tokens
+        .iter()
+        .filter(|(range, _)| code.get(range.clone()).is_some())
+        .collect()
+}
+
+/// The code of a row, split where a token or the changed word starts or ends.
+fn code_spans(
+    code: &str,
+    tokens: Vec<&(Range<usize>, Token)>,
+    word: Option<Range<usize>>,
+    theme: &Theme,
+    style: Style,
+    word_bg: Option<Color>,
+) -> Vec<Span<'static>> {
+    let mut edges = vec![0, code.len()];
+    for range in tokens.iter().map(|(range, _)| range).chain(&word) {
+        edges.extend([range.start, range.end]);
     }
-    spans.push(Span::styled(printable(before), code));
-    spans.push(Span::styled(printable(word), marked));
-    spans.push(Span::styled(printable(after), code));
+    edges.sort_unstable();
+    edges.dedup();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for edge in edges.windows(2) {
+        let (start, end) = (edge[0], edge[1]);
+        let Some(text) = code.get(start..end) else {
+            continue;
+        };
+        let mut part = style;
+        let token = tokens.iter().find(|(range, _)| range.contains(&start));
+        if let Some(fg) = token.and_then(|(_, token)| theme.syntax(*token)) {
+            part = part.fg(fg);
+        }
+        if word.as_ref().is_some_and(|w| w.contains(&start)) {
+            part = part.add_modifier(Modifier::BOLD);
+            if let Some(bg) = word_bg {
+                part = part.bg(bg);
+            }
+        }
+        // Without syntax colors the split points vanish again.
+        match spans.last_mut() {
+            Some(last) if last.style == part => last.content.to_mut().push_str(&printable(text)),
+            _ => spans.push(Span::styled(printable(text), part)),
+        }
+    }
     spans
 }
 
@@ -210,6 +267,7 @@ mod tests {
             anchor: None,
             viewed: vec![false; parsed.files.len()],
             visible: (0..lines.len()).filter(|&i| !parsed.hidden[i]).collect(),
+            tokens: Default::default(),
             parsed,
             lines,
         }
@@ -312,6 +370,56 @@ mod tests {
             let mut columns = (0..30).filter(|&x| x != 11);
             assert!(columns.all(|x| buffer[(x, 2)].bg == theme.selection));
         }
+    }
+
+    #[test]
+    fn paints_tokens_over_the_tints() {
+        let mut diff = view("@@ -1,2 +1,2 @@\n let a;\n-let old;\n+let new;");
+        diff.tokens = vec![
+            vec![],
+            vec![(0..3, Token::Keyword)],
+            vec![(0..3, Token::Keyword), (4..7, Token::String)],
+            vec![(0..3, Token::Keyword), (4..7, Token::String)],
+        ];
+        let render = |diff: &DiffView, theme: &Theme| {
+            let mut term = Terminal::new(TestBackend::new(30, 4)).unwrap();
+            let mut diff = diff.clone();
+            // Keep the selection off the rows under test.
+            diff.cursor = 0;
+            term.draw(|f| draw(f, &diff, &[], theme, f.area())).unwrap();
+            term.backend().buffer().clone()
+        };
+
+        let theme = Theme::parse("octo").unwrap();
+        let buffer = render(&diff, &theme);
+        let keyword = theme.syntax(Token::Keyword).unwrap();
+        let string = theme.syntax(Token::String).unwrap();
+        // Gutter, number and sign take six columns.
+        assert_eq!(buffer[(6, 1)].fg, keyword);
+        assert_eq!(buffer[(6, 1)].bg, theme.base);
+        assert_eq!(buffer[(10, 1)].fg, theme.text);
+        for (y, color) in [(2, theme.error), (3, theme.ok)] {
+            assert_eq!(buffer[(6, y)].fg, keyword);
+            assert_eq!(buffer[(6, y)].bg, theme.tint(color, ROW_TINT).unwrap());
+            let word = &buffer[(10, y)];
+            assert_eq!(word.fg, string);
+            assert_eq!(word.bg, theme.tint(color, WORD_TINT).unwrap());
+            assert!(word.modifier.contains(Modifier::BOLD));
+        }
+
+        let mut plain = diff.clone();
+        plain.tokens.clear();
+        let theme = Theme::default();
+        assert_eq!(render(&diff, &theme), render(&plain, &theme));
+    }
+
+    #[test]
+    fn ignores_tokens_off_a_char_boundary() {
+        let mut diff = view("@@ -0,0 +1 @@\n+修");
+        diff.tokens = vec![vec![], vec![(1..2, Token::Keyword), (0..99, Token::String)]];
+        let line = diff.lines[1].clone();
+        let spans = row(&diff, 1, &line, &Theme::parse("octo").unwrap());
+        assert_eq!(spans.last().unwrap().content, "修");
     }
 
     #[test]

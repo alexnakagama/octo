@@ -23,6 +23,8 @@ pub struct Config {
     pub mouse: bool,
     /// Draw the status line with Nerd Font arrows (default off).
     pub nerd_font: bool,
+    /// Color the code in diffs by syntax (default on).
+    pub diff_highlight: bool,
     /// Whether a state change makes the agent glow for a moment.
     pub animations: bool,
     /// How the sidebar orders agents (default grouped by state).
@@ -95,6 +97,7 @@ impl Default for Config {
             agent_hooks: None,
             mouse: true,
             nerd_font: false,
+            diff_highlight: true,
             animations: true,
             sidebar_order: SidebarOrder::default(),
             theme: Theme::default(),
@@ -122,6 +125,7 @@ struct RawConfig {
     agent_hooks: Option<bool>,
     mouse: Option<bool>,
     nerd_font: Option<bool>,
+    diff_highlight: Option<bool>,
     animations: Option<bool>,
     sidebar_order: Option<String>,
     theme: Option<String>,
@@ -336,6 +340,7 @@ fn parse(text: &str) -> Result<Config> {
         agent_hooks: raw.agent_hooks,
         mouse: raw.mouse.unwrap_or(true),
         nerd_font: raw.nerd_font.unwrap_or(false),
+        diff_highlight: raw.diff_highlight.unwrap_or(true),
         animations: raw.animations.unwrap_or(true),
         sidebar_order,
         theme,
@@ -460,6 +465,7 @@ mod tests {
         assert_eq!(config.agent_hooks, None);
         assert!(config.mouse);
         assert!(!config.nerd_font);
+        assert!(config.diff_highlight);
         assert!(config.animations);
         assert!(config.update_check);
         assert_eq!(config.icons, IconSet::default());
@@ -563,6 +569,7 @@ mod tests {
             agent_hooks = false
             mouse = false
             nerd_font = true
+            diff_highlight = false
             animations = false
             layout = "zoomed"
             max_tiles = 6
@@ -586,6 +593,7 @@ mod tests {
         assert_eq!(config.agent_hooks, Some(false));
         assert!(!config.mouse);
         assert!(config.nerd_font);
+        assert!(!config.diff_highlight);
         assert!(!config.animations);
         assert!(!config.update_check);
         let [claude, aider] = config.profiles.as_slice() else {

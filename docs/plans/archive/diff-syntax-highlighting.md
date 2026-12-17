@@ -1,3 +1,4 @@
+Status: done 2026-12-17
 # Syntax highlighting in the diff view
 **Goal:** color code tokens in diff rows, keeping the add/remove row and word tints as backgrounds. Client only; no protocol change.   **ADR:** amends `docs/decisions/0040-diff-design.md` (which lists "no syntax highlighting" and "no new dependency"); new ADR 0071.
 

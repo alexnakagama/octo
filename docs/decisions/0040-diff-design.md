@@ -1,6 +1,7 @@
 # ADR 0040: A designed diff view and the `octo` theme
 
-Status: Accepted
+Status: Accepted, amended by [ADR 0071](0071-diff-syntax-highlighting.md) (syntax
+highlighting, with a new dependency and config key)
 Date: 2026-12-12
 
 Builds on [ADR 0019](0019-themes.md) (themes), [ADR 0024](0024-review-comments.md)

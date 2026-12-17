@@ -17,6 +17,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 
 use crate::commands::Command;
+use crate::highlight::{self, Tokens};
 use crate::icons::IconSet;
 use crate::keys;
 use crate::mirror::PaneMirror;
@@ -345,6 +346,8 @@ pub struct DiffView {
     /// The rows of `lines` on show, in order: all but header noise and the
     /// insides of folded files.
     pub visible: Vec<usize>,
+    /// The syntax tokens of each row of `lines`; empty when highlighting is off.
+    pub tokens: Tokens,
 }
 
 impl DiffView {
@@ -354,6 +357,7 @@ impl DiffView {
             pane,
             viewed: vec![false; parsed.files.len()],
             visible: Vec::new(),
+            tokens: Tokens::new(),
             parsed,
             lines,
             offset: 0,
@@ -686,6 +690,8 @@ pub struct App {
     pub zoomed: bool,
     /// Show the changed files beside the diff.
     pub diff_files: bool,
+    /// Color the code in diffs by syntax.
+    pub diff_highlight: bool,
     pub frame: usize,
     /// Cards side by side in the overview, 0 for its list; the run loop sets
     /// it from the screen size.
@@ -776,6 +782,7 @@ impl App {
             sidebar_order: SidebarOrder::Created,
             zoomed: false,
             diff_files: true,
+            diff_highlight: true,
             frame: 0,
             overview_cols: 1,
             preview_size: (80, 20),
@@ -1396,6 +1403,9 @@ impl App {
         let at = shown.map(|d| (d.cursor, d.offset));
         let lines = text.lines().map(str::to_owned).collect();
         let mut diff = DiffView::new(pane, lines, truncated);
+        if self.diff_highlight {
+            diff.tokens = highlight::highlight(&diff.parsed, &diff.lines);
+        }
         let page = usize::from(self.focused_size().rows.max(1));
         // A mark is only good for the changes it was made on.
         if let Some(marks) = self.viewed.get_mut(&pane) {
@@ -7112,6 +7122,19 @@ mod tests {
             pane: PaneId(1),
             text: text.into(),
             truncated: false,
+        }
+    }
+
+    #[test]
+    fn diff_tokens_follow_the_highlight_flag() {
+        let patch = "diff --git a/a.rs b/a.rs\n@@ -0,0 +1 @@\n+let a = 1;";
+        for on in [true, false] {
+            let mut a = with_worktree();
+            a.diff_highlight = on;
+            a.on_server(diff_of(patch));
+            let tokens = &a.diff.as_ref().unwrap().tokens;
+            assert_eq!(tokens.iter().any(|row| !row.is_empty()), on);
+            assert_eq!(tokens.is_empty(), !on);
         }
     }
 

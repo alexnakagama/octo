@@ -3,6 +3,18 @@
 use ratatui::style::Color;
 
 use crate::app::PulseKind;
+use crate::highlight::Token;
+
+/// Foregrounds for the code tokens of a diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyntaxColors {
+    pub keyword: Color,
+    pub string: Color,
+    pub comment: Color,
+    pub number: Color,
+    pub kind: Color,
+    pub function: Color,
+}
 
 /// One color per role. `text` and `base` are `Reset` in the default theme, so
 /// it follows the terminal's own colors.
@@ -35,6 +47,8 @@ pub struct Theme {
     /// Exited with an error, and removed lines.
     pub error: Color,
     pub warn: Color,
+    /// `None` leaves code unhighlighted.
+    pub syntax: Option<SyntaxColors>,
 }
 
 impl Default for Theme {
@@ -58,6 +72,7 @@ impl Default for Theme {
             ok: Color::Green,
             error: Color::Red,
             warn: Color::Yellow,
+            syntax: None,
         }
     }
 }
@@ -127,6 +142,19 @@ impl Theme {
         }
     }
 
+    /// The foreground of a code token, or `None` if this theme has none.
+    pub fn syntax(&self, t: Token) -> Option<Color> {
+        let colors = self.syntax?;
+        Some(match t {
+            Token::Keyword => colors.keyword,
+            Token::String => colors.string,
+            Token::Comment => colors.comment,
+            Token::Number => colors.number,
+            Token::Type => colors.kind,
+            Token::Function => colors.function,
+        })
+    }
+
     /// The color a state change glows in.
     pub fn pulse_color(&self, kind: PulseKind) -> Color {
         match kind {
@@ -170,6 +198,14 @@ impl Theme {
             ok: rgb(0x7fd99a),
             error: rgb(0xf2557a),
             warn: rgb(0xffc857),
+            syntax: Some(SyntaxColors {
+                keyword: rgb(0xb89dff),
+                string: rgb(0x7fd99a),
+                comment: rgb(0xa3acca),
+                number: rgb(0xff8f70),
+                kind: rgb(0xffc857),
+                function: rgb(0x6cb6ff),
+            }),
         }
     }
 
@@ -193,6 +229,14 @@ impl Theme {
             ok: rgb(0xa6e3a1),
             error: rgb(0xf38ba8),
             warn: rgb(0xfab387),
+            syntax: Some(SyntaxColors {
+                keyword: rgb(0xd0aff8),
+                string: rgb(0xa6e3a1),
+                comment: rgb(0xb8bccc),
+                number: rgb(0xfab387),
+                kind: rgb(0xf9e2af),
+                function: rgb(0x98befb),
+            }),
         }
     }
 
@@ -216,6 +260,14 @@ impl Theme {
             ok: rgb(0x40a02b),
             error: rgb(0xd20f39),
             warn: rgb(0xfe640b),
+            syntax: Some(SyntaxColors {
+                keyword: rgb(0x692cb8),
+                string: rgb(0x255d19),
+                comment: rgb(0x4e5060),
+                number: rgb(0x8c3706),
+                kind: rgb(0x72480f),
+                function: rgb(0x164ab3),
+            }),
         }
     }
 
@@ -239,6 +291,14 @@ impl Theme {
             ok: rgb(0x9ece6a),
             error: rgb(0xf7768e),
             warn: rgb(0xff9e64),
+            syntax: Some(SyntaxColors {
+                keyword: rgb(0xc2a4f8),
+                string: rgb(0x9ece6a),
+                comment: rgb(0xacb1cc),
+                number: rgb(0xff9e64),
+                kind: rgb(0x2ac3de),
+                function: rgb(0x91b2f8),
+            }),
         }
     }
 
@@ -262,6 +322,14 @@ impl Theme {
             ok: rgb(0xb8bb26),
             error: rgb(0xfb4934),
             warn: rgb(0xfe8019),
+            syntax: Some(SyntaxColors {
+                keyword: rgb(0xfda49a),
+                string: rgb(0xbfc23c),
+                comment: rgb(0xc4baab),
+                number: rgb(0xe2aebc),
+                kind: rgb(0xfabd2f),
+                function: rgb(0xa9c1b8),
+            }),
         }
     }
 }
@@ -351,11 +419,26 @@ mod tests {
     fn text_is_readable_on_tints() {
         for (name, preset) in PRESETS.iter().filter(|(n, _)| *n != "default") {
             let theme = preset();
+            let tokens = [
+                Token::Keyword,
+                Token::String,
+                Token::Comment,
+                Token::Number,
+                Token::Type,
+                Token::Function,
+            ]
+            .map(|t| theme.syntax(t).expect(name));
+            for fg in tokens {
+                let ratio = contrast(fg, theme.base);
+                assert!(ratio >= 4.5, "{name}: {fg} is {ratio} on base");
+            }
             for color in [theme.ok, theme.error] {
                 for amount in [ROW_TINT, WORD_TINT] {
                     let tint = theme.tint(color, amount).expect(name);
-                    let ratio = contrast(theme.text, tint);
-                    assert!(ratio >= 4.5, "{name}: {ratio} at {amount}");
+                    for fg in std::iter::once(theme.text).chain(tokens) {
+                        let ratio = contrast(fg, tint);
+                        assert!(ratio >= 4.5, "{name}: {fg} is {ratio} at {amount}");
+                    }
                 }
             }
         }
@@ -366,6 +449,7 @@ mod tests {
         let theme = Theme::default();
         assert_eq!(theme.tint(theme.ok, ROW_TINT), None);
         assert_eq!(theme.tint(theme.error, WORD_TINT), None);
+        assert_eq!(theme.syntax, None);
     }
 
     #[test]

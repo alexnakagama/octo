@@ -460,6 +460,7 @@ async fn attach(
         prefix: config.prefix,
         mouse: config.mouse,
         nerd_font: config.nerd_font,
+        diff_highlight: config.diff_highlight,
         animations: config.animations,
         icons: config.icons,
         sidebar_order: config.sidebar_order,
