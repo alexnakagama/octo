@@ -51,6 +51,37 @@ pub fn compact(u: &TokenUsage, room: usize, theme: &Theme) -> Vec<Span<'static>>
     spans
 }
 
+/// A 5-cell bar of how full the context window is, then [`compact`], in at most
+/// `room` columns. Without a known window or room for the bar, [`compact`] alone.
+pub fn gauge(u: &TokenUsage, room: usize, theme: &Theme) -> Vec<Span<'static>> {
+    const CELLS: usize = 5;
+    let Some(window) = u.window.filter(|&w| w > 0) else {
+        return compact(u, room, theme);
+    };
+    let percent = u128::from(u.context) * 100 / u128::from(window);
+    if room < CELLS + 1 + width(&format!("{percent}%")) {
+        return compact(u, room, theme);
+    }
+    let cells = CELLS as u128;
+    let least = u128::from(u.context > 0);
+    let filled = (percent * cells).div_ceil(100).clamp(least, cells) as usize;
+    let color = match percent {
+        95.. => theme.error,
+        80.. => theme.warn,
+        _ => theme.ok,
+    };
+    let mut spans = Vec::new();
+    if filled > 0 {
+        spans.push(Span::raw("▰".repeat(filled)).fg(color));
+    }
+    if filled < CELLS {
+        spans.push(Span::raw("▱".repeat(CELLS - filled)).fg(theme.muted));
+    }
+    spans.push(Span::raw(" "));
+    spans.extend(compact(u, room - CELLS - 1, theme));
+    spans
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +136,48 @@ mod tests {
         assert_eq!(color(79), Some(theme.muted));
         assert_eq!(color(80), Some(theme.warn));
         assert_eq!(color(94), Some(theme.warn));
+        assert_eq!(color(95), Some(theme.error));
+    }
+
+    fn gauge_text(u: &TokenUsage, room: usize) -> String {
+        gauge(u, room, &Theme::default())
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn gauge_drops_the_tokens_then_the_bar() {
+        let u = usage(124_000, Some(200_000));
+        assert_eq!(gauge_text(&u, 40), "▰▰▰▰▱ 62% · 120k");
+        assert_eq!(gauge_text(&u, 16), "▰▰▰▰▱ 62% · 120k");
+        assert_eq!(gauge_text(&u, 15), "▰▰▰▰▱ 62%");
+        assert_eq!(gauge_text(&u, 9), "▰▰▰▰▱ 62%");
+        assert_eq!(gauge_text(&u, 8), "62%");
+        assert_eq!(gauge_text(&u, 2), "");
+    }
+
+    #[test]
+    fn gauge_fills_by_rounding_up() {
+        let bar = |context| gauge_text(&usage(context, Some(1000)), 10);
+        assert!(bar(0).starts_with("▱▱▱▱▱ "));
+        assert!(bar(1).starts_with("▰▱▱▱▱ "));
+        assert!(bar(200).starts_with("▰▱▱▱▱ "));
+        assert!(bar(210).starts_with("▰▰▱▱▱ "));
+        assert!(bar(1500).starts_with("▰▰▰▰▰ "));
+    }
+
+    #[test]
+    fn gauge_without_a_window_shows_tokens_only() {
+        assert_eq!(gauge_text(&usage(124_000, None), 40), "120k");
+    }
+
+    #[test]
+    fn gauge_colors_a_filling_context() {
+        let theme = Theme::default();
+        let color = |context| gauge(&usage(context, Some(100)), 40, &theme)[0].style.fg;
+        assert_eq!(color(79), Some(theme.ok));
+        assert_eq!(color(80), Some(theme.warn));
         assert_eq!(color(95), Some(theme.error));
     }
 }

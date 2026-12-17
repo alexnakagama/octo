@@ -2,6 +2,8 @@
 
 use ratatui::style::Color;
 
+use crate::app::PulseKind;
+
 /// One color per role. `text` and `base` are `Reset` in the default theme, so
 /// it follows the terminal's own colors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +124,15 @@ impl Theme {
                 Some(lerp((br, bg, bb), (r, g, b), amount))
             }
             _ => None,
+        }
+    }
+
+    /// The color a state change glows in.
+    pub fn pulse_color(&self, kind: PulseKind) -> Color {
+        match kind {
+            PulseKind::Waiting => self.waiting,
+            PulseKind::Done => self.ok,
+            PulseKind::Failed => self.error,
         }
     }
 

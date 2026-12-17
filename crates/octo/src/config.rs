@@ -23,6 +23,8 @@ pub struct Config {
     pub mouse: bool,
     /// Draw the status line with Nerd Font arrows (default off).
     pub nerd_font: bool,
+    /// Whether a state change makes the agent glow for a moment.
+    pub animations: bool,
     /// How the sidebar orders agents (default grouped by state).
     pub sidebar_order: SidebarOrder,
     /// Colors of the UI chrome.
@@ -93,6 +95,7 @@ impl Default for Config {
             agent_hooks: None,
             mouse: true,
             nerd_font: false,
+            animations: true,
             sidebar_order: SidebarOrder::default(),
             theme: Theme::default(),
             icons: IconSet::default(),
@@ -119,6 +122,7 @@ struct RawConfig {
     agent_hooks: Option<bool>,
     mouse: Option<bool>,
     nerd_font: Option<bool>,
+    animations: Option<bool>,
     sidebar_order: Option<String>,
     theme: Option<String>,
     overlap_ignore: Option<Vec<String>>,
@@ -332,6 +336,7 @@ fn parse(text: &str) -> Result<Config> {
         agent_hooks: raw.agent_hooks,
         mouse: raw.mouse.unwrap_or(true),
         nerd_font: raw.nerd_font.unwrap_or(false),
+        animations: raw.animations.unwrap_or(true),
         sidebar_order,
         theme,
         icons,
@@ -455,6 +460,7 @@ mod tests {
         assert_eq!(config.agent_hooks, None);
         assert!(config.mouse);
         assert!(!config.nerd_font);
+        assert!(config.animations);
         assert!(config.update_check);
         assert_eq!(config.icons, IconSet::default());
         assert_eq!(config.icons.style, IconStyle::Unicode);
@@ -557,6 +563,7 @@ mod tests {
             agent_hooks = false
             mouse = false
             nerd_font = true
+            animations = false
             layout = "zoomed"
             max_tiles = 6
             update_check = false
@@ -579,6 +586,7 @@ mod tests {
         assert_eq!(config.agent_hooks, Some(false));
         assert!(!config.mouse);
         assert!(config.nerd_font);
+        assert!(!config.animations);
         assert!(!config.update_check);
         let [claude, aider] = config.profiles.as_slice() else {
             panic!("{:?}", config.profiles);

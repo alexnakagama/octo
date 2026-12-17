@@ -356,6 +356,30 @@ fn sidebar_glyph(app: &App, info: &PaneInfo) -> (&'static str, Color) {
     state_glyph(state, app.frame, &app.theme())
 }
 
+/// How a pane that just changed state is lit: a fading background, or, in a
+/// theme whose colors can't be blended, a blink for its glyph.
+fn pulse_style(app: &App, entry: &PaneEntry) -> Style {
+    let (Some((kind, amount)), Some(pulse)) = (entry.pulse_amount(app.frame), entry.pulse) else {
+        return Style::default();
+    };
+    let theme = app.theme();
+    match theme.tint(theme.pulse_color(kind), amount) {
+        Some(bg) => Style::default().bg(bg),
+        None if (app.frame.wrapping_sub(pulse.start) / 3).is_multiple_of(2) => {
+            Style::default().add_modifier(Modifier::REVERSED)
+        }
+        None => Style::default(),
+    }
+}
+
+/// The part of [`pulse_style`] that goes on the state glyph alone.
+fn glyph_pulse(app: &App, entry: &PaneEntry) -> Style {
+    Style {
+        bg: None,
+        ..pulse_style(app, entry)
+    }
+}
+
 /// The icon of the pane's agent profile and the space after it.
 fn profile_icon(app: &App, info: &PaneInfo) -> Option<Span<'static>> {
     let (glyph, color) = app.icons.for_profile(&info.profile, &app.theme())?;
@@ -859,15 +883,15 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
             }
             SidebarOrder::Attention => grouped_entry(app, &app.panes[i], total, rect.height, tree),
         };
-        let mut para = Paragraph::new(lines);
+        let mut style = Style::default();
         if focused == Some(id) {
-            para = para.style(
-                Style::default()
-                    .bg(theme.selection)
-                    .add_modifier(Modifier::BOLD),
-            );
+            style = style.bg(theme.selection).add_modifier(Modifier::BOLD);
         }
-        f.render_widget(para, rect);
+        if matches!(row, SidebarRow::Pane(_)) {
+            // Only the background: a blink stays on the glyph.
+            style.bg = pulse_style(app, &app.panes[i]).bg.or(style.bg);
+        }
+        f.render_widget(Paragraph::new(lines).style(style), rect);
     }
 }
 
@@ -905,7 +929,8 @@ fn draw_rail(f: &mut Frame, app: &App, area: Rect) {
                 };
                 let (mark, _) = sidebar_marks(app, id);
                 let (glyph, color) = sidebar_glyph(app, &p.info);
-                Line::from(vec![mark, Span::styled(glyph, color)])
+                let style = Style::default().fg(color).patch(pulse_style(app, p));
+                Line::from(vec![mark, Span::styled(glyph, style)])
             }
         };
         let mut para = Paragraph::new(line);
@@ -1298,6 +1323,7 @@ fn sidebar_entry(
     let p = &app.panes[i];
     let muted = app.theme().muted;
     let (glyph, color) = sidebar_glyph(app, &p.info);
+    let glyph_style = Style::default().fg(color).patch(glyph_pulse(app, p));
     let (mark, bar) = sidebar_marks(app, p.info.id);
     let second = || sidebar_line2(app, &p.info, bar.clone(), 4, total);
     let icon = profile_icon(app, &p.info);
@@ -1309,7 +1335,7 @@ fn sidebar_entry(
         let mut spans = vec![
             mark,
             Span::raw(number).fg(muted),
-            Span::styled(format!("{glyph} "), Style::default().fg(color)),
+            Span::styled(format!("{glyph} "), glyph_style),
         ];
         spans.extend(icon);
         spans.push(rename_field(app, room));
@@ -1326,7 +1352,7 @@ fn sidebar_entry(
     let mut spans = vec![
         mark,
         Span::raw(format!("{n} ")).fg(muted),
-        Span::styled(format!("{glyph} "), Style::default().fg(color)),
+        Span::styled(format!("{glyph} "), glyph_style),
     ];
     spans.extend(icon);
     spans.push(Span::raw(name));
@@ -1351,7 +1377,8 @@ fn grouped_entry(
     let theme = app.theme();
     let (glyph, color) = sidebar_glyph(app, &p.info);
     let (mark, bar) = sidebar_marks(app, p.info.id);
-    let glyph = Span::styled(format!("{glyph} "), Style::default().fg(color));
+    let style = Style::default().fg(color).patch(glyph_pulse(app, p));
+    let glyph = Span::styled(format!("{glyph} "), style);
     let icon = profile_icon(app, &p.info);
     let icon_width = icon.as_ref().map_or(0, Span::width);
     let first = if app.mode == Mode::Prompt(PromptFor::RenamePane(p.info.id)) {
@@ -1428,7 +1455,7 @@ fn sidebar_line2(
     let usage = info
         .usage
         .as_ref()
-        .map_or_else(Vec::new, |u| usage::compact(u, room, &theme));
+        .map_or_else(Vec::new, |u| usage::gauge(u, room, &theme));
     let used: usize = usage.iter().map(Span::width).sum();
     let gap = usize::from(used > 0);
     let status = truncate(sidebar_status(info), room.saturating_sub(used + gap));
@@ -1542,7 +1569,10 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
     };
     let mut spans = vec![
         bar,
-        Span::styled(format!("{glyph} "), Style::default().fg(color)),
+        Span::styled(
+            format!("{glyph} "),
+            Style::default().fg(color).patch(glyph_pulse(app, entry)),
+        ),
     ];
     spans.extend(profile_icon(app, &entry.info));
     spans.extend([
@@ -1613,11 +1643,12 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
             ));
         }
     }
-    let header_bg = if focused {
+    let surface = if focused {
         theme.surface_focused
     } else {
         theme.surface
     };
+    let header_bg = pulse_style(app, entry).bg.unwrap_or(surface);
     f.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().fg(theme.text).bg(header_bg)),
         header,
@@ -2905,15 +2936,21 @@ fn draw_card(f: &mut Frame, app: &App, entry: &PaneEntry, selected: bool, area: 
     let theme = app.theme();
     let info = &entry.info;
     let (glyph, color) = state_glyph(info.state, app.frame, &theme);
+    let pulse = entry
+        .pulse_amount(app.frame)
+        .filter(|_| !selected)
+        .map(|(kind, _)| theme.pulse_color(kind));
     let border = if selected {
         theme.accent
+    } else if let Some(color) = pulse {
+        color
     } else if info.state == AgentState::Waiting {
         theme.waiting
     } else {
         theme.border
     };
     let mut block = Block::bordered()
-        .border_type(if selected {
+        .border_type(if selected || pulse.is_some() {
             BorderType::Thick
         } else {
             BorderType::Plain
@@ -2953,6 +2990,19 @@ fn draw_card(f: &mut Frame, app: &App, entry: &PaneEntry, selected: bool, area: 
         let number = Span::raw(format!(" {pr}{gap}")).fg(pr_color(info, &theme));
         if stats.width() + number.width() <= room {
             stats.spans.insert(0, number);
+        }
+    }
+    // The changes and the PR win over the gauge.
+    if let Some(u) = &info.usage {
+        let empty = stats.spans.is_empty();
+        let pad = 1 + usize::from(empty);
+        let gauge = usage::gauge(u, room.saturating_sub(stats.width() + pad), &theme);
+        if !gauge.is_empty() {
+            if empty {
+                stats.push_span(Span::raw(" "));
+            }
+            stats.spans.extend(gauge);
+            stats.push_span(Span::raw(" "));
         }
     }
     if !stats.spans.is_empty() && stats.width() <= room {
@@ -4321,6 +4371,10 @@ mod tests {
         let mut info = app.panes[1].info.clone();
         info.state = AgentState::Waiting;
         app.on_server(ServerMsg::PaneUpdated(info));
+        // The settled borders, once the state change stops glowing.
+        for _ in 0..crate::app::PULSE_FRAMES {
+            app.tick();
+        }
         // Order: the waiting agent-2, then agent-1 and agent-3.
         let buf = overview(&mut app, 1, 80, 20);
         let theme = app.theme();
@@ -4438,6 +4492,43 @@ mod tests {
             .position(|r| r.contains("▰▰▰▱▱ 3/5 · Writing tests"))
             .expect("progress line on the card");
         assert!(rows[at + 1].contains("Edit src/main.rs"), "{text}");
+    }
+
+    #[test]
+    fn cards_show_the_context_gauge() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        app.panes[0].info.usage = Some(octo_protocol::TokenUsage {
+            context: 124_000,
+            window: Some(200_000),
+            input: 100_000,
+            output: 20_000,
+        });
+        let buf = overview(&mut app, 0, 100, 10);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("+1 −3 ▰▰▰▰▱ 62% · 120k "), "{text}");
+
+        app.panes[0].info.changes = None;
+        let buf = overview(&mut app, 0, 100, 10);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains(" ▰▰▰▰▱ 62% · 120k "), "{text}");
+    }
+
+    #[test]
+    fn card_gauge_drops_before_changes() {
+        let mut app = worktree_app(AgentState::Working, 12);
+        app.panes[0].info.usage = Some(octo_protocol::TokenUsage {
+            context: 124_000,
+            window: Some(200_000),
+            input: 100_000,
+            output: 20_000,
+        });
+        let mut term = Terminal::new(TestBackend::new(13, 5)).unwrap();
+        term.draw(|f| draw_card(f, &app, &app.panes[0], false, f.area()))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("+12 −3"), "{text}");
+        assert!(!text.contains('%') && !text.contains('▰'), "{text}");
     }
 
     #[test]
@@ -5583,12 +5674,100 @@ mod tests {
             input: 100_000,
             output: 20_000,
         });
-        assert_eq!(text(&app, 33), "▌  Edit a.rs           62% · 120k");
-        assert_eq!(text(&app, 22), "▌  Edit a.… 62% · 120k");
+        assert_eq!(text(&app, 33), "▌  Edit a.rs     ▰▰▰▰▱ 62% · 120k");
+        assert_eq!(text(&app, 22), "▌  E… ▰▰▰▰▱ 62% · 120k");
         set_todos(&mut app, 3, 5);
-        assert_eq!(text(&app, 30), "▌  ▰▱▱ 3/5 Edit a.… 62% · 120k");
+        assert_eq!(text(&app, 30), "▌  ▰▱▱ 3/5 E… ▰▰▰▰▱ 62% · 120k");
         assert_eq!(text(&app, 17), "▌  ▰▱▱ 3/5 E… 62%");
         assert_eq!(text(&app, 12), "▌  ▰▱▱ 3/5 …");
+    }
+
+    fn pulsing(theme: Theme) -> App {
+        let mut app = worktree_app(AgentState::Working, 1);
+        app.saved_theme = theme;
+        let mut info = app.panes[0].info.clone();
+        info.state = AgentState::Waiting;
+        app.on_server(ServerMsg::PaneUpdated(info));
+        app
+    }
+
+    #[test]
+    fn sidebar_row_glows_when_an_agent_starts_waiting() {
+        let theme = Theme::parse("octo").unwrap();
+        let glow = theme.tint(theme.waiting, 0.35).unwrap();
+        let mut app = pulsing(theme);
+        for order in [SidebarOrder::Created, SidebarOrder::Attention] {
+            app.sidebar_order = order;
+            let buf = buffer(&app);
+            let lit = buf.content().iter().filter(|c| c.bg == glow).count();
+            assert!(lit > 20, "{order:?}: {lit}");
+        }
+        for _ in 0..crate::app::PULSE_FRAMES {
+            app.tick();
+        }
+        assert!(buffer(&app).content().iter().all(|c| c.bg != glow));
+    }
+
+    #[test]
+    fn pulse_blinks_the_glyph_in_the_default_theme() {
+        let mut app = pulsing(Theme::default());
+        let (glyph, _) = state_glyph(AgentState::Waiting, 0, &Theme::default());
+        let blinks = |app: &App| {
+            let buf = buffer(app);
+            buf.content()
+                .iter()
+                .any(|c| c.symbol() == glyph && c.modifier.contains(Modifier::REVERSED))
+        };
+        assert!(blinks(&app));
+        for _ in 0..3 {
+            app.tick();
+        }
+        assert!(!blinks(&app));
+    }
+
+    #[test]
+    fn card_border_pulses() {
+        let mut app = many(2);
+        let mut info = app.panes[1].info.clone();
+        info.state = AgentState::Exited { code: Some(1) };
+        app.on_server(ServerMsg::PaneUpdated(info));
+        let error = app.theme().error;
+        let corner = |buf: &Buffer| {
+            buf.content()
+                .iter()
+                .any(|c| c.symbol() == "┏" && c.fg == error)
+        };
+        assert!(corner(&overview(&mut app, 0, 100, 10)));
+        for _ in 0..crate::app::PULSE_FRAMES {
+            app.tick();
+        }
+        assert!(!corner(&overview(&mut app, 0, 100, 10)));
+    }
+
+    #[test]
+    fn pane_header_pulses() {
+        let theme = Theme::parse("octo").unwrap();
+        let glow = theme.tint(theme.waiting, 0.35).unwrap();
+        let buf = buffer(&pulsing(theme));
+        // Past the sidebar, so only the header can be lit.
+        let lit = (50..110).filter(|x| (0..24).any(|y| buf[(*x, y)].bg == glow));
+        assert_eq!(lit.count(), 60);
+    }
+
+    #[test]
+    fn sidebar_shows_a_context_gauge() {
+        let mut app = worktree_app(AgentState::Working, 1);
+        app.panes[0].info.usage = Some(octo_protocol::TokenUsage {
+            context: 124_000,
+            window: Some(200_000),
+            input: 100_000,
+            output: 20_000,
+        });
+        for order in [SidebarOrder::Created, SidebarOrder::Attention] {
+            app.sidebar_order = order;
+            let screen = render(&app);
+            assert!(screen.contains("▰▰▰▰▱ 62%"), "{screen}");
+        }
     }
 
     #[test]

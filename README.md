@@ -51,6 +51,9 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 - One line on what it is doing, such as `Edit src/pane.rs` or a permission prompt.
 - How far an agent is through its todo list, such as `2/5` (Claude Code), in the
   sidebar and the overview.
+- How full an agent's context window is, as a bar such as `▰▰▰▰▱ 62%` (Claude Code
+  and Codex), in the sidebar and the overview.
+- A brief glow when an agent starts waiting, finishes or fails.
 - An **attention queue**: one key jumps to whoever has waited longest.
 - An **overview** with a card per agent. Reply or answer a permission prompt from there.
 - Desktop notifications, also while you are detached.
@@ -238,6 +241,7 @@ theme = "tokyo-night"         # default, octo, catppuccin-mocha,
 sidebar_order = "attention"   # or "created"
 mouse = true
 nerd_font = false             # powerline status line; needs a Nerd Font
+animations = true             # glow when an agent changes state
 update_check = true           # look for a newer release once an hour
 icons = "unicode"             # agent icons next to names, or "off"
 agent_hooks = true            # inject Claude Code hooks

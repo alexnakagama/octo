@@ -72,6 +72,8 @@ pub struct TuiOptions {
     pub mouse: bool,
     /// Draw the status line with Nerd Font arrows.
     pub nerd_font: bool,
+    /// Whether a state change makes the agent glow for a moment.
+    pub animations: bool,
     /// How the sidebar orders the agents at startup.
     pub sidebar_order: SidebarOrder,
     /// Colors of the UI chrome.
@@ -149,6 +151,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
     app.sidebar_order = opts.sidebar_order;
     app.saved_theme = opts.theme;
     app.nerd_font = opts.nerd_font;
+    app.animations = opts.animations;
     app.icons = opts.icons;
     let mut tick = tokio::time::interval(TICK);
     let exit = 'main: loop {

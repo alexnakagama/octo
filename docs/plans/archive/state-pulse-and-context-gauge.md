@@ -1,3 +1,4 @@
+Status: done 2026-12-17
 # State-change pulse and context gauge
 **Goal:** (1) When an agent starts waiting, finishes or fails, its sidebar row, rail glyph,
 card border and pane header briefly glow in the state's color, then fade. (2) Context-window

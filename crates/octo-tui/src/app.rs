@@ -544,8 +544,45 @@ impl SidebarGroup {
     }
 }
 
+/// How long a state change glows, in ticks of [`App::frame`].
+pub const PULSE_FRAMES: usize = 12;
+
+/// What a state change is announced as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PulseKind {
+    Waiting,
+    Done,
+    Failed,
+}
+
+/// A state change that is still glowing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pulse {
+    pub kind: PulseKind,
+    /// The frame it started on.
+    pub start: usize,
+}
+
+fn pulse_for(old: AgentState, new: AgentState) -> Option<PulseKind> {
+    if old == new {
+        return None;
+    }
+    match new {
+        AgentState::Waiting => Some(PulseKind::Waiting),
+        AgentState::Idle if matches!(old, AgentState::Working | AgentState::Starting) => {
+            Some(PulseKind::Done)
+        }
+        AgentState::Exited {
+            code: None | Some(0),
+        } => Some(PulseKind::Done),
+        AgentState::Exited { .. } => Some(PulseKind::Failed),
+        _ => None,
+    }
+}
+
 pub struct PaneEntry {
     pub info: PaneInfo,
+    pub pulse: Option<Pulse>,
     pub mirror: PaneMirror,
     /// The group the sidebar shows the pane in; it may lag behind `info`.
     pub group: SidebarGroup,
@@ -556,8 +593,19 @@ impl PaneEntry {
         PaneEntry {
             group: SidebarGroup::of(&info),
             info,
+            pulse: None,
             mirror: PaneMirror::new(size),
         }
+    }
+
+    /// The pulse at `frame` and how strong it still is, fading from 0.35.
+    pub fn pulse_amount(&self, frame: usize) -> Option<(PulseKind, f32)> {
+        let pulse = self.pulse?;
+        let elapsed = frame.wrapping_sub(pulse.start);
+        (elapsed < PULSE_FRAMES).then(|| {
+            let left = 1.0 - elapsed as f32 / PULSE_FRAMES as f32;
+            (pulse.kind, 0.35 * left)
+        })
     }
 
     /// Moves the pane to the group of its state: at once if it needs the user,
@@ -681,6 +729,8 @@ pub struct App {
     pub mouse: bool,
     /// The terminal has a Nerd Font, so the status line can use its arrows.
     pub nerd_font: bool,
+    /// Whether a state change makes the agent glow for a moment.
+    pub animations: bool,
     pub icons: IconSet,
     /// The colors in use, not counting a preview; draw with [`App::theme`].
     pub saved_theme: Theme,
@@ -749,6 +799,7 @@ impl App {
             search: None,
             mouse,
             nerd_font: false,
+            animations: true,
             icons: IconSet::default(),
             saved_theme: Theme::default(),
         };
@@ -1118,9 +1169,13 @@ impl App {
     /// or its pull request got into trouble.
     fn update(&mut self, info: PaneInfo) {
         let id = info.id;
+        let (frame, animations) = (self.frame, self.animations);
         let Some(e) = self.entry_mut(id) else {
             return;
         };
+        if animations && let Some(kind) = pulse_for(e.info.state, info.state) {
+            e.pulse = Some(Pulse { kind, start: frame });
+        }
         let started_waiting = !e.info.state.needs_attention() && info.state.needs_attention();
         let before = e.info.pr_status;
         let trouble = info
@@ -5423,6 +5478,67 @@ mod tests {
     fn update(a: &mut App, id: u32, state: AgentState) -> Vec<Action> {
         a.on_server(ServerMsg::PaneUpdated(info(id, state)));
         a.take_actions()
+    }
+
+    fn pulse(a: &App, id: u32) -> Option<PulseKind> {
+        let entry = a.panes.iter().find(|p| p.info.id == PaneId(id)).unwrap();
+        entry.pulse_amount(a.frame).map(|(kind, _)| kind)
+    }
+
+    #[test]
+    fn waiting_pulses() {
+        let mut a = app(vec![info(1, AgentState::Working)]);
+        update(&mut a, 1, AgentState::Waiting);
+        assert_eq!(pulse(&a, 1), Some(PulseKind::Waiting));
+    }
+
+    #[test]
+    fn idle_from_working_pulses_ok() {
+        let mut a = app(vec![info(1, AgentState::Working)]);
+        update(&mut a, 1, AgentState::Idle);
+        assert_eq!(pulse(&a, 1), Some(PulseKind::Done));
+
+        let mut a = app(vec![info(1, AgentState::Waiting)]);
+        update(&mut a, 1, AgentState::Idle);
+        assert_eq!(pulse(&a, 1), None);
+    }
+
+    #[test]
+    fn exit_code_1_pulses_error() {
+        let mut a = app(vec![info(1, AgentState::Working)]);
+        update(&mut a, 1, AgentState::Exited { code: Some(1) });
+        assert_eq!(pulse(&a, 1), Some(PulseKind::Failed));
+    }
+
+    #[test]
+    fn upsert_doesnt_pulse() {
+        let mut a = app(vec![info(1, AgentState::Working)]);
+        a.on_server(ServerMsg::PaneAdded(info(2, AgentState::Waiting)));
+        a.on_server(ServerMsg::Panes(vec![
+            info(1, AgentState::Waiting),
+            info(2, AgentState::Waiting),
+        ]));
+        assert!(a.panes.iter().all(|p| p.pulse.is_none()));
+    }
+
+    #[test]
+    fn animations_off_doesnt_pulse() {
+        let mut a = app(vec![info(1, AgentState::Working)]);
+        a.animations = false;
+        update(&mut a, 1, AgentState::Waiting);
+        assert_eq!(pulse(&a, 1), None);
+    }
+
+    #[test]
+    fn the_pulse_expires_after_12_ticks() {
+        let mut a = app(vec![info(1, AgentState::Working)]);
+        update(&mut a, 1, AgentState::Waiting);
+        for _ in 1..PULSE_FRAMES {
+            a.tick();
+            assert_eq!(pulse(&a, 1), Some(PulseKind::Waiting));
+        }
+        a.tick();
+        assert_eq!(pulse(&a, 1), None);
     }
 
     #[test]
