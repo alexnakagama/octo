@@ -1,3 +1,5 @@
+Status: done 2026-12-17
+
 # Exit summary card
 **Goal:** When an agent exits, its pane dims the last screen and shows a centered card with the exit status and how long it ran, instead of a dead terminal.
 **ADR:** new `0075-exit-summary-card.md`; builds on [0003](../../decisions/0003-agent-state.md), [0023](../../decisions/0023-welcome-and-dialogs.md)

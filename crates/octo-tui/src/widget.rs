@@ -23,6 +23,7 @@ pub struct TermView<'a> {
     selection: Option<&'a Selection>,
     rows: Option<&'a [u16]>,
     matches: Option<Matches<'a>>,
+    dim: bool,
 }
 
 impl<'a> TermView<'a> {
@@ -32,6 +33,7 @@ impl<'a> TermView<'a> {
             selection: None,
             rows: None,
             matches: None,
+            dim: false,
         }
     }
 
@@ -46,6 +48,11 @@ impl<'a> TermView<'a> {
     /// Highlights what matches in the rows drawn.
     pub fn matches(self, matches: Option<Matches<'a>>) -> Self {
         TermView { matches, ..self }
+    }
+
+    /// Adds `Modifier::DIM` to every cell drawn.
+    pub fn dim(self, on: bool) -> Self {
+        TermView { dim: on, ..self }
     }
 
     /// Draws these screen rows, top down, instead of the screen from its top.
@@ -119,6 +126,9 @@ impl Widget for TermView<'_> {
                     out.set_symbol(cell.contents());
                 }
                 out.set_style(style(cell));
+                if self.dim {
+                    out.modifier.insert(Modifier::DIM);
+                }
                 if let Some(m) = &self.matches
                     && let Some(span) = found.iter().find(|span| span.contains(&col))
                 {
@@ -208,6 +218,29 @@ mod tests {
         assert!(buf[(2, 3)].modifier.contains(Modifier::REVERSED));
         assert!(!buf[(3, 3)].modifier.contains(Modifier::REVERSED));
         assert!(!buf[(4, 3)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn dim_marks_every_cell_and_keeps_selection() {
+        let rows = NonZeroU16::new(1).unwrap();
+        let cols = NonZeroU16::new(4).unwrap();
+        let mut p = vt100::Parser::new(rows, cols, 0);
+        p.process(b"ab");
+        let area = Rect::new(0, 0, 4, 1);
+        let mut sel = Selection::new(PaneId(1), p.screen().clone(), (0, 0), 0, 0);
+        sel.drag_to(1, 0);
+        let mut buf = Buffer::empty(area);
+        TermView::new(sel.screen())
+            .selection(Some(&sel))
+            .dim(true)
+            .render(area, &mut buf);
+        assert!(buf[(0, 0)].modifier.contains(Modifier::DIM));
+        assert!(buf[(0, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(3, 0)].modifier.contains(Modifier::DIM));
+
+        let mut plain = Buffer::empty(area);
+        TermView::new(p.screen()).render(area, &mut plain);
+        assert!(!plain[(0, 0)].modifier.contains(Modifier::DIM));
     }
 
     #[test]

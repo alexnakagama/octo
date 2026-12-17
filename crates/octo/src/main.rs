@@ -869,6 +869,7 @@ mod tests {
             pr_status: None,
             restored: false,
             state_since: 0,
+            spawned_at: 0,
             activity: None,
             todos: None,
             subagents: Vec::new(),

@@ -735,6 +735,7 @@ impl Engine {
             &command,
             config.agent_hooks.is_some(),
         );
+        let spawned_at = octo_protocol::now_ms();
         let info = PaneInfo {
             id,
             workspace,
@@ -751,7 +752,8 @@ impl Engine {
             pr: restoring.and_then(|saved| saved.pr.clone()),
             pr_status: None,
             restored: restoring.is_some(),
-            state_since: octo_protocol::now_ms(),
+            state_since: spawned_at,
+            spawned_at,
             activity: None,
             todos: None,
             subagents: Vec::new(),
@@ -2470,6 +2472,21 @@ mod tests {
             Err(CoreError::EmptyName)
         ));
         assert_eq!(engine.panes()[0].name, before);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn spawned_at_is_set_at_spawn_and_survives_state_changes() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        let info = engine.panes()[0].clone();
+        assert!(info.spawned_at > 0);
+        assert_eq!(info.spawned_at, info.state_since);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        engine.hook(id, HookEvent::Waiting, None, None).unwrap();
+        let after = &engine.panes()[0];
+        assert!(after.state_since > info.state_since);
+        assert_eq!(after.spawned_at, info.spawned_at);
         engine.shutdown();
     }
 

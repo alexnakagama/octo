@@ -394,6 +394,8 @@ pub struct PaneInfo {
     pub restored: bool,
     /// When `state` last changed, in Unix epoch milliseconds (see [`now_ms`](crate::now_ms)).
     pub state_since: u64,
+    /// When the pane was spawned, Unix epoch ms; 0 if unknown.
+    pub spawned_at: u64,
     /// What the agent is doing right now, as last reported by its hooks.
     pub activity: Option<Activity>,
     /// Summary of the agent's todo list; `None` when it has none.
@@ -838,6 +840,7 @@ mod tests {
             pr_status: None,
             restored: false,
             state_since: 0,
+            spawned_at: 0,
             activity: None,
             todos: None,
             subagents: Vec::new(),

@@ -3897,6 +3897,7 @@ mod tests {
             pr_status: None,
             restored: false,
             state_since: 0,
+            spawned_at: 0,
             activity: None,
             todos: None,
             subagents: Vec::new(),
@@ -4922,6 +4923,7 @@ mod tests {
     fn in_state(id: u32, state: AgentState, state_since: u64) -> PaneInfo {
         PaneInfo {
             state_since,
+            spawned_at: 0,
             ..info(id, state)
         }
     }

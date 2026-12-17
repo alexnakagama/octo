@@ -509,6 +509,44 @@ fn state_age(info: &PaneInfo) -> String {
     }
 }
 
+/// The lines of the card shown over an exited pane: how it ended, how long it
+/// ran, and the key to close it. `ran` is left out when the spawn time is unknown.
+fn exit_card_lines(
+    info: &PaneInfo,
+    now_ms: u64,
+    prefix: &str,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let code = match info.state {
+        AgentState::Exited { code } => code,
+        _ => return Vec::new(),
+    };
+    let head = match code {
+        Some(0) => Line::from("✔ finished").style(Style::default().fg(theme.ok).bold()),
+        Some(n) => {
+            Line::from(format!("✘ exit code {n}")).style(Style::default().fg(theme.error).bold())
+        }
+        None => Line::from("✘ killed by signal").style(Style::default().fg(theme.error).bold()),
+    };
+    let mut times = Vec::new();
+    if info.spawned_at != 0 && info.state_since >= info.spawned_at {
+        let ran = (info.state_since - info.spawned_at) / 1000;
+        times.push(format!("ran {}", age_label(1, 1 + ran * 1000)));
+    }
+    if info.state_since != 0 {
+        times.push(format!(
+            "exited {} ago",
+            age_label(info.state_since, now_ms)
+        ));
+    }
+    let mut lines = vec![head];
+    if !times.is_empty() {
+        lines.push(Line::from(times.join(" · ")).style(Style::default().fg(theme.text)));
+    }
+    lines.push(Line::from(format!("{prefix} x close")).style(Style::default().fg(theme.muted)));
+    lines
+}
+
 pub fn draw(f: &mut Frame, app: &App) {
     let areas = layout(f.area(), app.wide_sidebar, app.show_bar());
     if let Some(bar) = areas.bar {
@@ -1661,6 +1699,9 @@ fn draw_welcome(f: &mut Frame, app: &App, main: Rect) {
     }
 }
 
+/// The smallest tile that still shows the exit card.
+const EXIT_CARD_MIN: (u16, u16) = (24, 5);
+
 fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
     let Some(entry) = app.panes.iter().find(|p| p.info.id == id) else {
         return;
@@ -1807,8 +1848,37 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
             current_style: Style::default().bg(theme.accent).fg(theme.on_accent),
         })
     });
-    let term_view = TermView::new(screen).selection(selection).matches(matches);
+    // An exited pane keeps its last screen, dimmed, under a card with how it
+    // ended. The card gets out of the way when the output is being read.
+    let card = entry.info.state.is_exited()
+        && selection.is_none()
+        && !(focused && app.search.is_some())
+        && entry.mirror.scroll_offset() == 0
+        && term.width >= EXIT_CARD_MIN.0
+        && term.height >= EXIT_CARD_MIN.1;
+    let term_view = TermView::new(screen)
+        .selection(selection)
+        .matches(matches)
+        .dim(card);
     f.render_widget(term_view, term);
+    if card {
+        let prefix = app.prefix.to_string();
+        let lines = exit_card_lines(&entry.info, octo_protocol::now_ms(), &prefix, theme);
+        let inner_w = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 2;
+        let w = (inner_w + 2).clamp(EXIT_CARD_MIN.0, term.width);
+        let h = (lines.len() as u16 + 2).min(term.height);
+        let area = Rect::new(
+            term.x + (term.width - w) / 2,
+            term.y + (term.height - h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, area);
+        let block = overlay_block(theme);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        f.render_widget(Paragraph::new(lines).centered(), inner);
+    }
     if focused
         && selection.is_none()
         && app.mode == Mode::Normal
@@ -3600,6 +3670,7 @@ mod tests {
                     pr_status: None,
                     restored: false,
                     state_since: 0,
+                    spawned_at: 0,
                     activity: None,
                     todos: None,
                     subagents: Vec::new(),
@@ -3756,6 +3827,7 @@ mod tests {
                     pr_status: None,
                     restored: false,
                     state_since: 0,
+                    spawned_at: 0,
                     activity: None,
                     todos: None,
                     subagents: Vec::new(),
@@ -5584,6 +5656,99 @@ mod tests {
     }
 
     #[test]
+    fn exit_card_lines_cover_code_signal_and_unknown_spawn() {
+        let theme = Theme::default();
+        let text = |lines: Vec<Line<'static>>| -> Vec<String> {
+            lines.iter().map(|l| l.to_string()).collect()
+        };
+        let mut info = many(1).panes[0].info.clone();
+        info.spawned_at = 1_000_000;
+        info.state_since = 1_000_000 + 42 * 60_000;
+        let now = info.state_since + 3 * 60_000;
+
+        info.state = AgentState::Exited { code: Some(0) };
+        assert_eq!(
+            text(exit_card_lines(&info, now, "ctrl+b", &theme)),
+            ["✔ finished", "ran 42m · exited 3m ago", "ctrl+b x close"]
+        );
+        info.state = AgentState::Exited { code: Some(2) };
+        assert_eq!(
+            exit_card_lines(&info, now, "ctrl+b", &theme)[0].to_string(),
+            "✘ exit code 2"
+        );
+        info.state = AgentState::Exited { code: None };
+        assert_eq!(
+            exit_card_lines(&info, now, "ctrl+b", &theme)[0].to_string(),
+            "✘ killed by signal"
+        );
+        info.spawned_at = 0;
+        let l = text(exit_card_lines(&info, now, "ctrl+b", &theme));
+        assert_eq!(l[1], "exited 3m ago");
+    }
+
+    fn exited_app(code: Option<u32>, w: u16, h: u16) -> (App, Terminal<TestBackend>) {
+        let mut app = many(1);
+        let now = octo_protocol::now_ms();
+        let info = &mut app.panes[0].info;
+        info.state = AgentState::Exited { code };
+        info.spawned_at = now - 45 * 60_000;
+        info.state_since = now - 3 * 60_000;
+        let (rows, cols) = (h, w);
+        let mut data = String::new();
+        for i in 0..40 {
+            data.push_str(&format!("line {i}\r\n"));
+        }
+        app.panes[0]
+            .mirror
+            .reset(octo_protocol::Size { rows, cols }, 1, data.as_bytes());
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        (app, term)
+    }
+
+    fn all_text(term: &Terminal<TestBackend>) -> String {
+        let h = term.backend().buffer().area.height;
+        (0..h)
+            .map(|y| row_text(term, y))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn exit_card_shows_for_code_zero_error_and_signal() {
+        for (code, want) in [
+            (Some(0), "✔ finished"),
+            (Some(3), "✘ exit code 3"),
+            (None, "✘ killed by signal"),
+        ] {
+            let (_, term) = exited_app(code, 110, 20);
+            let text = all_text(&term);
+            assert!(text.contains(want), "{want}: {text}");
+            assert!(text.contains("ran 42m"), "{text}");
+        }
+    }
+
+    #[test]
+    fn exit_card_hides_when_scrolled_back() {
+        let (mut app, _) = exited_app(Some(0), 110, 20);
+        app.panes[0].mirror.scroll_to(5);
+        let mut term = Terminal::new(TestBackend::new(110, 20)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        assert!(!all_text(&term).contains("finished"));
+    }
+
+    #[test]
+    fn exit_card_hides_in_a_tiny_tile() {
+        let (_, term) = exited_app(Some(0), 110, 20);
+        assert!(all_text(&term).contains("finished"));
+        let mut app = many(1);
+        app.panes[0].info.state = AgentState::Exited { code: Some(0) };
+        let mut term = Terminal::new(TestBackend::new(60, 6)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        assert!(!all_text(&term).contains("finished"));
+    }
+
+    #[test]
     fn grouped_entries_say_more_the_more_they_need_you() {
         let mut app = many(4);
         let waiting = &mut app.panes[1].info;
@@ -5676,6 +5841,7 @@ mod tests {
                 pr_status: None,
                 restored: false,
                 state_since: 0,
+                spawned_at: 0,
                 activity: None,
                 todos: None,
                 subagents: Vec::new(),
