@@ -326,6 +326,19 @@ fn prompt_closed(what: PromptFor) -> Mode {
     }
 }
 
+/// Whether a diff opens with old and new code side by side.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DiffSplit {
+    /// Side by side when the code area is at least [`SPLIT_FROM`] wide.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+/// The narrowest code area that `DiffSplit::Auto` splits.
+const SPLIT_FROM: u16 = 120;
+
 /// The changes in a pane's worktree, as last fetched from the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffView {
@@ -348,6 +361,9 @@ pub struct DiffView {
     pub visible: Vec<usize>,
     /// The syntax tokens of each row of `lines`; empty when highlighting is off.
     pub tokens: Tokens,
+    /// Old and new code side by side. A pair of changed rows is then one row
+    /// on show, represented by its removed row.
+    pub split: bool,
 }
 
 impl DiffView {
@@ -364,6 +380,7 @@ impl DiffView {
             truncated,
             cursor: 0,
             anchor: None,
+            split: false,
         };
         diff.visible = diff.shown_rows();
         diff
@@ -375,9 +392,35 @@ impl DiffView {
             .filter(|&row| {
                 let file = self.parsed.rows.get(row).and_then(|r| r.file);
                 self.parsed.hidden.get(row) != Some(&true)
+                    && self.representative(row) == row
                     && (file.is_none_or(|f| self.viewed.get(f) != Some(&true)) || self.is_fold(row))
             })
             .collect()
+    }
+
+    /// The row that stands for `row` on screen: its partner for the added row
+    /// of a pair shown side by side, otherwise `row` itself.
+    fn representative(&self, row: usize) -> usize {
+        let added = self
+            .parsed
+            .rows
+            .get(row)
+            .is_some_and(|r| r.kind == RowKind::Added);
+        match self.parsed.partner.get(&row) {
+            Some(&removed) if self.split && added => removed,
+            _ => row,
+        }
+    }
+
+    /// Switches between one column and two. The cursor and a range stay on
+    /// their code.
+    fn set_split(&mut self, on: bool, page: usize) {
+        let top = self.visible_row(self.offset);
+        self.split = on;
+        self.visible = self.shown_rows();
+        self.anchor = self.anchor.map(|row| self.representative(row));
+        self.offset = self.visible_index(top);
+        self.move_to(self.cursor, page);
     }
 
     /// Whether `row` is all that shows of a viewed file.
@@ -394,6 +437,7 @@ impl DiffView {
 
     /// Where `row` is in `visible`; a row left out counts as the one before it.
     fn visible_index(&self, row: usize) -> usize {
+        let row = self.representative(row);
         self.visible
             .partition_point(|&v| v <= row)
             .saturating_sub(1)
@@ -442,7 +486,18 @@ impl DiffView {
         let (first, last) = self.bounds();
         let cursor = self.cursor.clamp(first, last.max(first));
         let anchor = self.anchor.unwrap_or(cursor);
-        (anchor.min(cursor), anchor.max(cursor))
+        let (mut from, mut to) = (anchor.min(cursor), anchor.max(cursor));
+        if self.split {
+            // Only of the rows on show: a partner's partners aren't selected.
+            let shown = self.visible.partition_point(|&v| v < from)
+                ..self.visible.partition_point(|&v| v <= to);
+            for row in self.visible.get(shown).unwrap_or_default() {
+                if let Some(&partner) = self.parsed.partner.get(row) {
+                    (from, to) = (from.min(partner), to.max(partner));
+                }
+            }
+        }
+        (from, to)
     }
 
     /// Puts the cursor on `row`, scrolling no more than needed to show it in
@@ -692,6 +747,7 @@ pub struct App {
     pub diff_files: bool,
     /// Color the code in diffs by syntax.
     pub diff_highlight: bool,
+    pub diff_split: DiffSplit,
     pub frame: usize,
     /// Cards side by side in the overview, 0 for its list; the run loop sets
     /// it from the screen size.
@@ -783,6 +839,7 @@ impl App {
             zoomed: false,
             diff_files: true,
             diff_highlight: true,
+            diff_split: DiffSplit::Auto,
             frame: 0,
             overview_cols: 1,
             preview_size: (80, 20),
@@ -1400,13 +1457,24 @@ impl App {
         if !wanted || self.focused != Some(pane) {
             return;
         }
-        let at = shown.map(|d| (d.cursor, d.offset));
+        let at = shown.map(|d| (d.cursor, d.offset, d.split));
         let lines = text.lines().map(str::to_owned).collect();
         let mut diff = DiffView::new(pane, lines, truncated);
         if self.diff_highlight {
             diff.tokens = highlight::highlight(&diff.parsed, &diff.lines);
         }
-        let page = usize::from(self.focused_size().rows.max(1));
+        let size = self.focused_size();
+        let page = usize::from(size.rows.max(1));
+        diff.split = match (at, self.diff_split) {
+            (Some((_, _, split)), _) => split,
+            (None, DiffSplit::On) => true,
+            (None, DiffSplit::Off) => false,
+            (None, DiffSplit::Auto) => {
+                let tile = Rect::new(0, 0, size.cols, size.rows);
+                crate::view::diff_areas(self, &diff, tile).1.width >= SPLIT_FROM
+            }
+        };
+        diff.visible = diff.shown_rows();
         // A mark is only good for the changes it was made on.
         if let Some(marks) = self.viewed.get_mut(&pane) {
             marks.retain(|path, print| {
@@ -1415,7 +1483,7 @@ impl App {
             });
             diff.set_viewed(marked(marks, &diff.parsed), page);
         }
-        if let Some((cursor, offset)) = at {
+        if let Some((cursor, offset, _)) = at {
             diff.offset = offset;
             diff.move_to(cursor, page);
         }
@@ -2585,10 +2653,9 @@ impl App {
     /// cursor's row. An outdated one can only be deleted.
     fn comment_at_cursor(&self, outdated_too: bool) -> Option<usize> {
         let diff = self.diff.as_ref()?;
-        self.drafts
-            .get(&diff.pane)?
-            .iter()
-            .rposition(|c| c.rows.1 == diff.cursor && (outdated_too || !c.outdated))
+        self.drafts.get(&diff.pane)?.iter().rposition(|c| {
+            diff.representative(c.rows.1) == diff.cursor && (outdated_too || !c.outdated)
+        })
     }
 
     /// The comment a new text would replace; a range always adds one.
@@ -3309,6 +3376,7 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => diff.move_by(1, page),
             KeyCode::PageUp => diff.move_by(-rows, page),
             KeyCode::PageDown => diff.move_by(rows, page),
+            KeyCode::Char('w') => diff.set_split(!diff.split, page),
             KeyCode::Char('g') => diff.move_to(0, page),
             KeyCode::Char('G') => {
                 diff.move_to(diff.visible.last().copied().unwrap_or(0), page);
@@ -6911,6 +6979,104 @@ mod tests {
         diff.move_by(-2, 3);
         diff.scroll_to(4, 3);
         assert_eq!((diff.cursor, diff.offset), (0, 0));
+    }
+
+    fn split_of(patch: &str) -> DiffView {
+        let lines = patch.lines().map(str::to_owned).collect();
+        let mut diff = DiffView::new(PaneId(1), lines, false);
+        diff.set_split(true, 20);
+        diff
+    }
+
+    #[test]
+    fn diff_split_shows_a_pair_as_its_removed_row() {
+        let more_removed = split_of("@@ -1,3 +1 @@\n-a\n-b\n-c\n+A");
+        assert_eq!(more_removed.visible, [0, 1, 2, 3]);
+        let mut more_added = split_of("@@ -1 +1,3 @@\n-a\n+A\n+B\n+C");
+        assert_eq!(more_added.visible, [0, 1, 3, 4]);
+        more_added.set_split(false, 20);
+        assert_eq!(more_added.visible, [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn diff_split_moves_a_hidden_cursor_and_anchor_to_their_partners() {
+        let lines = "@@ -1,2 +1,2 @@\n-a\n-b\n+A\n+B".lines();
+        let mut diff = DiffView::new(PaneId(1), lines.map(str::to_owned).collect(), false);
+        diff.anchor = Some(3);
+        diff.move_to(4, 20);
+        diff.set_split(true, 20);
+        assert_eq!((diff.anchor, diff.cursor), (Some(1), 2));
+    }
+
+    #[test]
+    fn diff_split_selection_takes_in_the_partners() {
+        let mut diff = split_of("diff --git a/x b/x\n@@ -1,4 +1,2 @@\n-a\n-b\n-c\n+A\n end");
+        diff.move_to(2, 20);
+        assert_eq!(diff.selected_rows(), (2, 5));
+        // No partner, nothing to add.
+        diff.move_to(3, 20);
+        assert_eq!(diff.selected_rows(), (3, 3));
+        let text = "fix".to_owned();
+        let comment = review::comment(&diff.parsed, &diff.lines, (2, 5), text).unwrap();
+        assert_eq!(comment.quote, ["-a", "-b", "-c", "+A"]);
+        assert_eq!(comment.lines, Some(review::LineRef::New(1, 1)));
+
+        let mut down = split_of("@@ -1,3 +1,3 @@\n top\n-a\n-b\n+A\n+B");
+        down.anchor = Some(1);
+        down.move_to(3, 20);
+        assert_eq!(down.selected_rows(), (1, 5));
+    }
+
+    #[test]
+    fn diff_split_default_follows_the_setting_and_the_code_width() {
+        let one = "diff --git a/a b/a\n@@ -1 +1 @@\n-x\n+y\n";
+        let two = format!("{one}diff --git a/b b/b\n@@ -1 +1 @@\n-x\n+y\n");
+        for (setting, cols, patch, split) in [
+            (DiffSplit::Auto, 119, one, false),
+            (DiffSplit::Auto, 120, one, true),
+            // The file panel takes its share first.
+            (DiffSplit::Auto, 140, two.as_str(), false),
+            (DiffSplit::Auto, 160, two.as_str(), true),
+            (DiffSplit::On, 40, one, true),
+            (DiffSplit::Off, 200, one, false),
+        ] {
+            let mut a = with_worktree();
+            a.diff_split = setting;
+            let size = Size { rows: 3, cols };
+            let pane = PaneId(1);
+            a.set_sizes(size, vec![PaneSize { pane, size }]);
+            command(&mut a, 'v');
+            a.on_server(diff_of(patch));
+            let got = a.diff.as_ref().map(|d| d.split);
+            assert_eq!(got, Some(split), "{setting:?} at {cols}");
+        }
+    }
+
+    #[test]
+    fn diff_split_toggle_survives_a_refresh() {
+        let patch = "diff --git a/a b/a\n@@ -1 +1 @@\n-x\n+y\n";
+        let mut a = with_worktree();
+        a.diff_split = DiffSplit::Off;
+        command(&mut a, 'v');
+        a.on_server(diff_of(patch));
+        a.on_key(press(KeyCode::Char('w')));
+        a.on_server(diff_of(patch));
+        let diff = a.diff.as_ref().unwrap();
+        assert!(diff.split && !diff.visible.contains(&3));
+        a.on_key(press(KeyCode::Char('w')));
+        assert!(!a.diff.as_ref().unwrap().split);
+    }
+
+    #[test]
+    fn diff_split_finds_the_comment_on_a_pair() {
+        let mut a = with_worktree();
+        command(&mut a, 'v');
+        a.on_server(diff_of("diff --git a/a b/a\n@@ -1 +1 @@\n-x\n+y\n"));
+        let diff = a.diff.as_mut().unwrap();
+        diff.set_split(true, 20);
+        diff.move_to(2, 20);
+        a.save_comment("fix");
+        assert_eq!(a.comment_at_cursor(false), Some(0));
     }
 
     #[test]

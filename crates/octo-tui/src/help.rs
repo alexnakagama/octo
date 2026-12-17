@@ -35,6 +35,7 @@ const OTHER: &[(&str, &[(&str, &str)])] = &[
             ("c", "comment"),
             ("x", "delete comment"),
             ("v", "mark viewed"),
+            ("w", "side by side"),
             ("f", "file list"),
             ("s", "send comments"),
             ("R", "reload"),

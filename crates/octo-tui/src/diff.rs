@@ -10,12 +10,119 @@ use ratatui::widgets::{Block, Paragraph};
 
 use crate::app::DiffView;
 use crate::highlight::Token;
-use crate::review::{Comment, DiffFile, FileChange, RowKind};
+use crate::review::{Comment, DiffFile, FileChange, Row, RowKind};
 use crate::theme::{ROW_TINT, Theme, WORD_TINT};
-use crate::view::{printable, truncate_start, width};
+use crate::view::{printable, truncate, truncate_start, width};
 
 /// The patch behind a one-column gutter that marks commented lines.
 pub fn draw(f: &mut Frame, diff: &DiffView, drafts: &[Comment], theme: &Theme, area: Rect) {
+    if diff.split {
+        return draw_split(f, diff, drafts, theme, area);
+    }
+    draw_rows(f, diff, drafts, theme, area, |at, _| {
+        unified(diff, at, theme)
+    });
+}
+
+/// The same, with the code before the change on the left and after it on the
+/// right.
+fn draw_split(f: &mut Frame, diff: &DiffView, drafts: &[Comment], theme: &Theme, area: Rect) {
+    draw_rows(f, diff, drafts, theme, area, |at, room| {
+        let kind = diff.parsed.rows.get(at).map(|r| r.kind);
+        let (old, new) = match kind {
+            Some(RowKind::Context) => (Some(at), Some(at)),
+            Some(RowKind::Removed) => (Some(at), diff.parsed.partner.get(&at).copied()),
+            Some(RowKind::Added) => (None, Some(at)),
+            _ => return unified(diff, at, theme),
+        };
+        // One column goes to the divider.
+        let left = room.saturating_sub(1) / 2;
+        let right = room.saturating_sub(left + 1);
+        let mut spans = side(diff, old, |r| r.old, theme, left);
+        if room > 0 {
+            spans.push(Span::styled("│", Style::default().fg(theme.border)));
+        }
+        spans.extend(side(diff, new, |r| r.new, theme, right));
+        (spans, theme.base)
+    });
+}
+
+/// A row across the full width, and its background.
+fn unified(diff: &DiffView, at: usize, theme: &Theme) -> (Vec<Span<'static>>, Color) {
+    let info = diff.parsed.rows.get(at);
+    let line = diff.lines.get(at).map_or("", String::as_str);
+    let number = info.and_then(|r| r.new.or(r.old));
+    let tint =
+        changed_color(info.map(|r| r.kind), theme).and_then(|color| theme.tint(color, ROW_TINT));
+    (
+        row(diff, at, number, line, theme),
+        tint.unwrap_or(theme.base),
+    )
+}
+
+/// One half of a split row, exactly `room` columns. Blank without a row.
+fn side(
+    diff: &DiffView,
+    at: Option<usize>,
+    number: fn(&Row) -> Option<u32>,
+    theme: &Theme,
+    room: usize,
+) -> Vec<Span<'static>> {
+    let Some(at) = at else {
+        return vec![Span::raw(" ".repeat(room))];
+    };
+    let info = diff.parsed.rows.get(at);
+    let line = diff.lines.get(at).map_or("", String::as_str);
+    let mut spans = fit(row(diff, at, info.and_then(number), line, theme), room);
+    let tint =
+        changed_color(info.map(|r| r.kind), theme).and_then(|color| theme.tint(color, ROW_TINT));
+    if let Some(tint) = tint {
+        // A changed word keeps its own, stronger tint.
+        for span in &mut spans {
+            span.style.bg = span.style.bg.or(Some(tint));
+        }
+    }
+    spans
+}
+
+/// `spans` cut or padded to exactly `room` columns.
+fn fit(spans: Vec<Span<'static>>, room: usize) -> Vec<Span<'static>> {
+    let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+    let cut = truncate(&text, room);
+    let mut out = Vec::new();
+    if cut == text {
+        out = spans;
+    } else {
+        let mut kept = cut.strip_suffix('…').unwrap_or(&cut).len();
+        for span in spans {
+            let take = kept.min(span.content.len());
+            kept -= take;
+            let mut part = span.content[..take].to_owned();
+            if kept == 0 {
+                part.push_str(if cut.is_empty() { "" } else { "…" });
+                out.push(Span::styled(part, span.style));
+                break;
+            }
+            out.push(Span::styled(part, span.style));
+        }
+    }
+    let pad = room.saturating_sub(width(&cut));
+    if pad > 0 {
+        out.push(Span::raw(" ".repeat(pad)));
+    }
+    out
+}
+
+/// Draws the rows on show. `content` gives what follows the gutter of a row
+/// that isn't a file's header, from the row and the columns there are for it.
+fn draw_rows(
+    f: &mut Frame,
+    diff: &DiffView,
+    drafts: &[Comment],
+    theme: &Theme,
+    area: Rect,
+    content: impl Fn(usize, usize) -> (Vec<Span<'static>>, Color),
+) {
     let base = Style::default().fg(theme.text).bg(theme.base);
     if diff.lines.is_empty() {
         f.render_widget(
@@ -36,8 +143,7 @@ pub fn draw(f: &mut Frame, diff: &DiffView, drafts: &[Comment], theme: &Theme, a
     let across = |y| Rect::new(area.x, y, area.width, 1);
     f.render_widget(Block::new().style(base), area);
     for (y, &at) in (area.y..).zip(&shown) {
-        let info = diff.parsed.rows.get(at);
-        let file = info.and_then(|r| r.file);
+        let file = diff.parsed.rows.get(at).and_then(|r| r.file);
         let header = file
             .and_then(|f| diff.parsed.files.get(f))
             .filter(|f| f.first_row == at);
@@ -48,11 +154,9 @@ pub fn draw(f: &mut Frame, diff: &DiffView, drafts: &[Comment], theme: &Theme, a
             spans.extend(bar(header, folded, theme, room));
             theme.surface
         } else {
-            let line = diff.lines.get(at).map_or("", String::as_str);
-            spans.extend(row(diff, at, line, theme));
-            let tint = changed_color(info.map(|r| r.kind), theme)
-                .and_then(|color| theme.tint(color, ROW_TINT));
-            tint.unwrap_or(theme.base)
+            let (row, bg) = content(at, room);
+            spans.extend(row);
+            bg
         };
         // A row at a time, so that its background reaches the right edge.
         let line = Paragraph::new(Line::from(spans)).style(base.bg(bg));
@@ -82,7 +186,10 @@ fn gutter(
         if folded {
             file(c.rows.0) == file(at)
         } else {
-            (c.rows.0..=c.rows.1).contains(&at)
+            let covers = |row: &usize| (c.rows.0..=c.rows.1).contains(row);
+            // Side by side, a row also shows its partner.
+            let partner = diff.parsed.partner.get(&at).filter(|_| diff.split);
+            covers(&at) || partner.is_some_and(covers)
         }
     };
     let mut marks = drafts.iter().filter(marked).peekable();
@@ -142,10 +249,14 @@ fn changed_color(kind: Option<RowKind>, theme: &Theme) -> Option<Color> {
 }
 
 /// Any other row: the number column, then the sign and the code.
-fn row(diff: &DiffView, at: usize, line: &str, theme: &Theme) -> Vec<Span<'static>> {
-    let info = diff.parsed.rows.get(at);
-    let kind = info.map(|r| r.kind);
-    let number = info.and_then(|r| r.new.or(r.old));
+fn row(
+    diff: &DiffView,
+    at: usize,
+    number: Option<u32>,
+    line: &str,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let kind = diff.parsed.rows.get(at).map(|r| r.kind);
     let number = number.map(|n| n.to_string()).unwrap_or_default();
     let number = format!("{number:>width$} ", width = diff.parsed.number_width);
     if kind == Some(RowKind::Hunk) {
@@ -265,6 +376,7 @@ mod tests {
             truncated: false,
             cursor: 0,
             anchor: None,
+            split: false,
             viewed: vec![false; parsed.files.len()],
             visible: (0..lines.len()).filter(|&i| !parsed.hidden[i]).collect(),
             tokens: Default::default(),
@@ -418,8 +530,89 @@ mod tests {
         let mut diff = view("@@ -0,0 +1 @@\n+修");
         diff.tokens = vec![vec![], vec![(1..2, Token::Keyword), (0..99, Token::String)]];
         let line = diff.lines[1].clone();
-        let spans = row(&diff, 1, &line, &Theme::parse("octo").unwrap());
+        let spans = row(&diff, 1, Some(1), &line, &Theme::parse("octo").unwrap());
         assert_eq!(spans.last().unwrap().content, "修");
+    }
+
+    /// `patch` side by side, as the app would show it.
+    fn split(patch: &str) -> DiffView {
+        let mut diff = view(patch);
+        diff.split = true;
+        let parsed = &diff.parsed;
+        diff.visible.retain(|row| {
+            parsed.rows[*row].kind != RowKind::Added || !parsed.partner.contains_key(row)
+        });
+        diff
+    }
+
+    #[test]
+    fn split_puts_a_pair_on_one_row() {
+        let diff = split("@@ -7 +12 @@\n-old\n+new");
+        assert_eq!(
+            drawn(&diff, 42),
+            ["     ⋯", "   7 -old            │ 12 +new"]
+        );
+    }
+
+    #[test]
+    fn split_leaves_the_other_side_of_an_unpaired_removed_row_blank() {
+        let diff = split("@@ -1,3 +1 @@\n-a\n-b\n-c\n+A");
+        assert_eq!(
+            drawn(&diff, 42)[1..],
+            [
+                "   1 -a              │  1 +A",
+                "   2 -b              │",
+                "   3 -c              │",
+            ]
+        );
+    }
+
+    #[test]
+    fn split_leaves_the_other_side_of_an_unpaired_added_row_blank() {
+        let diff = split("@@ -1 +1,2 @@\n-a\n+A\n+B");
+        assert_eq!(
+            drawn(&diff, 42)[1..],
+            [
+                "   1 -a              │  1 +A",
+                "                     │  2 +B",
+            ]
+        );
+    }
+
+    #[test]
+    fn split_shows_context_on_both_sides() {
+        let diff = split("@@ -4 +9 @@\n same");
+        assert_eq!(drawn(&diff, 42)[1], "   4  same           │  9  same");
+    }
+
+    #[test]
+    fn split_truncates_a_long_line() {
+        let diff = split("@@ -1 +1 @@\n-abcdefghijklmnopqrstuvwxyz\n+\t修修修修修修修修");
+        let row = drawn(&diff, 42).remove(1);
+        let (left, right) = row.split_once('│').unwrap();
+        assert_eq!(left, "   1 -abcdefghijklmn…");
+        assert!(right.starts_with("  1 +    修"), "{row}");
+        assert!(right.ends_with('…'), "{row}");
+        // Too narrow for anything: still no panic.
+        for columns in 1..12 {
+            drawn(&diff, columns);
+        }
+    }
+
+    #[test]
+    fn split_tints_each_side_by_itself() {
+        let diff = split("@@ -1,2 +1 @@\n-a\n-b\n+A");
+        let theme = Theme::parse("octo").unwrap();
+        let mut term = Terminal::new(TestBackend::new(42, 3)).unwrap();
+        term.draw(|f| draw(f, &diff, &[], &theme, f.area()))
+            .unwrap();
+        let buffer = term.backend().buffer();
+        assert_eq!(
+            buffer[(20, 2)].bg,
+            theme.tint(theme.error, ROW_TINT).unwrap()
+        );
+        assert_eq!(buffer[(21, 2)].fg, theme.border);
+        assert_eq!(buffer[(30, 2)].bg, theme.base);
     }
 
     #[test]

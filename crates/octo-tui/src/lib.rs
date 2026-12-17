@@ -30,7 +30,7 @@ mod view;
 mod widget;
 
 pub use age::age_label;
-pub use app::{Prefix, SidebarOrder};
+pub use app::{DiffSplit, Prefix, SidebarOrder};
 pub use icons::{IconSet, IconStyle, ProfileIcon};
 pub use notify::NotifyStyle;
 pub use ratatui::style::Color;
@@ -75,6 +75,7 @@ pub struct TuiOptions {
     pub nerd_font: bool,
     /// Color the code in diffs by syntax.
     pub diff_highlight: bool,
+    pub diff_split: DiffSplit,
     /// Whether a state change makes the agent glow for a moment.
     pub animations: bool,
     /// How the sidebar orders the agents at startup.
@@ -155,6 +156,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
     app.saved_theme = opts.theme;
     app.nerd_font = opts.nerd_font;
     app.diff_highlight = opts.diff_highlight;
+    app.diff_split = opts.diff_split;
     app.animations = opts.animations;
     app.icons = opts.icons;
     let mut tick = tokio::time::interval(TICK);

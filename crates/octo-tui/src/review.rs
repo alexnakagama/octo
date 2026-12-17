@@ -72,6 +72,8 @@ pub struct Parsed {
     /// The bytes of a removed or added row that differ from the row it is
     /// paired with. The sign isn't included.
     pub words: HashMap<usize, Range<usize>>,
+    /// The row a removed or added row is paired with, in both directions.
+    pub partner: HashMap<usize, usize>,
 }
 
 /// The hunk being read: the next line numbers and the lines still to come.
@@ -250,7 +252,7 @@ pub fn parse(lines: &[String]) -> Parsed {
     }
     summarize(&mut parsed, lines);
     parsed.number_width = number_width(&parsed.rows);
-    parsed.words = words(&parsed.rows, lines);
+    (parsed.words, parsed.partner) = words(&parsed.rows, lines);
     parsed
 }
 
@@ -288,11 +290,14 @@ fn number_width(rows: &[Row]) -> usize {
 
 /// Pairs each run of removed rows with the added rows after it, by position, and
 /// finds what differs in each pair.
-fn words(rows: &[Row], lines: &[String]) -> HashMap<usize, Range<usize>> {
+fn words(rows: &[Row], lines: &[String]) -> (HashMap<usize, Range<usize>>, HashMap<usize, usize>) {
     let mut words = HashMap::new();
+    let mut partner = HashMap::new();
     let (mut removed, mut added) = (Vec::new(), Vec::new());
     let mut pair = |removed: &mut Vec<usize>, added: &mut Vec<usize>| {
         for (&old, &new) in removed.iter().zip(added.iter()) {
+            partner.insert(old, new);
+            partner.insert(new, old);
             let code = |row: usize| lines.get(row).and_then(|l| l.get(1..));
             let Some((a, b)) = code(old)
                 .zip(code(new))
@@ -324,7 +329,7 @@ fn words(rows: &[Row], lines: &[String]) -> HashMap<usize, Range<usize>> {
         }
     }
     pair(&mut removed, &mut added);
-    words
+    (words, partner)
 }
 
 /// What is left of two lines after their common start and end, widened to whole
@@ -908,6 +913,28 @@ untracked: index 1";
         found.sort_unstable();
         // The equal pair has nothing to mark and the third row has no partner.
         assert_eq!(found, [(1, "1"), (5, "10")]);
+    }
+
+    fn partners(patch: &str) -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = parse(&lines(patch)).partner.into_iter().collect();
+        found.sort_unstable();
+        found
+    }
+
+    #[test]
+    fn review_partners_only_the_leading_rows_of_a_run() {
+        // Unlike lines are partners too, though no words are marked.
+        let more_removed = "@@ -1,2 +1 @@\n-one two\n-three\n+uno dos tres";
+        assert!(parse(&lines(more_removed)).words.is_empty());
+        assert_eq!(partners(more_removed), [(1, 3), (3, 1)]);
+        let more_added = "@@ -1 +1,3 @@\n-a\n+b\n+c\n+d";
+        assert_eq!(partners(more_added), [(1, 2), (2, 1)]);
+    }
+
+    #[test]
+    fn review_partners_across_a_missing_newline() {
+        let patch = "@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b";
+        assert_eq!(partners(patch), [(1, 3), (3, 1)]);
     }
 
     fn fingerprint(text: &str) -> u64 {

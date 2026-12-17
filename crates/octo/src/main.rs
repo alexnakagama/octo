@@ -461,6 +461,7 @@ async fn attach(
         mouse: config.mouse,
         nerd_font: config.nerd_font,
         diff_highlight: config.diff_highlight,
+        diff_split: config.diff_split,
         animations: config.animations,
         icons: config.icons,
         sidebar_order: config.sidebar_order,

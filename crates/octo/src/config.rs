@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use octo_core::profile::{AgentHooks, AgentProfile, PromptMode};
 use octo_server::WebBind;
-use octo_tui::{Color, IconSet, IconStyle, Prefix, ProfileIcon, SidebarOrder, Theme};
+use octo_tui::{Color, DiffSplit, IconSet, IconStyle, Prefix, ProfileIcon, SidebarOrder, Theme};
 use serde::Deserialize;
 use toml_edit::{DocumentMut, Item};
 
@@ -25,6 +25,8 @@ pub struct Config {
     pub nerd_font: bool,
     /// Color the code in diffs by syntax (default on).
     pub diff_highlight: bool,
+    /// Whether diffs open with old and new code side by side (default auto).
+    pub diff_split: DiffSplit,
     /// Whether a state change makes the agent glow for a moment.
     pub animations: bool,
     /// How the sidebar orders agents (default grouped by state).
@@ -98,6 +100,7 @@ impl Default for Config {
             mouse: true,
             nerd_font: false,
             diff_highlight: true,
+            diff_split: DiffSplit::default(),
             animations: true,
             sidebar_order: SidebarOrder::default(),
             theme: Theme::default(),
@@ -126,6 +129,7 @@ struct RawConfig {
     mouse: Option<bool>,
     nerd_font: Option<bool>,
     diff_highlight: Option<bool>,
+    diff_split: Option<String>,
     animations: Option<bool>,
     sidebar_order: Option<String>,
     theme: Option<String>,
@@ -297,6 +301,14 @@ fn parse(text: &str) -> Result<Config> {
             bail!("invalid sidebar_order `{other}`: expected \"created\" or \"attention\"")
         }
     };
+    let diff_split = match raw.diff_split.as_deref() {
+        None | Some("auto") => DiffSplit::Auto,
+        Some("on") => DiffSplit::On,
+        Some("off") => DiffSplit::Off,
+        Some(other) => {
+            bail!("invalid diff_split `{other}`: expected \"auto\", \"on\" or \"off\"")
+        }
+    };
     let theme = match raw.theme {
         Some(name) => Theme::parse(&name).map_err(anyhow::Error::msg)?,
         None => Theme::default(),
@@ -341,6 +353,7 @@ fn parse(text: &str) -> Result<Config> {
         mouse: raw.mouse.unwrap_or(true),
         nerd_font: raw.nerd_font.unwrap_or(false),
         diff_highlight: raw.diff_highlight.unwrap_or(true),
+        diff_split,
         animations: raw.animations.unwrap_or(true),
         sidebar_order,
         theme,
@@ -606,6 +619,20 @@ mod tests {
         assert_eq!(aider.prompt, PromptMode::Typed);
         assert_eq!(aider.hooks, AgentHooks::None);
         assert!(aider.env.is_empty());
+    }
+
+    #[test]
+    fn parses_diff_split() {
+        assert_eq!(parse("").unwrap().diff_split, DiffSplit::Auto);
+        for (value, split) in [
+            ("auto", DiffSplit::Auto),
+            ("on", DiffSplit::On),
+            ("off", DiffSplit::Off),
+        ] {
+            let config = parse(&format!("diff_split = \"{value}\"")).unwrap();
+            assert_eq!(config.diff_split, split);
+        }
+        assert!(error("diff_split = \"wide\"").contains("invalid diff_split"));
     }
 
     #[test]
