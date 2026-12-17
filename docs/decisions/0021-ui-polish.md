@@ -1,6 +1,7 @@
 # ADR 0021: Headers, sidebar and split focus
 
-Status: Accepted, amended by [ADR 0032](0032-grouped-sidebar.md) (row heights)
+Status: Accepted, amended by [ADR 0032](0032-grouped-sidebar.md) (row heights) and
+[ADR 0074](0074-diff-bar.md) (changes in the pane header)
 Date: 2026-12-11
 
 Amends the sidebar rows of [ADR 0019](0019-themes.md). Builds on activity detail

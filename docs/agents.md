@@ -68,7 +68,8 @@ desktop notifications, `OCTO_NOTIFY_BODY` and `octo ls`.
 `octo hook PostToolUse` also follows the agent's todo list, from Claude Code's
 `TodoWrite`, `TaskCreate` and `TaskUpdate` calls. It shows as
 `▰▰▰▱▱ 3/5 · Writing tests` on the overview cards and in the status bar (focused
-pane), as `3/5` in the tile header, and in the `TODO` column of `octo ls` (`todos` in
+pane), as `3/5` in the tile header (after the change stats `+12 −3 ▰▰▰▰▰`,
+[ADR 0074](decisions/0074-diff-bar.md)), and in the `TODO` column of `octo ls` (`todos` in
 `--json`). A finished list reads `✓ 5/5`. Parts that don't fit are left out.
 
 Claude Code may leave these tools off (2.1.346 does with the 5.5 models), so octo turns

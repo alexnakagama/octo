@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use octo_protocol::{
-    AgentState, PaneId, PaneInfo, PrChecks, PrState, PrTrouble, Size, WorkspaceId,
+    AgentState, DiffStat, PaneId, PaneInfo, PrChecks, PrState, PrTrouble, Size, WorkspaceId,
 };
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -1315,6 +1315,52 @@ fn queue_badge(info: &PaneInfo) -> Option<String> {
     (!info.queued.is_empty()).then(|| format!("✉ {}", info.queued.len()))
 }
 
+/// The blocks in a tile header's ratio bar.
+const BAR: usize = 5;
+
+/// How many of the [`BAR`] blocks stand for added lines. A side with any lines
+/// gets at least one block.
+fn ratio_blocks(c: DiffStat) -> usize {
+    let (added, removed) = (u64::from(c.insertions), u64::from(c.deletions));
+    let total = added + removed;
+    if added == 0 {
+        0
+    } else if removed == 0 {
+        BAR
+    } else {
+        let rounded = (2 * BAR as u64 * added + total) / (2 * total);
+        // At most `BAR`, so it fits.
+        (rounded as usize).clamp(1, BAR - 1)
+    }
+}
+
+/// ` +N −M ▰▰▰▰▰` if it fits in `room` columns, else the counts alone, else
+/// nothing. Nothing too when no lines have changed.
+fn change_spans(c: Option<DiffStat>, room: usize, theme: &Theme) -> Vec<Span<'static>> {
+    let Some(c) = c.filter(|c| c.insertions > 0 || c.deletions > 0) else {
+        return Vec::new();
+    };
+    let mut spans = vec![
+        Span::raw(format!(" +{}", c.insertions)).fg(theme.ok),
+        Span::raw(format!(" −{}", c.deletions)).fg(theme.error),
+    ];
+    let counts: usize = spans.iter().map(Span::width).sum();
+    if counts > room {
+        return Vec::new();
+    }
+    if counts + 1 + BAR <= room {
+        let green = ratio_blocks(c);
+        spans.push(Span::raw(" "));
+        if green > 0 {
+            spans.push(Span::raw("▰".repeat(green)).fg(theme.ok));
+        }
+        if green < BAR {
+            spans.push(Span::raw("▰".repeat(BAR - green)).fg(theme.error));
+        }
+    }
+    spans
+}
+
 /// The marks of an agent's work that fit in `room` columns, and the columns they
 /// take: the change stats win, then the queued prompts, then the count of
 /// sub-agents (unless their `tree` is shown), then how it stands against its base, then the files it shares
@@ -1672,8 +1718,15 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
                 Rect::new(header.right() - w - 1, header.y, w, header.height),
             )
         });
-    // The count goes before the activity, and only if it fits whole.
+    // The changes get room first, then each badge that fits whole. The activity
+    // comes last.
     let mut used = used;
+    let changes = change_spans(entry.info.changes, end.saturating_sub(used + 3), theme);
+    if !changes.is_empty() {
+        used += 2 + changes.iter().map(Span::width).sum::<usize>();
+        spans.push(Span::raw(" ·").fg(theme.muted));
+        spans.extend(changes);
+    }
     if let Some(count) = entry.info.todos.as_ref().map(todo::count)
         && used + 3 + width(&count) <= end
     {
@@ -3469,7 +3522,7 @@ fn palette_command(command: Command, theme: &Theme, width: usize) -> Line<'stati
 #[cfg(test)]
 mod tests {
     use octo_client::Welcome;
-    use octo_protocol::{DiffStat, PaneId, PrStatus, ServerMsg};
+    use octo_protocol::{PaneId, PrStatus, ServerMsg};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -3637,6 +3690,42 @@ mod tests {
     }
 
     /// An app with one pane that has a worktree.
+    fn stat(insertions: u32, deletions: u32) -> DiffStat {
+        DiffStat {
+            files: 1,
+            insertions,
+            deletions,
+        }
+    }
+
+    #[test]
+    fn ratio_blocks_splits_by_share() {
+        assert_eq!(ratio_blocks(stat(5, 0)), 5);
+        assert_eq!(ratio_blocks(stat(0, 5)), 0);
+        assert_eq!(ratio_blocks(stat(1, 1000)), 1);
+        assert_eq!(ratio_blocks(stat(1000, 1)), 4);
+        assert_eq!(ratio_blocks(stat(3, 2)), 3);
+        assert_eq!(ratio_blocks(stat(u32::MAX, u32::MAX)), 3);
+    }
+
+    #[test]
+    fn change_spans_falls_back_as_room_shrinks() {
+        let theme = Theme::default();
+        let text = |c, room| -> String {
+            change_spans(c, room, &theme)
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect()
+        };
+        let c = Some(stat(12, 3));
+        assert_eq!(text(c, 13), " +12 −3 ▰▰▰▰▰");
+        assert_eq!(text(c, 12), " +12 −3");
+        assert_eq!(text(c, 7), " +12 −3");
+        assert_eq!(text(c, 6), "");
+        assert_eq!(text(None, 80), "");
+        assert_eq!(text(Some(stat(0, 0)), 80), "");
+    }
+
     fn worktree_app(state: AgentState, insertions: u32) -> App {
         App::new(
             Welcome {
@@ -4103,9 +4192,17 @@ mod tests {
         let mut app = worktree_app(AgentState::Waiting, 4_000_000_000);
         app.panes[0].info.title = None;
         app.panes[0].info.name = "claude-with-a-long-name".into();
-        let huge = render(&app);
-        assert!(!huge.contains("+4000000000"));
-        assert!(huge.contains("claude"));
+        // The sidebar's columns only: the tile header has room for the stats.
+        let huge: String = screen(&app, 110, 10)
+            .lines()
+            .map(|row| {
+                row.chars()
+                    .take(usize::from(SIDEBAR_WIDTH))
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(!huge.contains("+4000000000"), "{huge}");
+        assert!(huge.contains("claude"), "{huge}");
     }
 
     fn base(behind: u32, conflicts: &[&str]) -> Option<octo_protocol::BaseStatus> {
@@ -4550,7 +4647,7 @@ mod tests {
             octo_protocol::ActivityKind::Tool,
             "Edit src/main.rs",
         );
-        assert!(render(&app).contains("working · 3/5 · Edit src/main.rs"));
+        assert!(render(&app).contains("working · +1 −3 ▰▰▰▰▰ · 3/5 · Edit src/main.rs"));
     }
 
     #[test]
@@ -4583,7 +4680,7 @@ mod tests {
             octo_protocol::ActivityKind::Tool,
             "Edit src/main.rs",
         );
-        assert!(render(&app).contains("working · 3/5 · ⑂2 · Edit src/main.rs"));
+        assert!(render(&app).contains("working · +1 −3 ▰▰▰▰▰ · 3/5 · ⑂2 · Edit src/main.rs"));
     }
 
     #[test]
@@ -4670,7 +4767,7 @@ mod tests {
             octo_protocol::ActivityKind::Tool,
             "Edit src/main.rs",
         );
-        assert!(render(&app).contains("working · Edit src/main.rs"));
+        assert!(render(&app).contains("working · +1 −3 ▰▰▰▰▰ · Edit src/main.rs"));
     }
 
     #[test]
@@ -4698,6 +4795,41 @@ mod tests {
         };
         assert!(header(36).ends_with(" …o/feature-x "), "{}", header(36));
         assert!(!header(28).contains("feature"), "{}", header(28));
+    }
+
+    #[test]
+    fn header_shows_the_changes_after_the_state() {
+        let mut app = worktree_app(AgentState::Working, 12);
+        set_todos(&mut app, 3, 5);
+        set_subagents(&mut app, 2);
+        set_activity(&mut app, octo_protocol::ActivityKind::Tool, "Edit");
+        assert!(render(&app).contains("working · +12 −3 ▰▰▰▰▰ · 3/5 · ⑂2 · Edit"));
+    }
+
+    #[test]
+    fn header_drops_the_bar_before_the_counts_when_narrow() {
+        let mut app = worktree_app(AgentState::Working, 12);
+        app.panes[0].info.branch = None;
+        let header = |cols| {
+            let mut term = Terminal::new(TestBackend::new(cols, 10)).unwrap();
+            term.draw(|f| draw(f, &app)).unwrap();
+            row_text(&term, 0)
+        };
+        let wide = header(44);
+        assert!(wide.contains("working · +12 −3 ▰▰▰▰▰"), "{wide}");
+        let narrow = header(32);
+        assert!(narrow.contains("working · +12 −3"), "{narrow}");
+        assert!(!narrow.contains('▰'), "{narrow}");
+        let narrowest = header(24);
+        assert!(!narrowest.contains('+'), "{narrowest}");
+    }
+
+    #[test]
+    fn header_hides_zero_changes() {
+        let mut app = worktree_app(AgentState::Working, 0);
+        app.panes[0].info.changes = Some(stat(0, 0));
+        set_activity(&mut app, octo_protocol::ActivityKind::Tool, "Edit");
+        assert!(render(&app).contains("working · Edit"));
     }
 
     #[test]
