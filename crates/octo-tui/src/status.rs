@@ -462,13 +462,11 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
             theme,
             &[("↑/↓", "choose"), ("enter", "save"), ("esc", "cancel")],
         ),
-        // A flash takes its place.
         // As a segment, the context also takes its padding and arrow.
-        Mode::Normal if app.flash().is_none() => {
+        Mode::Normal => {
             let around = if app.nerd_font { 2 } else { 1 };
             context(app, room.saturating_sub(around))
         }
-        Mode::Normal => Vec::new(),
     };
     let mut spans = if app.nerd_font {
         let bg = badge_style.bg.unwrap_or(theme.surface);
@@ -483,19 +481,13 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
     };
     let empty = rest.is_empty();
     // A segment ends the line without the spaces that would follow it.
-    if !app.nerd_font || !empty || app.flash().is_some() {
+    if !app.nerd_font || !empty {
         spans.push(Span::raw(" "));
         if app.mode == Mode::Normal {
             spans.push(Span::raw(" "));
         }
     }
     spans.extend(rest);
-    if let Some(msg) = app.flash() {
-        if !empty {
-            spans.push(Span::raw("  "));
-        }
-        spans.push(Span::raw(msg.to_owned()).fg(theme.warn));
-    }
     let left = Line::from(spans);
     // A column before the right side and one after it.
     let room = usize::from(area.width).saturating_sub(left.width() + 2);
@@ -533,8 +525,7 @@ fn diff_status(app: &App, room: usize) -> Vec<Span<'static>> {
             // With arrows, the count has one to its left.
             n => width(&format!("   {n} waiting ")) + usize::from(app.nerd_font),
         };
-        let flash = app.flash().map_or(0, |m| width(m) + 2);
-        let room = room.saturating_sub(waiting + flash);
+        let room = room.saturating_sub(waiting);
         let outdated = if comment.outdated { "(outdated) " } else { "" };
         let text = format!("{outdated}{}", printable(&comment.text));
         return vec![Span::raw(truncate(&text, room))];
@@ -759,14 +750,13 @@ mod tests {
     }
 
     #[test]
-    fn powerline_flash_stays_plain() {
+    fn powerline_ignores_toasts() {
         let mut a = powerline(on_branch());
+        let before = status(&a, 80);
         a.on_server(ServerMsg::Error {
             message: "boom".into(),
         });
-        let line = status(&a, 80);
-        assert!(line.starts_with(" NORMAL \u{e0b0}  boom "), "{line}");
-        assert_eq!(line.matches(RIGHT).count(), 1, "{line}");
+        assert_eq!(status(&a, 80), before);
     }
 
     #[test]
@@ -905,13 +895,13 @@ mod tests {
     }
 
     #[test]
-    fn status_flash_replaces_the_context() {
+    fn status_ignores_toasts() {
         let mut a = on_branch();
+        let before = status(&a, 80);
         a.on_server(ServerMsg::Error {
             message: "boom".into(),
         });
-        let line = status(&a, 80);
-        assert!(line.starts_with(" NORMAL   boom "), "{line}");
+        assert_eq!(status(&a, 80), before);
     }
 
     #[test]

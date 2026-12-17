@@ -1,3 +1,4 @@
+Status: done 2026-12-17
 # Toast notifications
 **Goal:** Small rounded boxes stacked top-right that show messages and agent events, then expire. They replace the status-line flash.   **ADR:** new `docs/decisions/0073-toasts.md` (written last)
 

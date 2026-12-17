@@ -499,7 +499,9 @@ octo ls --json | jq '.[] | select(.state == "Waiting") | .name'
 
 When a pane you aren't looking at starts waiting, the attached UI rings the
 terminal bell, sends a desktop notification (`<pane name> is waiting`, or `<pane name>: <activity>` when the agent reported one) and shows
-the same message in the status bar. The focused pane never notifies, even if the
+the same message in a toast at the top right; click it to go to the pane. A pane you
+aren't focused on that exits shows a toast too, without the bell or a desktop
+notification. The focused pane never notifies, even if the
 terminal window itself is in the background. Panes already waiting when you attach
 don't notify either. Each pane notifies at most once every 10 seconds, because the
 heuristics can flip between waiting and working.
@@ -516,7 +518,7 @@ Pick the style with `--notify <style>` or `OCTO_NOTIFY`:
 | `osc777` (default) | bell + OSC 777         | VTE (Ptyxis, GNOME Terminal), foot, Ghostty, WezTerm |
 | `osc9`             | bell + OSC 9           | iTerm2, Windows Terminal              |
 | `bell`             | bell only              | anything else                         |
-| `off`              | nothing (status bar message only) |                            |
+| `off`              | nothing (toast only)              |                            |
 
 Inside tmux, desktop notifications are swallowed and only the bell gets through.
 octo doesn't wrap its sequences for passthrough yet, so setting tmux's
@@ -629,7 +631,7 @@ spawn = false               # default; true (with reply) lets the page start age
 - Prefix `t` lists the themes and previews the selected one. Enter (or a click)
   applies it and saves it as `theme`; Esc goes back. This is the only key octo writes
   to the file: comments and formatting are kept, and the file is created if missing.
-  If saving fails, the status line says why and the theme lasts until you detach
+  If saving fails, a toast says why and the theme lasts until you detach
   ([ADR 0020](decisions/0020-theme-picker.md)).
 - `theme` is one of `default`, `octo`, `catppuccin-mocha`, `catppuccin-latte` (light),
   `tokyo-night` or `gruvbox-dark`. It colors octo's bars, sidebar, headers, menus

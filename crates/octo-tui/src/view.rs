@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
+use std::time::Instant;
 
 use octo_protocol::{
     AgentState, PaneId, PaneInfo, PrChecks, PrState, PrTrouble, Size, WorkspaceId,
@@ -17,8 +18,8 @@ use ratatui::widgets::{
 
 use crate::age::age_label;
 use crate::app::{
-    App, DiffView, MENU, MenuFor, Mode, NavRow, PaneEntry, Pending, Prefix, PromptFor, ReplyKind,
-    SidebarGroup, SidebarOrder, SplitChoice,
+    App, DiffView, FLASH_FOR, MENU, MenuFor, Mode, NavRow, PaneEntry, Pending, Prefix, PromptFor,
+    ReplyKind, SidebarGroup, SidebarOrder, SplitChoice,
 };
 use crate::cards::{self, Grid};
 use crate::commands::{Command, Entry, GROUPS, Group};
@@ -33,6 +34,7 @@ use crate::split::{Dir, Divider, MIN_TILE};
 use crate::status;
 use crate::subagents;
 use crate::theme::Theme;
+use crate::toast::{Toast, ToastKind};
 use crate::todo;
 use crate::usage;
 use crate::widget::{Matches, TermView};
@@ -195,6 +197,8 @@ pub enum Target {
     PaletteOutside,
     /// Outside the help screen, while it is open.
     HelpOutside,
+    /// A toast, indexing [`App::toasts`].
+    Toast(usize),
 }
 
 /// What `draw` put at (`col`, `row`) on a `screen`-sized frame, from the same
@@ -272,6 +276,14 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
         };
     }
     let areas = layout(screen, app.wide_sidebar, app.show_bar());
+    // Toasts are drawn over everything, so nothing under them can be hit.
+    if app.mode == Mode::Normal
+        && let Some((i, _)) = toast_areas(app, areas.main)
+            .into_iter()
+            .find(|(_, r)| r.contains(pos))
+    {
+        return Some(Target::Toast(i));
+    }
     if let Some(bar) = areas.bar
         && bar.contains(pos)
     {
@@ -589,6 +601,61 @@ pub fn draw(f: &mut Frame, app: &App) {
         let theme = app.theme();
         let keys = hints(&theme, &[("enter", "save"), ("esc", "cancel")]);
         draw_input_dialog(f, &theme, title, &app.input, keys);
+    }
+    draw_toasts(f, app, areas.main);
+}
+
+/// Where each toast goes, with its index in [`App::toasts`]: stacked from the
+/// top-right of `main`, leaving out those there are no rows for.
+pub fn toast_areas(app: &App, main: Rect) -> Vec<(usize, Rect)> {
+    const HEIGHT: u16 = 3;
+    let fits = usize::from(main.height / HEIGHT);
+    let place = |(row, (i, t)): (u16, (usize, &Toast))| {
+        let wanted = u16::try_from(width(&t.text).saturating_add(4)).unwrap_or(u16::MAX);
+        let w = wanted.min(main.width / 2);
+        (
+            i,
+            Rect::new(main.right() - w, main.y + row * HEIGHT, w, HEIGHT),
+        )
+    };
+    (0u16..)
+        .zip(app.toasts.iter().enumerate())
+        .take(fits)
+        .map(place)
+        .collect()
+}
+
+fn draw_toasts(f: &mut Frame, app: &App, main: Rect) {
+    let theme = app.theme();
+    let now = Instant::now();
+    for (i, area) in toast_areas(app, main) {
+        let Some(t) = app.toasts.iter().nth(i) else {
+            continue;
+        };
+        let state = |s| state_glyph(s, app.frame, &theme);
+        let (glyph, color) = match t.kind {
+            ToastKind::Info => ("›", theme.accent),
+            ToastKind::Warn => ("!", theme.warn),
+            ToastKind::Waiting => state(AgentState::Waiting),
+            ToastKind::Done => state(AgentState::Exited { code: Some(0) }),
+            ToastKind::Failed => state(AgentState::Exited { code: Some(1) }),
+        };
+        let border = app
+            .animations
+            .then(|| theme.tint(color, app.toasts.fade(i, now, FLASH_FOR)))
+            .flatten()
+            .unwrap_or(color);
+        let block = overlay_block(&theme).border_style(Style::default().fg(border));
+        let inner = block.inner(area);
+        let room = usize::from(inner.width).saturating_sub(2);
+        let line = Line::from(vec![
+            Span::styled(glyph, Style::default().fg(color)),
+            Span::raw(" "),
+            Span::raw(truncate(&t.text, room)),
+        ]);
+        f.render_widget(Clear, area);
+        f.render_widget(block, area);
+        f.render_widget(Paragraph::new(line), inner);
     }
 }
 
@@ -3623,6 +3690,67 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect()
+    }
+
+    fn toast_app(texts: &[&str]) -> App {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        for text in texts {
+            app.toasts.push(Toast {
+                text: (*text).into(),
+                kind: ToastKind::Info,
+                pane: None,
+                born: Instant::now(),
+            });
+        }
+        app
+    }
+
+    #[test]
+    fn toast_draws_top_right() {
+        let app = toast_app(&["saved"]);
+        let main = layout(Rect::new(0, 0, 100, 20), app.wide_sidebar, app.show_bar()).main;
+        assert_eq!(toast_areas(&app, main), [(0, Rect::new(91, main.y, 9, 3))]);
+        let shown = screen(&app, 100, 20);
+        let lines: Vec<&str> = shown.lines().collect();
+        assert!(lines[0].ends_with("╭───────╮"), "{shown}");
+        assert!(lines[1].ends_with("│› saved│"), "{shown}");
+        assert!(lines[2].ends_with("╰───────╯"), "{shown}");
+    }
+
+    #[test]
+    fn toasts_stack_newest_first() {
+        let app = toast_app(&["older", "newer"]);
+        let shown = screen(&app, 100, 20);
+        let lines: Vec<&str> = shown.lines().collect();
+        assert!(lines[1].contains("› newer"), "{shown}");
+        assert!(lines[4].contains("› older"), "{shown}");
+        // No room for the second.
+        assert_eq!(toast_areas(&app, Rect::new(0, 0, 100, 5)).len(), 1);
+    }
+
+    #[test]
+    fn long_toast_is_truncated() {
+        let text = "修正".repeat(60);
+        let app = toast_app(&[text.as_str()]);
+        let main = Rect::new(30, 0, 70, 20);
+        assert_eq!(toast_areas(&app, main), [(0, Rect::new(65, 0, 35, 3))]);
+        let shown = screen(&app, 100, 20);
+        assert!(shown.lines().nth(1).unwrap().contains('…'), "{shown}");
+    }
+
+    #[test]
+    fn toast_sits_below_the_bar() {
+        let mut app = toast_app(&["saved"]);
+        app.workspaces.push(octo_protocol::WorkspaceInfo {
+            id: octo_protocol::WorkspaceId(2),
+            name: "other".into(),
+            cwd: None,
+        });
+        assert!(app.show_bar());
+        let shown = screen(&app, 100, 20);
+        let lines: Vec<&str> = shown.lines().collect();
+        assert!(!lines[0].contains('╭'), "{shown}");
+        assert!(lines[2].ends_with("│› saved│"), "{shown}");
     }
 
     /// An app with no panes, so the agent list is open.

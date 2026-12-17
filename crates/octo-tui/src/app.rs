@@ -28,12 +28,13 @@ use crate::select::Selection;
 use crate::spawn::{Field, SpawnForm};
 use crate::split::{Dir, Side, Splits};
 use crate::theme::Theme;
+use crate::toast::{Toast, ToastKind, Toasts};
 use crate::view::Target;
 
 /// How old a pane's state must be before its row leaves its sidebar group.
 const GROUP_HOLD_MS: u64 = 3_000;
 /// How long transient status messages stay visible.
-const FLASH_FOR: Duration = Duration::from_secs(4);
+pub(crate) const FLASH_FOR: Duration = Duration::from_secs(4);
 /// How long after a pasted review or a reply its Enter goes, so the program
 /// doesn't take it as part of a paste. Codex needs more than 100 ms.
 const ENTER_DELAY: Duration = Duration::from_millis(250);
@@ -766,7 +767,7 @@ pub struct App {
     /// Whether the next pairing code lets the phone reply.
     pub pair_reply: bool,
     pub pr_preview: Option<PrPreview>,
-    flash: Option<(String, Instant)>,
+    pub toasts: Toasts,
     /// The size each pane was last asked to be.
     sent_sizes: HashMap<PaneId, Size>,
     /// The full-area size last sent as the default for new panes.
@@ -849,7 +850,7 @@ impl App {
             web: None,
             pair_reply: false,
             pr_preview: None,
-            flash: None,
+            toasts: Toasts::default(),
             sent_sizes: HashMap::new(),
             sent_default: None,
             pending_focus: None,
@@ -1041,8 +1042,10 @@ impl App {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn flash(&self) -> Option<&str> {
-        self.flash.as_ref().map(|(s, _)| s.as_str())
+        let info = self.toasts.iter().find(|t| t.kind == ToastKind::Info);
+        info.map(|t| t.text.as_str())
     }
 
     /// Whether the workspace bar is shown: only with 2 or more workspaces.
@@ -1086,14 +1089,23 @@ impl App {
     }
 
     fn set_flash(&mut self, msg: impl Into<String>) {
-        self.flash = Some((msg.into(), Instant::now()));
+        self.toast(msg.into(), ToastKind::Info, None);
+    }
+
+    fn toast(&mut self, text: String, kind: ToastKind, pane: Option<PaneId>) {
+        self.toasts.push(Toast {
+            text,
+            kind,
+            pane,
+            born: Instant::now(),
+        });
     }
 
     fn entry_mut(&mut self, id: PaneId) -> Option<&mut PaneEntry> {
         self.panes.iter_mut().find(|p| p.info.id == id)
     }
 
-    /// Advances animations and expires the flash message.
+    /// Advances animations and expires toasts.
     pub fn tick(&mut self) {
         self.frame = self.frame.wrapping_add(1);
         let now = octo_protocol::now_ms();
@@ -1103,13 +1115,7 @@ impl App {
         if let Some(sel) = self.selection.as_mut() {
             sel.autoscroll();
         }
-        if self
-            .flash
-            .as_ref()
-            .is_some_and(|(_, at)| at.elapsed() > FLASH_FOR)
-        {
-            self.flash = None;
-        }
+        self.toasts.expire(Instant::now(), FLASH_FOR);
         self.submit_review();
     }
 
@@ -1241,6 +1247,7 @@ impl App {
             e.pulse = Some(Pulse { kind, start: frame });
         }
         let started_waiting = !e.info.state.needs_attention() && info.state.needs_attention();
+        let was_exited = matches!(e.info.state, AgentState::Exited { .. });
         let before = e.info.pr_status;
         let trouble = info
             .pr_status
@@ -1258,19 +1265,36 @@ impl App {
             return;
         };
         // Trouble appears once, so it needs no cooldown.
-        let body = if started_waiting && !cooling {
+        let (body, kind) = if started_waiting && !cooling {
             self.notified.insert(id, Instant::now());
-            format!("{} is waiting", info.name)
+            (format!("{} is waiting", info.name), ToastKind::Waiting)
         } else if let (Some(trouble), Some(pr)) = (trouble, &info.pr) {
             let what = match trouble {
                 PrTrouble::ChecksFailed => "CI failed",
                 PrTrouble::ChangesRequested => "changes requested",
             };
-            format!("{}: {what} on PR #{}", info.name, pr.number)
+            let body = format!("{}: {what} on PR #{}", info.name, pr.number);
+            (body, ToastKind::Warn)
         } else {
+            // An exit is only shown in octo: it sends no desktop notification.
+            let exit = match info.state {
+                AgentState::Exited { code } if !was_exited => Some(code),
+                _ => None,
+            };
+            let name = info.name.clone();
+            match exit {
+                Some(None | Some(0)) => {
+                    self.toast(format!("{name} finished"), ToastKind::Done, Some(id));
+                }
+                Some(Some(code)) => {
+                    let text = format!("{name} failed (exit {code})");
+                    self.toast(text, ToastKind::Failed, Some(id));
+                }
+                None => {}
+            }
             return;
         };
-        self.set_flash(body.clone());
+        self.toast(body.clone(), kind, Some(id));
         self.queued.push(Action::Notify {
             title: "octo".into(),
             body,
@@ -2836,6 +2860,17 @@ impl App {
         {
             self.drag = Some((index, area));
             return Vec::new();
+        }
+        if ev.kind == MouseEventKind::Down(MouseButton::Left)
+            && let Some(Target::Toast(i)) = target
+        {
+            // The pane may have been closed since the toast appeared.
+            if let Some(id) = self.toasts.remove(i).and_then(|t| t.pane)
+                && self.workspace_of(id).is_some()
+            {
+                self.show(id);
+            }
+            return self.take_actions();
         }
         if let Some(actions) = self.on_wheel_or_passthrough(&ev, target) {
             return actions;
@@ -5629,7 +5664,47 @@ mod tests {
             update(&mut a, 2, AgentState::Waiting),
             vec![waiting_notification(2)]
         );
-        assert_eq!(a.flash(), Some("p2 is waiting"));
+        assert_eq!(a.toasts.iter().next().unwrap().text, "p2 is waiting");
+    }
+
+    #[test]
+    fn waiting_toast_names_the_pane() {
+        let mut a = app(vec![
+            info(1, AgentState::Idle),
+            info(2, AgentState::Working),
+        ]);
+        update(&mut a, 2, AgentState::Waiting);
+        let t = a.toasts.iter().next().unwrap();
+        assert_eq!(t.kind, ToastKind::Waiting);
+        assert_eq!(t.pane, Some(PaneId(2)));
+        assert_eq!(t.text, "p2 is waiting");
+    }
+
+    #[test]
+    fn exit_of_unfocused_pane_toasts() {
+        for (code, kind, text) in [
+            (Some(0), ToastKind::Done, "p2 finished"),
+            (None, ToastKind::Done, "p2 finished"),
+            (Some(3), ToastKind::Failed, "p2 failed (exit 3)"),
+        ] {
+            let mut a = app(vec![
+                info(1, AgentState::Idle),
+                info(2, AgentState::Working),
+            ]);
+            assert!(update(&mut a, 2, AgentState::Exited { code }).is_empty());
+            let t = a.toasts.iter().next().unwrap();
+            assert_eq!(
+                (t.kind, t.pane, t.text.as_str()),
+                (kind, Some(PaneId(2)), text)
+            );
+            // Only the change into the state is announced.
+            a.toasts = Toasts::default();
+            update(&mut a, 2, AgentState::Exited { code });
+            assert!(a.toasts.iter().next().is_none());
+        }
+        let mut a = app(vec![info(1, AgentState::Working)]);
+        update(&mut a, 1, AgentState::Exited { code: Some(0) });
+        assert!(a.toasts.iter().next().is_none());
     }
 
     fn failing_pr(id: u32, state: AgentState) -> PaneInfo {
@@ -6216,6 +6291,39 @@ mod tests {
         assert!(!a.zoomed);
         a.on_mouse(click(), Some(Target::Header(PaneId(1))));
         assert!(a.zoomed);
+    }
+
+    /// Left-clicks the top-right corner of the screen, where the newest toast is.
+    fn click_toast(a: &mut App) {
+        let screen = ratatui::layout::Rect::new(0, 0, 120, 40);
+        let target = crate::view::hit(a, screen, 119, 0);
+        assert_eq!(target, Some(Target::Toast(0)));
+        a.on_mouse(click(), target);
+    }
+
+    #[test]
+    fn click_on_toast_focuses_its_pane() {
+        let mut a = two();
+        a.toasts.push(Toast {
+            text: "p2 is waiting".into(),
+            kind: ToastKind::Waiting,
+            pane: Some(PaneId(2)),
+            born: Instant::now(),
+        });
+        click_toast(&mut a);
+        assert_eq!(a.focused(), Some(PaneId(2)));
+        assert!(a.toasts.iter().next().is_none());
+        assert!(a.selection.is_none());
+    }
+
+    #[test]
+    fn click_on_info_toast_dismisses_it() {
+        let mut a = two();
+        a.set_flash("copied");
+        click_toast(&mut a);
+        assert_eq!(a.focused(), Some(PaneId(1)));
+        assert!(a.toasts.iter().next().is_none());
+        assert!(a.selection.is_none());
     }
 
     #[test]
@@ -7276,7 +7384,7 @@ mod tests {
     fn comment_needs_a_file() {
         let mut a = reviewing();
         for c in ['c', 'x'] {
-            a.flash = None;
+            a.toasts = Toasts::default();
             a.on_key(press(KeyCode::Char(c)));
             assert_eq!(a.mode, Mode::Diff, "{c}");
             assert_eq!(a.flash(), Some("there is no file here to comment on"));
