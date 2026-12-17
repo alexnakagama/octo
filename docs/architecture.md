@@ -86,7 +86,7 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 | `octo-server`   | Socket listener, one task per connection, resync, periodic tasks, phone view | `src/lib.rs` (`run`), `src/connection.rs`, `src/web.rs` |
 | `octo-client`   | Connect + handshake, autostart, typed send/recv             | `src/lib.rs` |
 | `octo-tui`      | `App` state (pure), layout/drawing, diff view, key encoding, mirrors | `src/app.rs`, `src/view.rs`, `src/diff.rs`, `src/lib.rs` (`run`) |
-| `octo`          | CLI: attach, server, new, ls, send, wait, capture, diff, hook, kill-server | `src/main.rs`, `src/hook.rs` |
+| `octo`          | CLI: attach, server, new, ls, send, wait, capture, diff, hook, statusline, kill-server | `src/main.rs`, `src/hook.rs`, `src/statusline.rs` |
 
 ## Data flow
 

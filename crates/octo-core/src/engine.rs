@@ -13,12 +13,13 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::broadcast;
 
 use crate::agent::{AgentTracker, Heuristics};
+use crate::claude_settings;
 use crate::folder;
 use crate::manifest::{SavedPane, SavedWorkspace, SavedWorktree};
 use crate::overlap::{self, Work};
 use crate::pane::{Pane, PaneParts, PaneState, progress};
 use crate::pr;
-use crate::profile::{self, AgentProfile, PromptMode};
+use crate::profile::{self, AgentHooks, AgentProfile, PromptMode};
 use crate::prompt::{self, Menu};
 use crate::sync::lock;
 use crate::term::Emulator;
@@ -1412,8 +1413,8 @@ impl Engine {
             changed = Some(st.info.clone());
         }
         drop(st);
-        if new_session {
-            lock(&self.inner.usage).remove(&pane.id);
+        if new_session && let Some(reader) = lock(&self.inner.usage).get_mut(&pane.id) {
+            reader.restart();
         }
         if let Some(info) = changed {
             let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
@@ -1436,6 +1437,33 @@ impl Engine {
         let Some(usage) = readers.entry(pane).or_default().poll(path)? else {
             return Ok(());
         };
+        let mut st = lock(&target.state);
+        if st.info.state.is_exited() || st.info.usage.as_ref() == Some(&usage) {
+            return Ok(());
+        }
+        st.info.usage = Some(usage);
+        let info = st.info.clone();
+        drop(st);
+        let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
+        Ok(())
+    }
+
+    /// The size of the agent's context window, as Claude Code reported it to
+    /// `octo statusline` (ADR 0069). It replaces the window guessed from the
+    /// model, now and for the rest of the agent's run.
+    pub fn context_window(&self, pane: PaneId, window: u64) -> Result<(), CoreError> {
+        if window == 0 {
+            return Ok(());
+        }
+        let mut readers = lock(&self.inner.usage);
+        let target = self.pane(pane)?;
+        if lock(&target.state).info.state.is_exited() {
+            return Ok(());
+        }
+        let Some(usage) = readers.entry(pane).or_default().set_window(window) else {
+            return Ok(());
+        };
+        drop(readers);
         let mut st = lock(&target.state);
         if st.info.state.is_exited() || st.info.usage.as_ref() == Some(&usage) {
             return Ok(());
@@ -1633,7 +1661,10 @@ fn resolve_command(
         let profile = profile.ok_or_else(|| CoreError::UnknownProfile(req.profile.clone()))?;
         let mut command = profile.command;
         if let Some(octo) = agent_hooks {
-            command.extend(profile::hook_args(profile.hooks, octo));
+            let user_line = (profile.hooks == AgentHooks::Claude)
+                .then(claude_settings::user_status_line)
+                .flatten();
+            command.extend(profile::hook_args(profile.hooks, octo, user_line.as_ref()));
         }
         let mut typed = None;
         if let Some(prompt) = prompt {
@@ -1943,7 +1974,7 @@ mod tests {
         };
         let octo = Path::new("/usr/bin/octo");
         let mut expected = vec!["codex".to_owned()];
-        expected.extend(profile::hook_args(profile::AgentHooks::Codex, octo));
+        expected.extend(profile::hook_args(profile::AgentHooks::Codex, octo, None));
         expected.extend(["--".to_owned(), "fix it".to_owned()]);
         assert_eq!(resolve_builtin(&req, Some(octo)), expected);
     }
@@ -3227,6 +3258,37 @@ mod tests {
         // The reader is gone too: the same file is read from the start.
         engine.transcript(id, file.path()).unwrap();
         assert!(engine.panes()[0].usage.is_some());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_reported_context_window_replaces_the_guess() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        let window = || engine.panes()[0].usage.as_ref().and_then(|u| u.window);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let line = r#"{"type":"assistant","message":{"id":"a","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":10}}}"#;
+        std::fs::write(file.path(), format!("{line}\n")).unwrap();
+
+        engine
+            .hook(id, HookEvent::Working, Some("abc".into()), None)
+            .unwrap();
+        engine.transcript(id, file.path()).unwrap();
+        assert_eq!(window(), Some(1_000_000));
+        engine.context_window(id, 400_000).unwrap();
+        assert_eq!(window(), Some(400_000));
+        // A size of 0 says nothing.
+        engine.context_window(id, 0).unwrap();
+        assert_eq!(window(), Some(400_000));
+
+        // A new conversation in the same agent keeps the window.
+        engine
+            .hook(id, HookEvent::Idle, Some("def".into()), None)
+            .unwrap();
+        assert_eq!(engine.panes()[0].usage, None);
+        engine.transcript(id, file.path()).unwrap();
+        assert_eq!(window(), Some(400_000));
+        assert!(engine.context_window(PaneId(999), 400_000).is_err());
         engine.shutdown();
     }
 

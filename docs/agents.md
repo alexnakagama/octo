@@ -89,6 +89,18 @@ session's tokens, as `62% · 120k`. Usage comes from the agent's own transcript,
 octo reads when a hook reports its `transcript_path`, so agents without hooks show none
 ([ADR 0067](decisions/0067-token-usage.md)).
 
+The transcript doesn't record the size of the context window, so for Claude Code octo
+gets it from Claude Code itself, through its status line. octo sets the status line of
+the panes it starts to `octo statusline`. That command reports the window size, then
+runs **your own status line** with the same input and shows its output, so your status
+line looks the same as without octo. It is the one in your project's
+`.claude/settings.local.json`, else `.claude/settings.json`, else
+`~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`). Its `padding` and
+`refreshInterval` are copied from your user settings when the pane starts. Until the
+first report, or if managed settings replace the status line, octo guesses the size
+from the model. The gauge then shows the percentage that `/context` shows
+([ADR 0069](decisions/0069-context-window-from-claude-code.md)).
+
 ## Sub-agents
 
 `octo hook` follows the sub-agents a Claude Code agent starts with its `Agent` (or
@@ -207,6 +219,13 @@ only reports its state if you add the hooks yourself, in
     "SubagentStop":     [{ "hooks": [{ "type": "command", "command": "octo hook SubagentStop" }] }]
   }
 }
+```
+
+For the real [context window size](#token-usage), also set the status line to
+`octo statusline`, with your own status line command as its argument if you have one:
+
+```json
+"statusLine": { "type": "command", "command": "octo statusline 'bash ~/.claude/statusline.sh'" }
 ```
 
 [Todo progress](#todo-progress) needs `PostToolUse` without a `matcher`, or with one

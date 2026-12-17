@@ -521,6 +521,12 @@ pub enum ClientMsg {
         /// Path of the agent's own transcript, which token usage is read from.
         transcript: Option<String>,
     },
+    /// The size of a Claude Code agent's context window, as Claude Code
+    /// reports it to `octo statusline` (ADR 0069).
+    ContextWindow {
+        pane: PaneId,
+        window: u64,
+    },
     ListPanes,
     /// Hold `text` and send it to the pane's agent once its turn ends.
     Queue {

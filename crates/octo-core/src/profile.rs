@@ -7,6 +7,8 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
+use crate::claude_settings::StatusLine;
+
 /// Claude Code events that octo listens to for pane state.
 const CLAUDE_EVENTS: [&str; 7] = [
     "SessionStart",
@@ -114,9 +116,11 @@ pub fn resolve(profiles: &[AgentProfile], name: &str) -> Option<AgentProfile> {
 }
 
 /// Extra arguments that make an agent report its state through `octo hook`,
-/// and for Claude Code also offer the todo tools those reports cover.
-/// `octo` is the executable the hooks call.
-pub fn hook_args(hooks: AgentHooks, octo: &Path) -> Vec<String> {
+/// and for Claude Code also offer the todo tools those reports cover and run
+/// `octo statusline`, which reports the context window (ADR 0069). `octo` is
+/// the executable the hooks call. `user_line` is the user's own status line,
+/// whose padding and refresh interval octo's keeps; it runs the command itself.
+pub fn hook_args(hooks: AgentHooks, octo: &Path, user_line: Option<&StatusLine>) -> Vec<String> {
     match hooks {
         AgentHooks::None => Vec::new(),
         AgentHooks::Claude => {
@@ -129,8 +133,9 @@ pub fn hook_args(hooks: AgentHooks, octo: &Path) -> Vec<String> {
                 })
                 .collect();
             let settings = format!(
-                r#"{{"env":{{"{CLAUDE_TODO_ENV}":"1"}},"hooks":{{{}}}}}"#,
-                events.join(",")
+                r#"{{"env":{{"{CLAUDE_TODO_ENV}":"1"}},"hooks":{{{}}},"statusLine":{}}}"#,
+                events.join(","),
+                status_line(&octo, user_line)
             );
             vec!["--settings".to_owned(), settings]
         }
@@ -145,6 +150,24 @@ pub fn hook_args(hooks: AgentHooks, octo: &Path) -> Vec<String> {
             args
         }
     }
+}
+
+/// The `statusLine` setting that runs `octo statusline`, with the user's
+/// padding and refresh interval. `octo` is already shell-quoted.
+fn status_line(octo: &str, user_line: Option<&StatusLine>) -> String {
+    let mut line = serde_json::json!({
+        "type": "command",
+        "command": format!("{octo} statusline"),
+    });
+    if let Some(user) = user_line {
+        if let Some(padding) = user.padding {
+            line["padding"] = padding.into();
+        }
+        if let Some(every) = user.refresh_interval {
+            line["refreshInterval"] = every.into();
+        }
+    }
+    line.to_string()
 }
 
 /// The overrides that turn on Codex's hooks for one run. Codex asks the user to
@@ -262,12 +285,12 @@ mod tests {
 
     #[test]
     fn profile_without_hooks_gets_no_args() {
-        assert!(hook_args(AgentHooks::None, Path::new("/usr/bin/octo")).is_empty());
+        assert!(hook_args(AgentHooks::None, Path::new("/usr/bin/octo"), None).is_empty());
     }
 
     #[test]
     fn profile_claude_hooks_cover_every_event() {
-        let args = hook_args(AgentHooks::Claude, Path::new("/usr/bin/octo"));
+        let args = hook_args(AgentHooks::Claude, Path::new("/usr/bin/octo"), None);
         assert_eq!(args.len(), 2);
         assert_eq!(args[0], "--settings");
         for event in CLAUDE_EVENTS {
@@ -280,9 +303,35 @@ mod tests {
 
     #[test]
     fn profile_claude_gets_the_todo_tools() {
-        let args = hook_args(AgentHooks::Claude, Path::new("/usr/bin/octo"));
+        let args = hook_args(AgentHooks::Claude, Path::new("/usr/bin/octo"), None);
         let settings: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
         assert_eq!(settings["env"][CLAUDE_TODO_ENV], "1");
+    }
+
+    #[test]
+    fn profile_claude_runs_octos_status_line_with_the_users_timing() {
+        let octo = Path::new("/usr/bin/octo");
+        let args = hook_args(AgentHooks::Claude, octo, None);
+        let settings: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
+        assert_eq!(
+            settings["statusLine"],
+            serde_json::json!({"type": "command", "command": "'/usr/bin/octo' statusline"})
+        );
+
+        let user = StatusLine {
+            command: "bash ~/s.sh".into(),
+            padding: Some(0),
+            refresh_interval: Some(30),
+        };
+        let args = hook_args(AgentHooks::Claude, octo, Some(&user));
+        let settings: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
+        assert_eq!(settings["statusLine"]["padding"], 0);
+        assert_eq!(settings["statusLine"]["refreshInterval"], 30);
+        // The user's command runs inside `octo statusline`, not in its place.
+        assert_eq!(
+            settings["statusLine"]["command"],
+            "'/usr/bin/octo' statusline"
+        );
     }
 
     #[test]
@@ -310,7 +359,7 @@ mod tests {
     #[test]
     fn profile_hook_path_survives_shell_and_json_quoting() {
         let path = r#"/tmp/it's a "dir"/octo"#;
-        let args = hook_args(AgentHooks::Claude, Path::new(path));
+        let args = hook_args(AgentHooks::Claude, Path::new(path), None);
 
         let start = args[1].find(r#""command":""#).unwrap() + r#""command":""#.len();
         let end = start + args[1][start..].find(r#" hook SessionStart""#).unwrap();
@@ -326,7 +375,7 @@ mod tests {
 
     #[test]
     fn profile_codex_hook_is_a_notify_override() {
-        let args = hook_args(AgentHooks::Codex, Path::new("/usr/bin/octo"));
+        let args = hook_args(AgentHooks::Codex, Path::new("/usr/bin/octo"), None);
         assert_eq!(
             args[..2],
             [
@@ -338,7 +387,7 @@ mod tests {
 
     #[test]
     fn profile_codex_hooks_cover_turn_start() {
-        let args = hook_args(AgentHooks::Codex, Path::new("/usr/bin/octo"));
+        let args = hook_args(AgentHooks::Codex, Path::new("/usr/bin/octo"), None);
         let state = args.last().unwrap();
         for (event, label, timeout) in CODEX_EVENTS {
             let command = format!("'/usr/bin/octo' hook {event}");
@@ -382,7 +431,7 @@ mod tests {
     #[test]
     fn profile_codex_hook_path_survives_toml_quoting() {
         let path = r#"/tmp/it's a "dir\"/octo"#;
-        let args = hook_args(AgentHooks::Codex, Path::new(path));
+        let args = hook_args(AgentHooks::Codex, Path::new(path), None);
 
         let start = r#"notify=[""#.len();
         let end = args[1].find(r#"","hook""#).unwrap();

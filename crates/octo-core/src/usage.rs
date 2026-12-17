@@ -13,8 +13,9 @@ use serde::Deserialize;
 const MAX_POLL_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Claude's standard and long context windows. The transcript doesn't state
-/// the window, so it comes from the reply's model; for a model not known to
-/// be long, the long one is assumed once the context has outgrown the other.
+/// the window, so unless Claude Code has reported it through octo's status
+/// line (ADR 0069) it is guessed from the reply's model; for a model not known
+/// to be long, the long one is assumed once the context has outgrown the other.
 const CLAUDE_WINDOW: u64 = 200_000;
 const CLAUDE_LONG_WINDOW: u64 = 1_000_000;
 
@@ -45,6 +46,9 @@ pub struct UsageReader {
     outgrown: bool,
     /// What the last poll that found a change returned.
     last: Option<TokenUsage>,
+    /// The Claude context window Claude Code reported, which beats the guess.
+    /// It belongs to the agent, not the transcript, so it survives a reset.
+    reported: Option<u64>,
 }
 
 impl UsageReader {
@@ -63,10 +67,8 @@ impl UsageReader {
             ));
         }
         if self.path != path || meta.len() < self.offset {
-            *self = UsageReader {
-                path: path.to_owned(),
-                ..UsageReader::default()
-            };
+            self.restart();
+            self.path = path.to_owned();
         }
         let mut file = File::open(path)?;
         file.seek(SeekFrom::Start(self.offset))?;
@@ -102,11 +104,11 @@ impl UsageReader {
                     totals.input += input + cache_create;
                     totals.output += output;
                     self.outgrown |= totals.context > CLAUDE_WINDOW;
-                    totals.window = Some(if long || self.outgrown {
+                    totals.window = Some(self.reported.unwrap_or(if long || self.outgrown {
                         CLAUDE_LONG_WINDOW
                     } else {
                         CLAUDE_WINDOW
-                    });
+                    }));
                 }
                 Line::Codex(usage) => self.totals = usage,
             }
@@ -117,6 +119,30 @@ impl UsageReader {
         }
         self.last = Some(self.totals.clone());
         Ok(self.last.clone())
+    }
+}
+
+impl UsageReader {
+    /// Forgets the transcript, as for a new conversation, but keeps the
+    /// reported window.
+    pub fn restart(&mut self) {
+        *self = UsageReader {
+            reported: self.reported,
+            ..UsageReader::default()
+        };
+    }
+
+    /// Takes the Claude context window Claude Code reported. Returns the
+    /// usage with it, if any has been read and its window changed.
+    pub fn set_window(&mut self, window: u64) -> Option<TokenUsage> {
+        self.reported = Some(window);
+        let last = self.last.as_mut()?;
+        if last.window == Some(window) {
+            return None;
+        }
+        last.window = Some(window);
+        self.totals.window = Some(window);
+        Some(last.clone())
     }
 }
 
@@ -325,6 +351,38 @@ mod tests {
         assert_eq!(
             window("g", "global.anthropic.claude-fable-5-2"),
             Some(1_000_000)
+        );
+    }
+
+    #[test]
+    fn a_reported_window_beats_the_guess_and_survives_a_restart() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let mut reader = UsageReader::default();
+        // Before anything is read there is no usage to update.
+        assert_eq!(reader.set_window(400_000), None);
+        let opus = |id: &str| {
+            reply(id, 100, 10).replace(r#""usage""#, r#""model":"claude-opus-5-5","usage""#)
+        };
+        append(&mut file, &opus("a"));
+        assert_eq!(
+            reader.poll(file.path()).unwrap(),
+            usage(110, 400_000, 100, 10)
+        );
+        // A change is returned once; the same window again is nothing new.
+        assert_eq!(reader.set_window(500_000), usage(110, 500_000, 100, 10));
+        assert_eq!(reader.set_window(500_000), None);
+        append(&mut file, &opus("b"));
+        assert_eq!(
+            reader.poll(file.path()).unwrap().unwrap().window,
+            Some(500_000)
+        );
+
+        reader.restart();
+        let mut other = tempfile::NamedTempFile::new().unwrap();
+        append(&mut other, &opus("c"));
+        assert_eq!(
+            reader.poll(other.path()).unwrap(),
+            usage(110, 500_000, 100, 10)
         );
     }
 

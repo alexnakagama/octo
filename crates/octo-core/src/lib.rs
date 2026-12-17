@@ -4,6 +4,7 @@
 //! [`Engine::subscribe`].
 
 pub mod agent;
+pub mod claude_settings;
 mod engine;
 mod folder;
 pub mod manifest;

@@ -1,7 +1,9 @@
-//! The `octo` command: attach (default), server, new, ls, hook, kill-server.
+//! The `octo` command: attach (default), server, new, ls, hook, statusline,
+//! kill-server.
 
 mod config;
 mod hook;
+mod statusline;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -145,6 +147,13 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
         rest: Vec<String>,
     },
+    /// Claude Code's status line in octo panes: reports the context window,
+    /// then runs your own status line (see docs/agents.md).
+    Statusline {
+        /// The status line command to run after reporting. Without it, the
+        /// one in your Claude Code settings.
+        command: Option<String>,
+    },
     /// Stop the daemon and every agent in it. The panes come back the next
     /// time it starts.
     KillServer {
@@ -215,7 +224,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     // A broken config stops everything but the commands that must keep
     // working without it: agent hooks and stopping the daemon.
     let config = match command {
-        Cmd::Hook { .. } | Cmd::KillServer { .. } => config::Config::default(),
+        Cmd::Hook { .. } | Cmd::Statusline { .. } | Cmd::KillServer { .. } => {
+            config::Config::default()
+        }
         _ => config::load(&paths::config_path())?,
     };
     let result: Result<()> = match command {
@@ -269,6 +280,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             hook::run(&event, &rest).await;
             Ok(())
         }
+        Cmd::Statusline { command } => return Ok(statusline::run(command).await),
         Cmd::KillServer { forget } => {
             kill_server(&socket).await?;
             if forget {

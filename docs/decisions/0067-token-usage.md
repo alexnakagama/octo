@@ -1,6 +1,6 @@
 # ADR 0067: Token usage and context in the sidebar
 
-Status: Accepted
+Status: Accepted, amended by [ADR 0069](0069-context-window-from-claude-code.md) (window size)
 Date: 2026-12-17
 
 ## Context
