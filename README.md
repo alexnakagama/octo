@@ -59,6 +59,8 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 - A **file view** (prefix `F`) of the files being changed, which agents are on each
   and how long ago.
 - Desktop notifications, also while you are detached.
+- A **while you were away** list on reattaching: turns each agent finished, who is
+  waiting or exited, files touched and pull request changes.
 
 **Working in parallel**
 
@@ -168,6 +170,11 @@ On an exited agent that shows its summary card, `r` restarts it in place (Claude
 resumes its conversation) and `R` starts a new conversation. Neither needs the
 prefix. "Restart agent" in the command palette does the same as `r`.
 
+If you reattach after 5 minutes or more and something happened, the "While you were
+away" list opens: `j`/`k` or the arrows choose, `Enter` jumps to the agent and `Esc`
+closes. "While you were away" in the command palette opens it again. The daemon
+collects it only while no client is attached, and loses it if it restarts.
+
 | Agents                       |     | Splits and workspaces       |       |
 |------------------------------|-----|-----------------------------|-------|
 | New agent                    | `c` | Split right / down          | `\|` `-` |
@@ -247,6 +254,8 @@ prefix = "C-a"                # C-<char> or C-Space (default: C-b)
 theme = "tokyo-night"         # default, octo, catppuccin-mocha,
                               # catppuccin-latte, tokyo-night or gruvbox-dark
 sidebar_order = "attention"   # or "created"
+away_digest_min = 5           # minutes away before the "While you were away"
+                              # list opens on reattaching; 0 never opens it
 mouse = true
 nerd_font = false             # powerline status line; needs a Nerd Font
 animations = true             # glow when an agent changes state

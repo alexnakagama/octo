@@ -1,3 +1,5 @@
+Status: done 2026-12-18
+
 # While you were away
 
 **Goal:** When the first client reattaches after at least 5 minutes with no client attached, show a dismissible list of what each agent did in that time: turns finished, now waiting, exited, files touched and PR status changes. Enter jumps to an agent.   **ADR:** to write, 0078

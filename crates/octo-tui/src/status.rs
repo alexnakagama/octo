@@ -87,6 +87,7 @@ fn mode_badge(app: &App) -> (String, Style) {
         Mode::Overview { .. } if app.reply.is_some() => ("REPLY", typing),
         Mode::Overview { .. } => ("OVERVIEW", typing),
         Mode::Files { .. } => ("FILES", typing),
+        Mode::Away { .. } => ("AWAY", typing),
         Mode::Navigator { .. } => ("GO TO", typing),
         Mode::Prompt(PromptFor::Rename(_) | PromptFor::RenamePane(_)) => ("RENAME", typing),
         Mode::Prompt(PromptFor::Comment) => ("COMMENT", typing),
@@ -403,6 +404,10 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
             theme,
             &[("↑/↓", "choose"), ("enter", "focus"), ("esc", "close")],
         ),
+        Mode::Away { .. } => hints(
+            theme,
+            &[("↑/↓", "choose"), ("enter", "go"), ("esc", "close")],
+        ),
         Mode::Help { .. } => hints(theme, &[("j/k", "scroll"), ("esc", "close")]),
         Mode::PhoneView => hints(
             theme,
@@ -618,6 +623,7 @@ mod tests {
                 panes,
                 workspaces: vec![ws(1, "main")],
                 profiles: vec!["claude".into()],
+                away: None,
             },
             None,
             Prefix::default(),

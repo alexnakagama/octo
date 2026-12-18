@@ -4,10 +4,11 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use crate::away::{self, AwayRow};
 use octo_client::Welcome;
 use octo_protocol::{
-    Activity, ActivityKind, AgentState, BaseStatus, ClientMsg, PaneId, PaneInfo, PaneSize,
-    PrChecks, PrFeedback, PrState, PrTrouble, ServerMsg, Size, SpawnRequest, WebStatus,
+    Activity, ActivityKind, AgentState, AwayDigest, BaseStatus, ClientMsg, PaneId, PaneInfo,
+    PaneSize, PrChecks, PrFeedback, PrState, PrTrouble, ServerMsg, Size, SpawnRequest, WebStatus,
     WorkspaceId, WorkspaceInfo,
 };
 use octo_protocol::{paths, version};
@@ -158,6 +159,10 @@ pub enum Mode {
     },
     /// Browsing the files being changed, in [`App::file_rows`].
     Files {
+        selected: usize,
+    },
+    /// Reading what happened while detached, in [`App::away_rows`].
+    Away {
         selected: usize,
     },
     /// Choosing where to go among [`App::navigator_rows`].
@@ -704,6 +709,8 @@ pub struct StateCounts {
 }
 
 pub struct App {
+    /// What happened while no client was attached, kept for the session.
+    pub away: Option<AwayDigest>,
     /// Every pane of the session, in every workspace.
     pub panes: Vec<PaneEntry>,
     pub workspaces: Vec<WorkspaceInfo>,
@@ -820,6 +827,7 @@ impl App {
             .map(|p| p.info.id);
         let empty = panes.is_empty() && !welcome.profiles.is_empty();
         let mut app = App {
+            away: welcome.away,
             focused: first,
             splits: first.map(Splits::new),
             panes,
@@ -1931,6 +1939,53 @@ impl App {
         };
     }
 
+    /// The rows of the away list, as things stand now.
+    pub fn away_rows(&self) -> Vec<AwayRow> {
+        let Some(digest) = &self.away else {
+            return Vec::new();
+        };
+        let panes: Vec<PaneInfo> = self.panes.iter().map(|p| p.info.clone()).collect();
+        away::rows(digest, &panes)
+    }
+
+    /// Shows the away list at startup, if the user was gone for at least
+    /// `min` minutes; 0 never shows it.
+    pub fn open_away_at_startup(&mut self, min: u32) {
+        let long_enough = self
+            .away
+            .as_ref()
+            .is_some_and(|d| min > 0 && d.away_ms >= u64::from(min) * 60_000);
+        if long_enough && self.mode == Mode::Normal && !self.away_rows().is_empty() {
+            self.mode = Mode::Away { selected: 0 };
+        }
+    }
+
+    fn on_key_away(&mut self, key: KeyEvent, selected: usize) -> Vec<Action> {
+        let rows = self.away_rows();
+        // Rows can go, which can leave the selection past the end.
+        let selected = selected.min(rows.len().saturating_sub(1));
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => self.away_move(selected, 1),
+            KeyCode::Up | KeyCode::Char('k') => self.away_move(selected, -1),
+            KeyCode::Enter => {
+                if let Some(row) = rows.get(selected) {
+                    self.show(row.pane);
+                }
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn away_move(&mut self, selected: usize, by: isize) {
+        let last = self.away_rows().len().saturating_sub(1);
+        self.mode = Mode::Away {
+            selected: selected.saturating_add_signed(by).min(last),
+        };
+    }
+
     /// Overview rows: waiting panes by age, then the rest by id.
     pub fn overview_order(&self) -> Vec<PaneId> {
         let mut order = self.waiting_by_age();
@@ -2593,6 +2648,7 @@ impl App {
             Mode::Overview { .. } if self.reply.is_some() => self.on_key_reply(key),
             Mode::Overview { selected } => self.on_key_overview(key, selected),
             Mode::Files { selected } => self.on_key_files(key, selected),
+            Mode::Away { selected } => self.on_key_away(key, selected),
             Mode::Navigator { selected } => self.on_key_navigator(key, selected),
             Mode::Prompt(what) => self.on_key_prompt(key, what),
             Mode::Menu { on, selected } => self.on_key_menu(key, on, selected),
@@ -2903,6 +2959,14 @@ impl App {
                 MouseEventKind::Down(_) if target == Some(Target::FilesOutside) => {
                     self.mode = Mode::Normal;
                 }
+                _ => {}
+            }
+            return Vec::new();
+        }
+        if let Mode::Away { selected } = self.mode {
+            match ev.kind {
+                MouseEventKind::ScrollUp => self.away_move(selected, -1),
+                MouseEventKind::ScrollDown => self.away_move(selected, 1),
                 _ => {}
             }
             return Vec::new();
@@ -3783,6 +3847,13 @@ impl App {
                 self.mode = Mode::Overview { selected };
             }
             Command::Files => self.mode = Mode::Files { selected: 0 },
+            Command::Away => {
+                if self.away_rows().is_empty() {
+                    self.set_flash("nothing new");
+                } else {
+                    self.mode = Mode::Away { selected: 0 };
+                }
+            }
             Command::GoTo => {
                 self.mode = Mode::Navigator {
                     selected: self
@@ -4073,6 +4144,7 @@ mod tests {
                 panes,
                 workspaces: vec![ws(1, "main")],
                 profiles: vec!["claude".into(), "shell".into()],
+                away: None,
             },
             Some("/repo".into()),
             Prefix::default(),
@@ -5419,6 +5491,59 @@ mod tests {
             a.on_key(press(close));
             assert_eq!(a.mode, Mode::Normal);
         }
+    }
+
+    fn app_back_from(away_ms: u64) -> App {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.away = Some(AwayDigest {
+            since: 0,
+            away_ms,
+            panes: [1, 2]
+                .map(|id| octo_protocol::AwayPane {
+                    id: PaneId(id),
+                    turns: 1,
+                    waiting: false,
+                    exited: false,
+                    files: Vec::new(),
+                    files_total: 0,
+                    pr: None,
+                })
+                .into(),
+        });
+        a
+    }
+
+    #[test]
+    fn away_opens_only_after_the_threshold() {
+        let mut a = app_back_from(5 * 60_000 - 1);
+        a.open_away_at_startup(5);
+        assert_eq!(a.mode, Mode::Normal);
+        let mut a = app_back_from(5 * 60_000);
+        a.open_away_at_startup(0);
+        assert_eq!(a.mode, Mode::Normal);
+        a.open_away_at_startup(5);
+        assert_eq!(a.mode, Mode::Away { selected: 0 });
+    }
+
+    #[test]
+    fn away_moves_enter_focuses_and_reopens() {
+        let mut a = app_back_from(0);
+        a.run_command(Command::Away);
+        a.on_key(press(KeyCode::Char('j')));
+        a.on_key(press(KeyCode::Down));
+        assert_eq!(a.mode, Mode::Away { selected: 1 });
+        a.on_key(press(KeyCode::Enter));
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.focused(), Some(PaneId(2)));
+        for close in [KeyCode::Esc, KeyCode::Char('q')] {
+            a.run_command(Command::Away);
+            a.on_key(press(close));
+            assert_eq!(a.mode, Mode::Normal);
+        }
+        a.away = None;
+        a.run_command(Command::Away);
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.flash(), Some("nothing new"));
     }
 
     #[test]

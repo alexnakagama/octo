@@ -693,6 +693,41 @@ pub struct WebDevice {
     pub reply: bool,
 }
 
+/// What happened while no client was attached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwayDigest {
+    /// When the last client detached, Unix epoch ms.
+    pub since: u64,
+    pub away_ms: u64,
+    /// Only the panes that something happened to.
+    pub panes: Vec<AwayPane>,
+}
+
+/// What one pane did while no client was attached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwayPane {
+    pub id: PaneId,
+    /// Turns the agent finished.
+    pub turns: u32,
+    /// It is waiting for the user.
+    pub waiting: bool,
+    /// It exited while the user was away.
+    pub exited: bool,
+    /// Files its hooks reported changing, newest first, at most 8.
+    pub files: Vec<String>,
+    /// How many files changed, including those left out of `files`.
+    pub files_total: u32,
+    pub pr: Option<PrChange>,
+}
+
+/// A pull request's status before and after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrChange {
+    /// `None` if it wasn't known when the user left.
+    pub before: Option<PrStatus>,
+    pub after: PrStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerMsg {
     Welcome {
@@ -701,6 +736,8 @@ pub enum ServerMsg {
         /// Agent profile names the server can spawn, in menu order.
         profiles: Vec<String>,
         workspaces: Vec<WorkspaceInfo>,
+        /// Set only for the client that attaches after none was attached.
+        away: Option<AwayDigest>,
     },
     Error {
         message: String,

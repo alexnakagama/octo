@@ -1,6 +1,7 @@
 //! The octo daemon (ADR 0001): accepts client connections on a Unix socket
 //! and translates protocol messages into [`octo_core::Engine`] calls.
 
+mod away;
 mod connection;
 mod notify;
 mod push;
@@ -15,7 +16,7 @@ pub use web::{WebBind, WebConfig};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use octo_core::manifest::{self, Manifest, SavedPane};
@@ -120,7 +121,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
         ))
     });
     let shutdown = Arc::new(Notify::new());
-    let attached = Arc::new(AtomicUsize::new(0));
+    let presence = connection::Presence::default();
 
     let ticker = {
         let engine = engine.clone();
@@ -158,13 +159,12 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
         .update_cache
         .map(|cache| tokio::spawn(poll_releases(cache, announce.clone())));
 
-    let notifications = (config.notifier != Notifier::Off).then(|| {
-        tokio::spawn(notify_while_detached(
-            engine.clone(),
-            config.notifier,
-            Arc::clone(&attached),
-        ))
-    });
+    // Also with the notifier off: it feeds the away log.
+    let notifications = tokio::spawn(notify_while_detached(
+        engine.clone(),
+        config.notifier,
+        presence.clone(),
+    ));
 
     let mut sigterm = signal(SignalKind::terminate()).map_err(io_err(&path))?;
     let mut sigint = signal(SignalKind::interrupt()).map_err(io_err(&path))?;
@@ -175,12 +175,12 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
                 Ok((stream, _)) => {
                     let engine = engine.clone();
                     let shutdown = Arc::clone(&shutdown);
-                    let attached = Arc::clone(&attached);
+                    let presence = presence.clone();
                     let updates = updates.clone();
                     let web = web_handle.clone();
                     tokio::spawn(async move {
                         let served =
-                            connection::serve(engine, stream, shutdown, attached, updates, web);
+                            connection::serve(engine, stream, shutdown, presence, updates, web);
                         if let Err(e) = served.await {
                             tracing::debug!("connection ended: {e}");
                         }
@@ -204,9 +204,7 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
     ticker.abort();
     changes.abort();
     pull_requests.abort();
-    if let Some(task) = notifications {
-        task.abort();
-    }
+    notifications.abort();
     if let Some(task) = pushes {
         task.abort();
     }
@@ -421,15 +419,16 @@ async fn pane_change(events: &mut broadcast::Receiver<EngineEvent>) {
     }
 }
 
-/// Runs the notifier when a pane starts waiting, or its pull request gets into
-/// trouble, and no client is attached.
-async fn notify_while_detached(engine: Engine, notifier: Notifier, attached: Arc<AtomicUsize>) {
+/// Watches the panes for the away log, and runs the notifier when a pane starts
+/// waiting, or its pull request gets into trouble, and no client is attached.
+async fn notify_while_detached(engine: Engine, notifier: Notifier, presence: connection::Presence) {
     let mut events = engine.subscribe();
     let mut watcher = notify::Watcher::default();
     loop {
         match events.recv().await {
             Ok(EngineEvent::PaneUpdated(info)) => {
-                let clients = attached.load(Ordering::Relaxed);
+                web::lock(&presence.log).observe(&info);
+                let clients = presence.count.load(Ordering::Relaxed);
                 if let Some(reason) = watcher.observe(&info, clients, Instant::now())
                     && let Some(cmd) = notify::command(&notifier, &info, reason)
                 {
@@ -438,7 +437,8 @@ async fn notify_while_detached(engine: Engine, notifier: Notifier, attached: Arc
             }
             // A new pane isn't waiting yet; this only records its state.
             Ok(EngineEvent::PaneAdded(info)) => {
-                let clients = attached.load(Ordering::Relaxed);
+                web::lock(&presence.log).observe(&info);
+                let clients = presence.count.load(Ordering::Relaxed);
                 watcher.observe(&info, clients, Instant::now());
             }
             Ok(EngineEvent::PaneRemoved(pane)) => watcher.forget(pane),
@@ -451,7 +451,11 @@ async fn notify_while_detached(engine: Engine, notifier: Notifier, attached: Arc
             ) => {}
             Err(RecvError::Lagged(n)) => {
                 tracing::debug!("notifier lagged by {n} events, resyncing");
-                watcher.resync(&engine.panes());
+                let panes = engine.panes();
+                let mut log = web::lock(&presence.log);
+                panes.iter().for_each(|p| log.observe(p));
+                drop(log);
+                watcher.resync(&panes);
             }
             Err(RecvError::Closed) => break,
         }

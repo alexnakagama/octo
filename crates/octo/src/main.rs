@@ -483,6 +483,7 @@ async fn attach(
         animations: config.animations,
         icons: config.icons,
         sidebar_order: config.sidebar_order,
+        away_digest_min: config.away_digest_min,
         theme: config.theme,
         save_theme: Box::new(|name| {
             config::save_theme(&paths::config_path(), name).map_err(|e| format!("{e:#}"))

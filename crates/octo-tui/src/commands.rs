@@ -16,6 +16,7 @@ pub enum Command {
     GoTo,
     Overview,
     Files,
+    Away,
     Diff,
     Merge,
     Update,
@@ -91,6 +92,7 @@ pub const GROUPS: &[Group] = {
                 One(C::GoTo),
                 One(C::Overview),
                 One(C::Files),
+                Palette(C::Away),
             ],
         },
         Group {
@@ -165,7 +167,7 @@ impl Command {
     /// The key that runs it after the prefix, if it has one.
     pub fn key(self) -> Option<char> {
         Some(match self {
-            Self::Restart => return None,
+            Self::Restart | Self::Away => return None,
             Self::Spawn => 'c',
             Self::Rename => 'r',
             Self::Close => 'x',
@@ -218,6 +220,7 @@ impl Command {
             Self::GoTo => "go to",
             Self::Overview => "overview",
             Self::Files => "files",
+            Self::Away => "away digest",
             Self::Diff => "diff",
             Self::Merge => "merge",
             Self::Update => "update",
@@ -254,6 +257,7 @@ impl Command {
             Self::GoTo => "Go to",
             Self::Overview => "Overview",
             Self::Files => "Files",
+            Self::Away => "While you were away",
             Self::Diff => "Review diff",
             Self::Merge => "Merge branch",
             Self::Update => "Update branch",

@@ -4,8 +4,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use octo_protocol::{
-    ClientKind, ClientMsg, FrameError, PROTOCOL_VERSION, PaneInfo, ServerMsg, WorkspaceInfo,
-    read_msg, write_msg,
+    AwayDigest, ClientKind, ClientMsg, FrameError, PROTOCOL_VERSION, PaneInfo, ServerMsg,
+    WorkspaceInfo, read_msg, write_msg,
 };
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -38,6 +38,8 @@ pub struct Welcome {
     pub panes: Vec<PaneInfo>,
     pub workspaces: Vec<WorkspaceInfo>,
     pub profiles: Vec<String>,
+    /// What happened while no client was attached, if this one ended that.
+    pub away: Option<AwayDigest>,
 }
 
 pub struct Connection {
@@ -66,6 +68,7 @@ pub async fn connect(
             panes,
             workspaces,
             profiles,
+            away,
         } => Ok((
             conn,
             Welcome {
@@ -73,6 +76,7 @@ pub async fn connect(
                 panes,
                 workspaces,
                 profiles,
+                away,
             },
         )),
         ServerMsg::Error { message } => Err(ClientError::Rejected(message)),

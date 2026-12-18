@@ -958,6 +958,47 @@ async fn spawn_pane(ctl: &mut Connection, script: &str) -> PaneId {
     pane
 }
 
+/// Finishes a turn in a new pane and returns it once the daemon has seen it.
+async fn finish_turn(ctl: &mut Connection) -> PaneId {
+    let pane = spawn_pane(ctl, "sleep 5").await;
+    hook(ctl, pane, HookEvent::Working).await;
+    hook(ctl, pane, HookEvent::Waiting).await;
+    // The daemon watches the panes on a task of its own.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    pane
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn away_digest_reports_what_happened_while_detached() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let (first, welcome) = connect(&socket, ClientKind::Attach).await.unwrap();
+    assert_eq!(welcome.away, None, "nobody had detached yet");
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let pane = finish_turn(&mut ctl).await;
+
+    let (_first, welcome) = connect(&socket, ClientKind::Attach).await.unwrap();
+    let away = welcome.away.expect("no digest after reattaching");
+    assert_eq!(away.panes.len(), 1);
+    assert_eq!(away.panes[0].id, pane);
+    assert_eq!(away.panes[0].turns, 1);
+    assert!(away.panes[0].waiting);
+
+    let (_second, welcome) = connect(&socket, ClientKind::Attach).await.unwrap();
+    assert_eq!(welcome.away, None, "a client was attached already");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn away_digest_is_not_sent_on_the_first_attach() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    finish_turn(&mut ctl).await;
+
+    let (_attach, welcome) = connect(&socket, ClientKind::Attach).await.unwrap();
+    assert_eq!(welcome.away, None);
+}
+
 /// Sends a wait on its own connection and returns the pending reply.
 fn start_wait(
     socket: &Path,

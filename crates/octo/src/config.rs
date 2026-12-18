@@ -31,6 +31,9 @@ pub struct Config {
     pub animations: bool,
     /// How the sidebar orders agents (default grouped by state).
     pub sidebar_order: SidebarOrder,
+    /// Minutes away after which reattaching shows what happened (default 5);
+    /// 0 turns it off.
+    pub away_digest_min: u32,
     /// Colors of the UI chrome.
     pub theme: Theme,
     /// The icons drawn next to agent names.
@@ -103,6 +106,7 @@ impl Default for Config {
             diff_split: DiffSplit::default(),
             animations: true,
             sidebar_order: SidebarOrder::default(),
+            away_digest_min: 5,
             theme: Theme::default(),
             icons: IconSet::default(),
             profiles: Vec::new(),
@@ -132,6 +136,7 @@ struct RawConfig {
     diff_split: Option<String>,
     animations: Option<bool>,
     sidebar_order: Option<String>,
+    away_digest_min: Option<u32>,
     theme: Option<String>,
     overlap_ignore: Option<Vec<String>>,
     update_check: Option<bool>,
@@ -356,6 +361,7 @@ fn parse(text: &str) -> Result<Config> {
         diff_split,
         animations: raw.animations.unwrap_or(true),
         sidebar_order,
+        away_digest_min: raw.away_digest_min.unwrap_or(5),
         theme,
         icons,
         profiles,
@@ -633,6 +639,14 @@ mod tests {
             assert_eq!(config.diff_split, split);
         }
         assert!(error("diff_split = \"wide\"").contains("invalid diff_split"));
+    }
+
+    #[test]
+    fn parses_away_digest_min() {
+        assert_eq!(parse("").unwrap().away_digest_min, 5);
+        assert_eq!(parse("away_digest_min = 0").unwrap().away_digest_min, 0);
+        assert_eq!(parse("away_digest_min = 30").unwrap().away_digest_min, 30);
+        assert!(parse("away_digest_min = -1").is_err());
     }
 
     #[test]

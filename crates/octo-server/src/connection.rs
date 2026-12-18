@@ -2,27 +2,37 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use octo_core::{CoreError, Engine, EngineEvent, Snapshot};
 use octo_protocol::{
-    ClientKind, ClientMsg, FrameError, PROTOCOL_VERSION, PaneId, ServerMsg, WaitFor, read_msg,
-    write_msg,
+    AwayDigest, ClientKind, ClientMsg, FrameError, PROTOCOL_VERSION, PaneId, ServerMsg, WaitFor,
+    now_ms, read_msg, write_msg,
 };
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
+use crate::away::AwayLog;
 use crate::wait::{Outcome, Waiter};
-use crate::web::{WebHandle, WebOp};
+use crate::web::{WebHandle, WebOp, lock};
+
+/// Who is attached, and what happened while nobody was.
+#[derive(Clone, Default)]
+pub(crate) struct Presence {
+    pub(crate) count: Arc<AtomicUsize>,
+    /// The count only changes under this lock, so that starting and taking the
+    /// log can't happen out of order.
+    pub(crate) log: Arc<Mutex<AwayLog>>,
+}
 
 pub(crate) async fn serve(
     engine: Engine,
     stream: UnixStream,
     shutdown: Arc<Notify>,
-    attached: Arc<AtomicUsize>,
+    presence: Presence,
     updates: watch::Receiver<Option<String>>,
     web: WebHandle,
 ) -> Result<(), FrameError> {
@@ -51,7 +61,7 @@ pub(crate) async fn serve(
 
     match kind {
         ClientKind::Control => {
-            write_msg(&mut wr, &welcome(&engine)).await?;
+            write_msg(&mut wr, &welcome(&engine, None)).await?;
             while let Some(msg) = read_msg::<_, ClientMsg>(&mut rd).await? {
                 let reply = match msg {
                     ClientMsg::Wait {
@@ -94,7 +104,7 @@ pub(crate) async fn serve(
             Ok(())
         }
         ClientKind::Attach => {
-            let _attached = AttachGuard::new(attached);
+            let (_attached, away) = AttachGuard::new(presence, engine.clone());
             // Reading is not cancel-safe, so it gets its own task (see read_msg).
             let (tx, rx) = mpsc::channel(256);
             let reader = tokio::spawn(async move {
@@ -114,7 +124,7 @@ pub(crate) async fn serve(
                 }
             });
             let result = Attached::new(engine, wr, shutdown, updates, web)
-                .run(rx)
+                .run(rx, away)
                 .await;
             reader.abort();
             result
@@ -123,27 +133,42 @@ pub(crate) async fn serve(
 }
 
 /// Counts an attached client for as long as it is alive.
-struct AttachGuard(Arc<AtomicUsize>);
+struct AttachGuard {
+    presence: Presence,
+    engine: Engine,
+}
 
 impl AttachGuard {
-    fn new(count: Arc<AtomicUsize>) -> Self {
-        count.fetch_add(1, Ordering::Relaxed);
-        AttachGuard(count)
+    /// Also returns the digest, if this is the only client attached.
+    fn new(presence: Presence, engine: Engine) -> (Self, Option<AwayDigest>) {
+        let away = {
+            let mut log = lock(&presence.log);
+            if presence.count.fetch_add(1, Ordering::Relaxed) == 0 {
+                log.take(now_ms(), &engine.panes())
+            } else {
+                None
+            }
+        };
+        (AttachGuard { presence, engine }, away)
     }
 }
 
 impl Drop for AttachGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        let mut log = lock(&self.presence.log);
+        if self.presence.count.fetch_sub(1, Ordering::Relaxed) == 1 {
+            log.start(now_ms(), &self.engine.panes());
+        }
     }
 }
 
-fn welcome(engine: &Engine) -> ServerMsg {
+fn welcome(engine: &Engine, away: Option<AwayDigest>) -> ServerMsg {
     ServerMsg::Welcome {
         server_version: env!("CARGO_PKG_VERSION").to_owned(),
         panes: engine.panes(),
         workspaces: engine.workspaces(),
         profiles: engine.profiles(),
+        away,
     }
 }
 
@@ -413,10 +438,14 @@ impl Attached {
         }
     }
 
-    async fn run(mut self, mut requests: mpsc::Receiver<ClientMsg>) -> Result<(), FrameError> {
+    async fn run(
+        mut self,
+        mut requests: mpsc::Receiver<ClientMsg>,
+        away: Option<AwayDigest>,
+    ) -> Result<(), FrameError> {
         // Subscribe first, then read state: nothing can fall in between.
         let mut events = self.engine.subscribe();
-        let welcome = welcome(&self.engine);
+        let welcome = welcome(&self.engine, away);
         self.send(&welcome).await?;
         self.send_all_snapshots().await?;
         self.send_update().await?;

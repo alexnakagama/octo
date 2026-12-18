@@ -657,6 +657,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Mode::Files { selected } = app.mode {
         draw_files(f, app, selected);
     }
+    if let Mode::Away { selected } = app.mode {
+        draw_away(f, app, selected);
+    }
     if let Mode::Navigator { selected } = app.mode {
         draw_navigator(f, app, selected);
     }
@@ -834,6 +837,7 @@ fn fades_background(app: &App, screen: Rect) -> bool {
         | Mode::SplitPick { .. }
         | Mode::Overview { .. }
         | Mode::Files { .. }
+        | Mode::Away { .. }
         | Mode::Navigator { .. }
         | Mode::PrPreview
         | Mode::PhoneView
@@ -3227,6 +3231,54 @@ fn draw_files(f: &mut Frame, app: &App, selected: usize) {
     f.render_stateful_widget(list, area, &mut state);
 }
 
+/// What each agent did while no client was attached: its name, then a dimmed
+/// line per thing that happened.
+fn draw_away(f: &mut Frame, app: &App, selected: usize) {
+    let theme = app.theme();
+    let rows = app.away_rows();
+    let height: usize = rows.iter().map(|r| 1 + r.lines.len()).sum();
+    let area = overview_area(f.area(), height.max(1));
+    let title = match &app.away {
+        Some(d) => {
+            let age = age_label(d.since, d.since.saturating_add(d.away_ms));
+            format!(" While you were away · {age} ")
+        }
+        None => " While you were away ".to_owned(),
+    };
+    let block = overlay_block(&theme)
+        .title(title)
+        .title_bottom(Line::from(" Enter go · Esc close ").fg(theme.muted));
+    f.render_widget(Clear, area);
+    if rows.is_empty() {
+        let empty = Paragraph::new(" Nothing new").fg(theme.muted);
+        f.render_widget(empty.block(block), area);
+        return;
+    }
+    let inner_width = usize::from(area.width.saturating_sub(2));
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|row| {
+            let info = app.panes.iter().find(|p| p.info.id == row.pane);
+            let icon = info.and_then(|p| profile_icon(app, &p.info));
+            let mut head = vec![Span::raw(" ")];
+            head.extend(icon);
+            let room = inner_width.saturating_sub(head.iter().map(Span::width).sum());
+            head.push(Span::raw(truncate(&printable(&row.name), room)).bold());
+            let details = row.lines.iter().map(|line| {
+                let text = truncate(&printable(line), inner_width.saturating_sub(3));
+                Line::from(format!("   {text}")).fg(theme.muted)
+            });
+            let lines: Vec<Line> = std::iter::once(Line::from(head)).chain(details).collect();
+            ListItem::new(lines)
+        })
+        .collect();
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(Style::default().bg(theme.selection).bold());
+    let mut state = ListState::default().with_selected(Some(selected.min(rows.len() - 1)));
+    f.render_stateful_widget(list, area, &mut state);
+}
+
 /// The most file names a card's overlap warning spells out.
 const CARD_FILES: usize = 2;
 
@@ -3819,6 +3871,7 @@ mod tests {
                     changed_files: Vec::new(),
                 }],
                 profiles: vec!["claude".into()],
+                away: None,
             },
             None,
             Prefix::default(),
@@ -3978,6 +4031,7 @@ mod tests {
                     changed_files: Vec::new(),
                 }],
                 profiles: vec!["claude".into()],
+                away: None,
             },
             None,
             Prefix::default(),
@@ -4678,6 +4732,33 @@ mod tests {
             at: octo_protocol::now_ms() - 7_000,
         }];
         app.on_server(ServerMsg::PaneAdded(info));
+    }
+
+    #[test]
+    fn draws_the_away_digest() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        let pane = app.panes[0].info.id;
+        app.away = Some(octo_protocol::AwayDigest {
+            since: 1_000,
+            away_ms: 20 * 60_000,
+            panes: vec![octo_protocol::AwayPane {
+                id: pane,
+                turns: 3,
+                waiting: false,
+                exited: false,
+                files: vec!["a.rs".into()],
+                files_total: 1,
+                pr: None,
+            }],
+        });
+        app.mode = Mode::Away { selected: 0 };
+        let text = screen(&app, 100, 20);
+        assert!(text.contains("While you were away · 20m"), "{text}");
+        assert!(text.contains(&app.panes[0].info.name), "{text}");
+        assert!(text.contains("3 turns · 1 file: a.rs"), "{text}");
+        assert!(text.contains("Enter go · Esc close"), "{text}");
+        app.away = None;
+        assert!(screen(&app, 100, 20).contains("Nothing new"));
     }
 
     #[test]
@@ -6101,6 +6182,7 @@ mod tests {
                 }],
                 panes,
                 profiles: vec![],
+                away: None,
             },
             None,
             Prefix::default(),

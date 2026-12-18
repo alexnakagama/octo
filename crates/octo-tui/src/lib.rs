@@ -3,6 +3,7 @@
 
 mod age;
 mod app;
+mod away;
 mod cards;
 mod clipboard;
 mod commands;
@@ -80,6 +81,8 @@ pub struct TuiOptions {
     pub diff_split: DiffSplit,
     /// Whether a state change makes the agent glow for a moment.
     pub animations: bool,
+    /// Minutes away after which the list of what happened opens; 0 is never.
+    pub away_digest_min: u32,
     /// How the sidebar orders the agents at startup.
     pub sidebar_order: SidebarOrder,
     /// Colors of the UI chrome.
@@ -161,6 +164,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
     app.diff_split = opts.diff_split;
     app.animations = opts.animations;
     app.icons = opts.icons;
+    app.open_away_at_startup(opts.away_digest_min);
     let mut tick = tokio::time::interval(TICK);
     let exit = 'main: loop {
         let size = terminal.size()?;
