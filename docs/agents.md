@@ -651,6 +651,12 @@ spawn = false               # default; true (with reply) lets the page start age
   to a Tailscale address. To replace the token, delete `<session>.web-token` from
   `~/.local/state/octo/` (or `$XDG_STATE_HOME/octo/`), then turn the page off and on
   ([ADR 0051](decisions/0051-phone-view.md)).
+- Each Claude Code or Codex agent on the page shows how full its context is, once known:
+  a bar and a percentage, warning from 80% and red from 95%. From 80%, a device that can
+  reply also gets a `/compact` chip in the agent view. It takes a second tap, as
+  compacting can't be undone; while the agent works, it is queued until the turn ends.
+  The percentage can stay high until the agent reports again
+  ([ADR 0081](decisions/0081-phone-context-gauge.md)).
 - The page only reads unless `reply = true`. Then, under an agent's open screen tail,
   you can send it a prompt (queued until its turn ends) or answer its permission prompt
   with 1, 2, 3 or Deny. Shells and exited agents get no box. **Anyone with the URL can

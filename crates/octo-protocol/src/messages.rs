@@ -347,6 +347,17 @@ pub struct TokenUsage {
     pub used_percent: Option<u8>,
 }
 
+impl TokenUsage {
+    /// How full the context is, in percent: what the agent reported (ADR 0070),
+    /// else the tokens in the window divided by its size. `None` if neither is known.
+    pub fn percent(&self) -> Option<u128> {
+        self.used_percent.map(u128::from).or_else(|| {
+            let window = self.window.filter(|&w| w > 0)?;
+            Some(u128::from(self.context) * 100 / u128::from(window))
+        })
+    }
+}
+
 /// A sub-agent an agent has running.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subagent {
@@ -943,5 +954,20 @@ mod tests {
         pane.state = AgentState::Waiting;
         pane.pr_status = None;
         assert!(pane.needs_attention());
+    }
+
+    #[test]
+    fn token_usage_percent() {
+        let usage = |context, window, used_percent| TokenUsage {
+            context,
+            window,
+            used_percent,
+            ..TokenUsage::default()
+        };
+        assert_eq!(usage(124_000, Some(200_000), None).percent(), Some(62));
+        assert_eq!(usage(61_000, Some(1_000_000), Some(15)).percent(), Some(15));
+        assert_eq!(usage(61_000, None, Some(85)).percent(), Some(85));
+        assert_eq!(usage(61_000, None, None).percent(), None);
+        assert_eq!(usage(61_000, Some(0), None).percent(), None);
     }
 }

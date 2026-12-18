@@ -22,20 +22,11 @@ pub fn tokens(n: u64) -> String {
     }
 }
 
-/// How full the context is, in percent: what the agent reported (ADR 0070),
-/// else the tokens in the window divided by its size. `None` if neither is known.
-pub fn percent(u: &TokenUsage) -> Option<u128> {
-    u.used_percent.map(u128::from).or_else(|| {
-        let window = u.window.filter(|&w| w > 0)?;
-        Some(u128::from(u.context) * 100 / u128::from(window))
-    })
-}
-
 /// How full the context is, then the session's tokens, in at most `room`
 /// columns. The tokens go first. Without a known percentage, tokens only.
 pub fn compact(u: &TokenUsage, room: usize, theme: &Theme) -> Vec<Span<'static>> {
     let total = tokens(u.input.saturating_add(u.output));
-    let Some(percent) = percent(u) else {
+    let Some(percent) = u.percent() else {
         if width(&total) > room {
             return Vec::new();
         }
@@ -63,7 +54,7 @@ pub fn compact(u: &TokenUsage, room: usize, theme: &Theme) -> Vec<Span<'static>>
 /// `room` columns. Without a known percentage or room for the bar, [`compact`] alone.
 pub fn gauge(u: &TokenUsage, room: usize, theme: &Theme) -> Vec<Span<'static>> {
     const CELLS: usize = 5;
-    let Some(percent) = percent(u) else {
+    let Some(percent) = u.percent() else {
         return compact(u, room, theme);
     };
     if room < CELLS + 1 + width(&format!("{percent}%")) {
@@ -187,7 +178,7 @@ mod tests {
             used_percent: Some(15),
             ..usage(61_000, Some(1_000_000))
         };
-        assert_eq!(percent(&u), Some(15));
+        assert_eq!(u.percent(), Some(15));
         assert_eq!(gauge_text(&u, 40), "▰▱▱▱▱ 15% · 120k");
         // It needs no window either.
         let u = TokenUsage {

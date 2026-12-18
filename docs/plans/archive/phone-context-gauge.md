@@ -1,5 +1,7 @@
+Status: done 2026-12-18
+
 # Phone context gauge
-**Goal:** Show how full each agent's context is on the phone page, and offer a `/compact` chip when it is nearly full.   **ADR:** to write, 0081 (extends 0063, 0067, 0070)
+**Goal:** Show how full each agent's context is on the phone page, and offer a `/compact` chip when it is nearly full.   **ADR:** 0081 (extends 0063, 0067, 0070)
 ## Decisions
 - `percent()` moves from `octo-tui` to a `TokenUsage` method in `octo-protocol` — the TUI and the web then can't disagree. No wire change, so no `PROTOCOL_VERSION` bump.
 - `/api/status` gains per pane `"context": <percent>` or `null` — the page needs nothing else; the session's token total is left out.

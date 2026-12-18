@@ -11,8 +11,8 @@ use std::time::Duration;
 use octo_core::term::Color;
 use octo_core::{CoreError, Engine, Menu};
 use octo_protocol::{
-    ActivityKind, ClientMsg, PaneId, PaneInfo, SpawnRequest, WebPairCode, WebStatus, WorkspaceId,
-    now_ms,
+    ActivityKind, ClientMsg, PaneId, PaneInfo, SpawnRequest, TokenUsage, WebPairCode, WebStatus,
+    WorkspaceId, now_ms,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -882,6 +882,11 @@ fn menu_json(menu: Option<Menu>) -> Value {
     })
 }
 
+/// How full the context is, in percent, or `null` when unknown.
+fn context_json(usage: Option<&TokenUsage>) -> Value {
+    json!(usage.and_then(TokenUsage::percent))
+}
+
 fn pane_json(pane: &PaneInfo, now_ms: u64) -> Value {
     let todos = pane
         .todos
@@ -913,6 +918,7 @@ fn pane_json(pane: &PaneInfo, now_ms: u64) -> Value {
         "branch": pane.branch,
         "pr": pr,
         "changes": changes,
+        "context": context_json(pane.usage.as_ref()),
     })
 }
 
@@ -1989,6 +1995,21 @@ mod tests {
     }
 
     #[test]
+    fn status_has_the_context_percentage() {
+        let usage = |window, used_percent| TokenUsage {
+            context: 124_000,
+            window,
+            used_percent,
+            ..TokenUsage::default()
+        };
+        let context = |usage: TokenUsage| context_json(Some(&usage));
+        assert_eq!(context(usage(Some(1_000_000), Some(15))), 15);
+        assert_eq!(context(usage(Some(200_000), None)), 62);
+        assert_eq!(context(usage(None, None)), Value::Null);
+        assert_eq!(context_json(None), Value::Null);
+    }
+
+    #[test]
     fn status_offers_quick_replies_only_with_reply() {
         let engine = Engine::new(EngineConfig::default());
         let quick = ["continue".to_owned(), "yes".to_owned()];
@@ -2783,6 +2804,13 @@ mod tests {
     fn page_sends_quick_replies() {
         assert!(PAGE.contains("status.quick_replies"));
         assert!(PAGE.contains("post(id, row, { text })"));
+    }
+
+    #[test]
+    fn page_shows_the_context_gauge() {
+        assert!(PAGE.contains("pane.context"));
+        assert!(PAGE.contains(r#""/compact""#));
+        assert!(PAGE.contains("Compact?"));
     }
 
     #[test]

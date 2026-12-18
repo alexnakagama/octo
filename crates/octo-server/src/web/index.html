@@ -11,6 +11,7 @@
   --base: #0d1428; --surface: #111a33; --raised: #1a2547; --border: #232e55;
   --text: #d6def5; --muted: #8591bb; --accent: #b79cff; --starting: #6cb6ff;
   --working: #5fd4c4; --waiting: #ff8f70; --idle: #5f6b91; --error: #f2557a;
+  --warn: #e8c26a;
   --dark: #080d1c;
   --c0: #1b2340; --c1: #f2557a; --c2: #5fd4a0; --c3: #e8c26a;
   --c4: #6cb6ff; --c5: #b79cff; --c6: #5fd4c4; --c7: #c4cdea;
@@ -85,6 +86,21 @@ button:focus-visible, textarea:focus-visible, select:focus-visible, input:focus-
 .activity { font: 13px/1.45 var(--mono); }
 .idle .activity, .exited .activity { color: var(--muted); }
 .meta, .current { color: var(--muted); font-size: 13px; }
+.meta { display: flex; align-items: center; gap: 10px; }
+.meta > :first-child { min-width: 0; }
+.gauge {
+  display: flex; flex: none; align-items: center; gap: 6px; margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+.track {
+  width: 44px; height: 5px; border-radius: 3px; background: var(--border);
+  overflow: hidden;
+}
+.level { height: 100%; background: var(--working); }
+.gauge.warn { color: var(--warn); }
+.gauge.warn .level { background: var(--warn); }
+.gauge.full { color: var(--error); }
+.gauge.full .level { background: var(--error); }
 .bar { height: 3px; margin-top: 8px; border-radius: 2px; background: var(--border); }
 .fill { height: 100%; border-radius: 2px; background: var(--working); }
 pre {
@@ -336,6 +352,12 @@ function newRow(id) {
     jump: el("button", "jump", root),
     follow: true,
   };
+  row.metaText = el("span", "", row.meta);
+  row.gauge = el("span", "gauge", row.meta);
+  row.gauge.setAttribute("role", "img");
+  row.level = el("span", "level", el("span", "track", row.gauge));
+  row.level.style.display = "block";
+  row.percent = el("span", "", row.gauge);
   row.jump.type = "button";
   row.jump.textContent = "\u2193 new output";
   row.jump.hidden = true;
@@ -381,7 +403,10 @@ function setOpen(row, on) {
   row.back.hidden = !on;
   row.tail.hidden = !on;
   row.head.setAttribute("aria-expanded", on);
-  if (!on) row.jump.hidden = true;
+  if (!on) {
+    row.jump.hidden = true;
+    disarmCompact(row);
+  }
   showReply(row);
   showTools(row);
 }
@@ -638,18 +663,54 @@ async function closeAgent(id, row) {
 }
 
 // Rebuilt only for another list, so a poll doesn't reset the row's scroll.
-function fillChips(id, row, phrases) {
-  const key = JSON.stringify(phrases);
+function fillChips(id, row, phrases, compact) {
+  const key = JSON.stringify([phrases, compact]);
   if (row.chipsKey === key) return;
   row.chipsKey = key;
+  disarmCompact(row);
   row.chips.replaceChildren();
-  for (const text of phrases) {
+  row.compactChip = null;
+  const chip = (text, tap) => {
     const button = el("button", "", row.chips);
     button.type = "button";
     setText(button, text);
     button.disabled = !!row.sending;
-    button.addEventListener("click", () => post(id, row, { text }));
+    button.addEventListener("click", tap);
+    return button;
+  };
+  // Compacting can't be undone, so like Stop it takes a second tap.
+  if (compact) {
+    row.compactChip = chip("/compact", () => {
+      if (row.compactArmed) {
+        disarmCompact(row);
+        post(id, row, { text: "/compact" });
+      } else {
+        setText(row.compactChip, "Compact?");
+        row.compactArmed = setTimeout(() => disarmCompact(row), 3000);
+      }
+    });
   }
+  for (const text of phrases) {
+    if (compact && text === "/compact") continue;
+    chip(text, () => post(id, row, { text }));
+  }
+}
+
+function disarmCompact(row) {
+  clearTimeout(row.compactArmed);
+  row.compactArmed = 0;
+  if (row.compactChip) setText(row.compactChip, "/compact");
+}
+
+// The bar stops at full; the number says what was reported.
+function showGauge(row, percent) {
+  row.gauge.hidden = percent === null;
+  if (percent === null) return;
+  row.level.style.width = Math.min(percent, 100) + "%";
+  setText(row.percent, percent + "%");
+  row.gauge.classList.toggle("warn", percent >= 80 && percent < 95);
+  row.gauge.classList.toggle("full", percent >= 95);
+  row.gauge.setAttribute("aria-label", "context " + percent + "% full");
 }
 
 // A menu of checkboxes: the boxes are ticked here and sent together with the
@@ -736,6 +797,7 @@ function showReply(row) {
 }
 
 function setSending(row, sending) {
+  if (sending) disarmCompact(row);
   row.sending = sending;
   row.input.readOnly = sending;
   for (const button of [...row.buttons, ...row.chips.children]) {
@@ -849,7 +911,7 @@ async function loadTail(id, row, jump) {
 }
 
 function fillRow(row, pane, status) {
-  fillChips(pane.id, row, status.quick_replies || []);
+  fillChips(pane.id, row, status.quick_replies || [], pane.context >= 80);
   // Whatever the state: the next question of a prompt comes up while idle.
   row.menu = pane.menu;
   fillMenu(pane.id, row);
@@ -862,7 +924,9 @@ function fillRow(row, pane, status) {
   if (pane.pr) meta.push("PR #" + pane.pr.number);
   const todos = pane.todos;
   if (todos && todos.total) meta.push(todos.done + "/" + todos.total);
-  setText(row.meta, meta.join(" · "));
+  setText(row.metaText, meta.join(" · "));
+  showGauge(row, pane.context ?? null);
+  row.meta.hidden = row.metaText.hidden && row.gauge.hidden;
   row.bar.hidden = !(todos && todos.total);
   if (todos && todos.total) row.fill.style.width = (100 * todos.done / todos.total) + "%";
   setText(row.current, (todos && todos.current) || "");
