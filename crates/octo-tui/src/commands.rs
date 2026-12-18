@@ -5,6 +5,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Spawn,
+    Issues,
     Rename,
     Close,
     Restart,
@@ -75,6 +76,7 @@ pub const GROUPS: &[Group] = {
             review: false,
             entries: &[
                 One(C::Spawn),
+                One(C::Issues),
                 One(C::Rename),
                 One(C::Close),
                 Palette(C::Restart),
@@ -169,6 +171,7 @@ impl Command {
         Some(match self {
             Self::Restart | Self::Away => return None,
             Self::Spawn => 'c',
+            Self::Issues => 'I',
             Self::Rename => 'r',
             Self::Close => 'x',
             Self::Next => 'n',
@@ -209,6 +212,7 @@ impl Command {
     pub fn label(self) -> &'static str {
         match self {
             Self::Spawn | Self::NewWorkspace => "new",
+            Self::Issues => "from issues",
             Self::Rename | Self::RenameWorkspace => "rename",
             Self::Close | Self::CloseWorkspace => "close",
             Self::Restart => "restart",
@@ -246,6 +250,7 @@ impl Command {
     pub fn title(self) -> &'static str {
         match self {
             Self::Spawn => "New agent",
+            Self::Issues => "New agents from issues",
             Self::Rename => "Rename agent",
             Self::Close => "Close agent",
             Self::Restart => "Restart agent",

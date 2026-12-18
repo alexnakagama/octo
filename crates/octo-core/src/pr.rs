@@ -131,6 +131,7 @@ pub(crate) fn publish(
     wt: &Worktree,
     p: &Prepared,
     title: &str,
+    issue: Option<u64>,
 ) -> Result<(PullRequest, bool), WorktreeError> {
     let branch = remote_branch(wt, p)?;
     push(wt, p, &branch)?;
@@ -167,7 +168,10 @@ pub(crate) fn publish(
         ));
     }
 
-    let body: String = p.subjects.iter().map(|s| format!("- {s}\n")).collect();
+    let mut body: String = p.subjects.iter().map(|s| format!("- {s}\n")).collect();
+    if let Some(issue) = issue {
+        body.push_str(&format!("\nCloses #{issue}\n"));
+    }
     let created = run_gh(
         gh,
         wt,
@@ -636,12 +640,21 @@ fn push(wt: &Worktree, p: &Prepared, branch: &str) -> Result<(), WorktreeError> 
 
 /// Runs `gh` in the main checkout, which outlives the worktree.
 fn run_gh(gh: &Path, wt: &Worktree, args: &[&str], input: &str) -> Result<String, WorktreeError> {
+    run_gh_in(gh, &wt.repo, args, input)
+}
+
+pub(crate) fn run_gh_in(
+    gh: &Path,
+    dir: &Path,
+    args: &[&str],
+    input: &str,
+) -> Result<String, WorktreeError> {
     let mut command = Command::new(gh);
-    command.args(args).current_dir(&wt.repo);
+    command.args(args).current_dir(dir);
     run(command, input, QUERY_TIMEOUT)
 }
 
-fn parse<T: for<'de> Deserialize<'de>>(output: &str) -> Result<T, WorktreeError> {
+pub(crate) fn parse<T: for<'de> Deserialize<'de>>(output: &str) -> Result<T, WorktreeError> {
     serde_json::from_str(output).map_err(|_| unexpected(output))
 }
 
@@ -789,7 +802,8 @@ pub(crate) mod tests {
         }
 
         /// The stand-in logs its arguments, and answers from the files `list`,
-        /// `state`, `graphql` and `joblog` in its directory.
+        /// `state`, `graphql`, `joblog`
+        /// and `issue` in its directory.
         fn write_gh(&self) -> TestResult {
             let dir = self.gh_dir.path().display();
             let script = format!(
@@ -798,6 +812,7 @@ echo "$@" >> '{dir}/log'
 case "$1 $2" in
 'api graphql') cat '{dir}/graphql' ;;
 'run view') cat '{dir}/joblog' ;;
+'issue view') cat '{dir}/issue' ;;
 *) case "$2" in
 list) cat '{dir}/list' 2>/dev/null || echo '[]' ;;
 view) printf '{{"state":"%s"}}' "$(cat '{dir}/state' 2>/dev/null || echo OPEN)" ;;
@@ -1080,7 +1095,7 @@ esac
         let wt = f.worktree()?;
         let p = prepare(&wt, "first")?;
 
-        let (pr, created) = publish(&f.gh(), &wt, &p, "Title")?;
+        let (pr, created) = publish(&f.gh(), &wt, &p, "Title", None)?;
 
         assert!(created);
         assert_eq!(pr.number, 7);
@@ -1108,7 +1123,7 @@ esac
         )?;
         let wt = f.worktree()?;
 
-        let (pr, created) = publish(&f.gh(), &wt, &prepare(&wt, "m")?, "Title")?;
+        let (pr, created) = publish(&f.gh(), &wt, &prepare(&wt, "m")?, "Title", None)?;
 
         assert!(!created);
         assert_eq!(pr.number, 3);
@@ -1133,12 +1148,12 @@ esac
         let theirs = f.remote_tip("octo/claude")?;
         let wt = f.worktree()?;
 
-        let (pr, _) = publish(&f.gh(), &wt, &prepare(&wt, "m")?, "Title")?;
+        let (pr, _) = publish(&f.gh(), &wt, &prepare(&wt, "m")?, "Title", None)?;
 
         assert_eq!(pr.branch, "octo/claude-2");
         assert_eq!(f.remote_tip("octo/claude")?, theirs);
         // A retry finds its own branch again.
-        let (again, _) = publish(&f.gh(), &wt, &prepare(&wt, "m")?, "Title")?;
+        let (again, _) = publish(&f.gh(), &wt, &prepare(&wt, "m")?, "Title", None)?;
         assert_eq!(again.branch, "octo/claude-2");
         Ok(())
     }
@@ -1147,7 +1162,7 @@ esac
     fn publish_again_leaves_a_closed_pull_request_alone() -> TestResult {
         let f = Fixture::new()?;
         let wt = f.worktree()?;
-        let (pr, _) = publish(&f.gh(), &wt, &prepare(&wt, "one")?, "Title")?;
+        let (pr, _) = publish(&f.gh(), &wt, &prepare(&wt, "one")?, "Title", None)?;
         let first = f.remote_tip(&pr.branch)?;
         std::fs::write(wt.path.join("two.txt"), "two\n")?;
         let p = prepare(&wt, "two")?;
@@ -1166,7 +1181,7 @@ esac
     fn publish_again_reports_a_rejected_push() -> TestResult {
         let f = Fixture::new()?;
         let wt = f.worktree()?;
-        let (pr, _) = publish(&f.gh(), &wt, &prepare(&wt, "one")?, "Title")?;
+        let (pr, _) = publish(&f.gh(), &wt, &prepare(&wt, "one")?, "Title", None)?;
         let pushed = f.remote_tip(&pr.branch)?;
         git_run(
             &wt.path,

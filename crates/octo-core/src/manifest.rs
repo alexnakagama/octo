@@ -63,6 +63,9 @@ pub struct SavedPane {
     /// The pull request opened from the worktree.
     #[serde(default)]
     pub pr: Option<PullRequest>,
+    /// The GitHub issue it was started from.
+    #[serde(default)]
+    pub issue: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +172,7 @@ mod tests {
                     url: "https://github.com/o/r/pull/7".into(),
                     branch: "octo/claude".into(),
                 }),
+                issue: Some(3),
             }],
             workspaces: vec![
                 SavedWorkspace {

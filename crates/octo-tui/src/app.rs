@@ -21,6 +21,7 @@ use crate::commands::Command;
 use crate::files::{self, FileRow};
 use crate::highlight::{self, Tokens};
 use crate::icons::IconSet;
+use crate::issues::IssuePicker;
 use crate::keys;
 use crate::mirror::PaneMirror;
 use crate::palette::{self, PaletteLine, PaletteRow};
@@ -143,6 +144,8 @@ pub enum Mode {
     Prefix,
     /// Filling the new agent form, held in [`App::spawn`].
     Spawn,
+    /// Choosing issues to start agents on, held in [`App::issues`].
+    Issues,
     /// Choosing what fills a new split of the focused pane; the rows are
     /// [`App::split_choices`].
     SplitPick {
@@ -738,6 +741,8 @@ pub struct App {
     pub diff: Option<DiffView>,
     /// The new agent form; `Some` exactly while in [`Mode::Spawn`].
     pub spawn: Option<SpawnForm>,
+    /// The issue picker; `Some` while in [`Mode::Issues`].
+    pub issues: Option<IssuePicker>,
     /// The worktree choice last sent, where the next form starts.
     spawn_worktree: bool,
     /// The forms of the starts not answered yet, oldest first.
@@ -842,6 +847,7 @@ impl App {
             diff: None,
             spawn: None,
             spawn_worktree: false,
+            issues: None,
             sent_spawns: VecDeque::new(),
             drafts: HashMap::new(),
             viewed: HashMap::new(),
@@ -1400,8 +1406,15 @@ impl App {
                 }
             }
             ServerMsg::Error { message } => {
-                self.pending_split = None;
-                self.reopen_spawn();
+                // While the picker waits, the error is taken to be its own.
+                if self.mode == Mode::Issues
+                    && self.issues.as_ref().is_some_and(IssuePicker::loading)
+                {
+                    self.close_issues();
+                } else {
+                    self.pending_split = None;
+                    self.reopen_spawn();
+                }
                 self.set_flash(message);
             }
             ServerMsg::Notice { message } => self.set_flash(message),
@@ -1474,6 +1487,12 @@ impl App {
             | ServerMsg::Ok
             | ServerMsg::Waited(_)
             | ServerMsg::Captured { .. } => {}
+            ServerMsg::Issues { issues } => {
+                // A reply to a picker that is gone is dropped.
+                if let Some(picker) = self.issues.as_mut() {
+                    picker.set_issues(issues);
+                }
+            }
             ServerMsg::Web(status) => self.web = Some(status),
             ServerMsg::UpdateAvailable { latest } => {
                 // This client may already be newer than the daemon.
@@ -2593,6 +2612,14 @@ impl App {
             form.paste(&text);
             return Vec::new();
         }
+        if self.mode == Mode::Issues
+            && let Some(picker) = self.issues.as_mut()
+        {
+            text.chars()
+                .filter(|c| !c.is_control())
+                .for_each(|c| picker.type_char(c));
+            return Vec::new();
+        }
         let replying = self.reply.as_ref().map(|r| r.kind);
         let palette = matches!(self.mode, Mode::Palette { .. });
         let typing = matches!(replying, Some(ReplyKind::Text | ReplyKind::Queue));
@@ -2641,6 +2668,7 @@ impl App {
                 self.on_key_prefix(key)
             }
             Mode::Spawn => self.on_key_spawn(key),
+            Mode::Issues => self.on_key_issues(key),
             Mode::SplitPick { dir, selected } => self.on_key_split_pick(key, dir, selected),
             Mode::Scroll => self.on_key_scroll(key),
             Mode::Diff => self.on_key_diff(key),
@@ -3208,6 +3236,13 @@ impl App {
             MouseEventKind::ScrollDown => -1,
             _ => 0,
         };
+        // Issue picker: the wheel moves the highlight, nothing else gets through.
+        if self.mode == Mode::Issues {
+            if let Some(picker) = self.issues.as_mut().filter(|_| dir != 0) {
+                picker.move_by(if dir > 0 { -1 } else { 1 });
+            }
+            return Some(Vec::new());
+        }
         // Overview: the wheel moves the selection.
         if let Mode::Overview { selected } = self.mode {
             if dir != 0 {
@@ -3778,6 +3813,7 @@ impl App {
     fn run_command(&mut self, command: Command) -> Vec<Action> {
         match command {
             Command::Spawn => self.open_spawn(0, None),
+            Command::Issues => return self.open_issues(),
             Command::SplitRight => self.open_split_pick(Dir::Right),
             Command::SplitDown => self.open_split_pick(Dir::Down),
             Command::Unsplit => self.unsplit(),
@@ -3981,6 +4017,61 @@ impl App {
         }
     }
 
+    /// Opens the issue picker and asks for the issues of the repository a new
+    /// agent would start in.
+    fn open_issues(&mut self) -> Vec<Action> {
+        let cwd = self.default_folder();
+        self.issues = Some(IssuePicker::new(cwd.clone()));
+        self.mode = Mode::Issues;
+        vec![Action::Send(ClientMsg::ListIssues { cwd })]
+    }
+
+    fn close_issues(&mut self) {
+        self.issues = None;
+        self.mode = Mode::Normal;
+    }
+
+    /// Goes from the picker to the new agent form, with the issues attached.
+    fn open_issue_spawn(&mut self) {
+        let Some(picker) = &self.issues else {
+            return;
+        };
+        let issues = picker.picked();
+        if issues.is_empty() {
+            return;
+        }
+        if self.profiles.is_empty() {
+            self.set_flash("the server offers no agent profiles");
+            return;
+        }
+        let folder = picker.folder().map(str::to_owned);
+        self.issues = None;
+        self.spawn = Some(SpawnForm::for_issues(0, folder, issues));
+        self.mode = Mode::Spawn;
+    }
+
+    fn on_key_issues(&mut self, key: KeyEvent) -> Vec<Action> {
+        let Some(picker) = self.issues.as_mut() else {
+            self.mode = Mode::Normal;
+            return Vec::new();
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => self.close_issues(),
+            KeyCode::Enter => self.open_issue_spawn(),
+            KeyCode::Up => picker.move_by(-1),
+            KeyCode::Down => picker.move_by(1),
+            KeyCode::Char('p') if ctrl => picker.move_by(-1),
+            KeyCode::Char('n') if ctrl => picker.move_by(1),
+            KeyCode::Backspace => picker.backspace(),
+            KeyCode::Char(' ') => picker.toggle(),
+            KeyCode::Char(c) if !ctrl && !alt => picker.type_char(c),
+            _ => {}
+        }
+        Vec::new()
+    }
+
     fn on_key_spawn(&mut self, key: KeyEvent) -> Vec<Action> {
         let len = self.profiles.len().max(1);
         let Some(form) = self.spawn.as_mut() else {
@@ -3996,9 +4087,9 @@ impl App {
             KeyCode::Char('u') if ctrl => form.clear_field(),
             KeyCode::Enter if alt || shift => form.newline(),
             KeyCode::Enter => return self.send_spawn(false),
-            KeyCode::BackTab | KeyCode::Up => form.field = form.field.prev(),
-            KeyCode::Tab if shift => form.field = form.field.prev(),
-            KeyCode::Tab | KeyCode::Down => form.field = form.field.next(),
+            KeyCode::BackTab | KeyCode::Up => form.prev_field(),
+            KeyCode::Tab if shift => form.prev_field(),
+            KeyCode::Tab | KeyCode::Down => form.next_field(),
             KeyCode::Left => form.profile = (form.profile + len - 1) % len,
             KeyCode::Right => form.profile = (form.profile + 1) % len,
             KeyCode::Backspace => form.backspace(),
@@ -4028,6 +4119,21 @@ impl App {
             self.mode = Mode::Normal;
             return Vec::new();
         };
+        if !form.issues.is_empty() {
+            // Not kept in `sent_spawns`: errors don't say which request they
+            // answer, and reopening the wrong issue would start it twice.
+            self.mode = Mode::Normal;
+            return form
+                .issues
+                .iter()
+                .map(|&issue| {
+                    Action::Send(ClientMsg::Spawn(SpawnRequest {
+                        issue: Some(issue),
+                        ..req.clone()
+                    }))
+                })
+                .collect();
+        }
         self.spawn_worktree = form.worktree;
         self.sent_spawns.push_back(form.clone());
         if let Some(split) = form.split.take() {
@@ -4078,6 +4184,7 @@ mod tests {
             usage: None,
             touched: Vec::new(),
             changed_files: Vec::new(),
+            issue: None,
         }
     }
 
@@ -4155,6 +4262,84 @@ mod tests {
     fn open_navigator(a: &mut App) {
         a.on_key(a.prefix.key());
         a.on_key(press(KeyCode::Char('g')));
+    }
+
+    #[test]
+    fn issue_picker_opens_lists_and_closes() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.on_key(prefix());
+        let actions = a.on_key(press(KeyCode::Char('I')));
+        assert_eq!(a.mode, Mode::Issues);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Send(ClientMsg::ListIssues { .. })]
+        ));
+        a.on_server(ServerMsg::Issues {
+            issues: vec![issue(142), issue(150)],
+        });
+        a.on_key(press(KeyCode::Char(' ')));
+        a.on_key(press(KeyCode::Down));
+        a.on_key(press(KeyCode::Char(' ')));
+        assert_eq!(a.issues.as_ref().unwrap().picked(), [142, 150]);
+        a.on_key(press(KeyCode::Esc));
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.issues, None);
+    }
+
+    #[test]
+    fn issue_picker_closes_with_a_flash_when_listing_fails() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.run_command(Command::Issues);
+        a.on_server(ServerMsg::Error {
+            message: "gh is not logged in".into(),
+        });
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.issues, None);
+        assert!(format!("{:?}", a.flash()).contains("gh is not logged in"));
+    }
+
+    #[test]
+    fn issue_picker_spawns_one_agent_per_issue() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.run_command(Command::Issues);
+        a.on_server(ServerMsg::Issues {
+            issues: vec![issue(142), issue(150)],
+        });
+        a.on_key(press(KeyCode::Char(' ')));
+        a.on_key(press(KeyCode::Down));
+        a.on_key(press(KeyCode::Char(' ')));
+        a.on_key(press(KeyCode::Enter));
+        assert_eq!(a.mode, Mode::Spawn);
+        assert_eq!(a.spawn.as_ref().unwrap().issues, [142, 150]);
+        a.on_key(press(KeyCode::Char('x')));
+        let sent: Vec<_> = a
+            .on_key(press(KeyCode::Enter))
+            .into_iter()
+            .map(|action| match action {
+                Action::Send(ClientMsg::Spawn(req)) => req,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            sent.iter().map(|r| r.issue).collect::<Vec<_>>(),
+            [Some(142), Some(150)]
+        );
+        for req in sent {
+            assert!(req.worktree);
+            assert_eq!(req.name, None);
+            assert_eq!(req.prompt.as_deref(), Some("x"));
+        }
+        assert_eq!(a.mode, Mode::Normal);
+    }
+
+    fn issue(number: u64) -> octo_protocol::IssueSummary {
+        octo_protocol::IssueSummary {
+            number,
+            title: format!("issue {number}"),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            updated: String::new(),
+        }
     }
 
     #[test]

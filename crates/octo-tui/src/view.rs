@@ -430,6 +430,11 @@ pub fn pr_label(info: &PaneInfo) -> Option<String> {
     Some(format!("#{number}{mark}"))
 }
 
+/// The pane's pull request, else the issue it was started on, as `#7`.
+fn pr_or_issue_label(info: &PaneInfo) -> Option<String> {
+    pr_label(info).or_else(|| info.issue.map(|n| format!("#{n}")))
+}
+
 fn pr_color(info: &PaneInfo, theme: &Theme) -> Color {
     match info.pr_status {
         Some(s) if s.state == PrState::Open => match s.trouble() {
@@ -642,6 +647,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     if app.mode == Mode::Prefix {
         draw_prefix_menu(f, app, areas.status);
     }
+    if app.mode == Mode::Issues {
+        draw_issues(f, app);
+    }
     if let Some(form) = &app.spawn
         && !app.workspace_empty()
     {
@@ -843,7 +851,8 @@ fn fades_background(app: &App, screen: Rect) -> bool {
         | Mode::PhoneView
         | Mode::PhoneDevices { .. }
         | Mode::Help { .. }
-        | Mode::Palette { .. } => true,
+        | Mode::Palette { .. }
+        | Mode::Issues => true,
         _ => false,
     }
 }
@@ -1502,7 +1511,7 @@ fn sidebar_badges(
         .filter(|s| width(s) <= left)
         .unwrap_or_default();
     left -= width(&shared);
-    let pr = pr_label(info)
+    let pr = pr_or_issue_label(info)
         .map(|pr| format!(" {pr}"))
         .filter(|pr| width(pr) <= left)
         .unwrap_or_default();
@@ -1688,7 +1697,12 @@ fn draw_welcome(f: &mut Frame, app: &App, main: Rect) {
     let column = main.width.min(WELCOME_COLUMNS);
     let (head, form, footer) = match &app.spawn {
         Some(form) if !app.profiles.is_empty() => (
-            Line::from("start an agent").bold(),
+            if form.issues.is_empty() {
+                Line::from("start an agent").bold()
+            } else {
+                let room = usize::from(column);
+                Line::from(truncate(&issues_title(&form.issues), room)).bold()
+            },
             spawn_form_lines(app, form, column.into(), main.height.into()),
             Vec::new(),
         ),
@@ -2780,6 +2794,8 @@ fn draw_theme_menu(f: &mut Frame, app: &App, selected: usize) {
 
 /// Columns of the new agent form's labels.
 const SPAWN_LABEL: usize = 10;
+/// Same, when the task is a note on issues.
+const NOTE_LABEL: usize = 17;
 /// Most rows of the task shown at once.
 const TASK_ROWS: usize = 6;
 
@@ -2792,7 +2808,9 @@ fn spawn_form_lines(
     height: usize,
 ) -> Vec<Line<'static>> {
     let theme = app.theme();
-    let room = width.saturating_sub(SPAWN_LABEL);
+    let issues = !form.issues.is_empty();
+    let label_width = if issues { NOTE_LABEL } else { SPAWN_LABEL };
+    let room = width.saturating_sub(label_width);
     let focused = |field: Field| form.field == field;
     let cursor = |field: Field| if focused(field) { "▏" } else { "" };
     let muted = Style::default().fg(theme.muted);
@@ -2882,16 +2900,26 @@ fn spawn_form_lines(
         }
     };
 
-    let worktree = if form.worktree { "[x] on" } else { "[ ] off" };
+    let worktree = match form.worktree {
+        _ if issues => "[x] required",
+        true => "[x] on",
+        false => "[ ] off",
+    };
 
     let mut fields = [
-        (Field::Task, "task", task),
+        (
+            Field::Task,
+            if issues { "note (optional)" } else { "task" },
+            task,
+        ),
         (Field::Agent, "agent", vec![agents]),
         (Field::Name, "name", vec![name]),
         (Field::Folder, "folder", vec![folder]),
         (Field::Worktree, "worktree", vec![vec![Span::raw(worktree)]]),
     ]
     .to_vec();
+    // An agent started on an issue is named after it.
+    fields.retain(|(f, _, _)| !issues || *f != Field::Name);
     let rows = |fields: &[(Field, &str, Vec<Vec<Span>>)]| {
         fields.iter().map(|(_, _, rows)| rows.len()).sum::<usize>()
     };
@@ -2920,7 +2948,7 @@ fn spawn_form_lines(
         };
         for (i, row) in rows.into_iter().enumerate() {
             let label = if i == 0 { label } else { "" };
-            let mut spans = vec![Span::styled(format!("{label:<SPAWN_LABEL$}"), style)];
+            let mut spans = vec![Span::styled(format!("{label:<label_width$}"), style)];
             spans.extend(row);
             lines.push(Line::from(spans));
         }
@@ -2929,14 +2957,24 @@ fn spawn_form_lines(
     lines.split_off(lines.len().saturating_sub(height))
 }
 
+/// `Start from #142, #150`
+fn issues_title(issues: &[u64]) -> String {
+    let numbers: Vec<String> = issues.iter().map(|n| format!("#{n}")).collect();
+    format!("Start from {}", numbers.join(", "))
+}
+
 fn draw_spawn_dialog(f: &mut Frame, app: &App, form: &SpawnForm) {
     let mut screen = f.area();
     screen.height = screen.height.saturating_sub(1);
     let columns = 64.min(screen.width);
     let title = match form.split {
-        None => " new agent ",
-        Some((_, Dir::Right)) => " new agent · split right ",
-        Some((_, Dir::Down)) => " new agent · split down ",
+        _ if !form.issues.is_empty() => {
+            let room = usize::from(columns).saturating_sub(4);
+            format!(" {} ", truncate(&issues_title(&form.issues), room))
+        }
+        None => " new agent ".to_owned(),
+        Some((_, Dir::Right)) => " new agent · split right ".to_owned(),
+        Some((_, Dir::Down)) => " new agent · split down ".to_owned(),
     };
     let block = overlay_block(&app.theme())
         .title(title)
@@ -3367,7 +3405,7 @@ fn draw_card(f: &mut Frame, app: &App, entry: &PaneEntry, selected: bool, area: 
         stats.push_span(Span::raw(format!(" +{}", c.insertions)).fg(theme.ok));
         stats.push_span(Span::raw(format!(" −{} ", c.deletions)).fg(theme.error));
     }
-    if let Some(pr) = pr_label(info) {
+    if let Some(pr) = pr_or_issue_label(info) {
         // The stats win over the number when both don't fit.
         let gap = if stats.spans.is_empty() { " " } else { "" };
         let number = Span::raw(format!(" {pr}{gap}")).fg(pr_color(info, &theme));
@@ -3707,6 +3745,22 @@ fn palette_scroll(
     (at, offset)
 }
 
+/// The issue picker, where the palette would be.
+fn draw_issues(f: &mut Frame, app: &App) {
+    let Some(picker) = &app.issues else {
+        return;
+    };
+    let theme = app.theme();
+    let area = palette_area(f.area());
+    let block = overlay_block(&theme)
+        .title(" issues ")
+        .title_bottom(" space choose · enter start · esc close ");
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    picker.draw(f, inner, &theme);
+}
+
 fn draw_palette(f: &mut Frame, app: &App, selected: Option<PaletteRow>) {
     let theme = app.theme();
     let area = palette_area(f.area());
@@ -3869,6 +3923,7 @@ mod tests {
                     usage: None,
                     touched: Vec::new(),
                     changed_files: Vec::new(),
+                    issue: None,
                 }],
                 profiles: vec!["claude".into()],
                 away: None,
@@ -4029,6 +4084,7 @@ mod tests {
                     usage: None,
                     touched: Vec::new(),
                     changed_files: Vec::new(),
+                    issue: None,
                 }],
                 profiles: vec!["claude".into()],
                 away: None,
@@ -4266,6 +4322,26 @@ mod tests {
         second.name = "shell".into();
         app.on_server(ServerMsg::PaneAdded(second));
         app
+    }
+
+    #[test]
+    fn draws_the_spawn_dialog_for_issues() {
+        let mut app = two_agent_app();
+        app.spawn = Some(SpawnForm::for_issues(0, None, vec![142, 150]));
+        app.mode = Mode::Spawn;
+        let text = screen(&app, 100, 24);
+        for part in [" Start from #142, #150 ", "note (optional)", "[x] required"] {
+            assert!(text.contains(part), "missing {part} in\n{text}");
+        }
+        assert!(!text.contains("name "), "{text}");
+    }
+
+    #[test]
+    fn a_pane_shows_its_issue_until_it_has_a_pull_request() {
+        let mut app = two_agent_app();
+        app.panes[0].info.issue = Some(142);
+        let text = screen(&app, 120, 24);
+        assert!(text.contains("#142"), "{text}");
     }
 
     #[test]
@@ -6170,6 +6246,7 @@ mod tests {
                 usage: None,
                 touched: Vec::new(),
                 changed_files: Vec::new(),
+                issue: None,
             })
             .collect();
         App::new(

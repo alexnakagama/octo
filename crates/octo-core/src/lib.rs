@@ -7,6 +7,7 @@ pub mod agent;
 pub mod claude_settings;
 mod engine;
 mod folder;
+mod issue;
 pub mod manifest;
 mod overlap;
 mod pane;

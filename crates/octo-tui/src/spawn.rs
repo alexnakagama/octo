@@ -61,6 +61,10 @@ pub struct SpawnForm {
     pub field: Field,
     /// The pane to split for the new agent, and how.
     pub split: Option<(PaneId, Dir)>,
+    /// The GitHub issues to start an agent on each, or none. With issues the
+    /// task is a note added to them, the name comes from the issue, and the
+    /// folder and worktree are fixed.
+    pub issues: Vec<u64>,
 }
 
 impl SpawnForm {
@@ -79,11 +83,43 @@ impl SpawnForm {
             worktree,
             field: Field::Task,
             split,
+            issues: Vec::new(),
+        }
+    }
+
+    /// A form to start an agent on each of `issues`, listed at `folder`.
+    pub fn for_issues(profile: usize, folder: Option<String>, issues: Vec<u64>) -> Self {
+        SpawnForm {
+            issues,
+            ..SpawnForm::new(profile, true, None, folder)
+        }
+    }
+
+    /// Whether `field` can be edited.
+    pub fn editable(&self, field: Field) -> bool {
+        self.issues.is_empty() || matches!(field, Field::Task | Field::Agent)
+    }
+
+    pub fn next_field(&mut self) {
+        self.field = self.field.next();
+        while !self.editable(self.field) {
+            self.field = self.field.next();
+        }
+    }
+
+    pub fn prev_field(&mut self) {
+        self.field = self.field.prev();
+        while !self.editable(self.field) {
+            self.field = self.field.prev();
         }
     }
 
     /// The name to give the agent: the edited one, else one from the task.
+    /// An agent started on an issue is named after it.
     pub fn name(&self) -> Option<String> {
+        if !self.issues.is_empty() {
+            return None;
+        }
         self.name
             .as_deref()
             .map(str::trim)
@@ -226,6 +262,20 @@ mod tests {
             field,
             ..SpawnForm::new(0, false, None, Some("/work".into()))
         }
+    }
+
+    #[test]
+    fn an_issue_form_only_edits_the_note_and_the_agent() {
+        let mut f = SpawnForm::for_issues(0, Some("/work".into()), vec![142]);
+        assert!(f.worktree);
+        f.next_field();
+        assert_eq!(f.field, Field::Agent);
+        f.next_field();
+        assert_eq!(f.field, Field::Task);
+        f.prev_field();
+        assert_eq!(f.field, Field::Agent);
+        f.task = "keep it small".into();
+        assert_eq!(f.name(), None);
     }
 
     #[test]

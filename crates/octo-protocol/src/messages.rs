@@ -251,6 +251,18 @@ pub struct ReviewNote {
     pub body: String,
 }
 
+/// An open GitHub issue. Its text is written by others, so it can't be trusted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueSummary {
+    pub number: u64,
+    pub title: String,
+    pub labels: Vec<String>,
+    /// Login names.
+    pub assignees: Vec<String>,
+    /// When it last changed, as GitHub reports it.
+    pub updated: String,
+}
+
 /// Identifies a workspace (a named group of panes) for the lifetime of a daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct WorkspaceId(pub u32);
@@ -418,6 +430,8 @@ pub struct PaneInfo {
     pub touched: Vec<FileTouch>,
     /// Files git reports as changed in the pane's worktree.
     pub changed_files: Vec<String>,
+    /// Number of the GitHub issue the pane was started from, if any.
+    pub issue: Option<u64>,
 }
 
 impl PaneInfo {
@@ -452,6 +466,9 @@ pub struct SpawnRequest {
     pub prompt: Option<String>,
     /// Workspace to spawn into; `None` means the lowest-id workspace.
     pub workspace: Option<WorkspaceId>,
+    /// Start on this GitHub issue: the daemon fetches it, builds the prompt
+    /// (`prompt` becomes a note added to it) and makes a worktree.
+    pub issue: Option<u64>,
 }
 
 impl SpawnRequest {
@@ -465,6 +482,7 @@ impl SpawnRequest {
             worktree: false,
             prompt: None,
             workspace: None,
+            issue: None,
         }
     }
 }
@@ -649,6 +667,11 @@ pub enum ClientMsg {
     WebRevoke {
         id: Option<String>,
     },
+    /// Ask for the open GitHub issues of the repository containing `cwd`. The
+    /// reply is [`ServerMsg::Issues`] or [`ServerMsg::Error`].
+    ListIssues {
+        cwd: Option<String>,
+    },
 }
 
 /// Whether the daemon is serving the phone view, and where.
@@ -816,6 +839,10 @@ pub enum ServerMsg {
     /// The phone view's status, pushed to attached clients and sent in reply
     /// to [`ClientMsg::SetWeb`].
     Web(WebStatus),
+    /// Reply to [`ClientMsg::ListIssues`].
+    Issues {
+        issues: Vec<IssueSummary>,
+    },
 }
 
 #[cfg(test)]
@@ -904,6 +931,7 @@ mod tests {
             usage: None,
             touched: Vec::new(),
             changed_files: Vec::new(),
+            issue: None,
         };
         assert!(!pane.needs_attention());
         pane.pr_status = Some(status(PrChecks::Failing, false));

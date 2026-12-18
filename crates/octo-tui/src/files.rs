@@ -101,6 +101,7 @@ mod tests {
                 })
                 .collect(),
             changed_files: changed.iter().map(|&p| p.into()).collect(),
+            issue: None,
         }
     }
 

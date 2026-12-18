@@ -66,6 +66,7 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 
 - Detach and reattach; agents keep running.
 - A git **worktree and branch per agent**, on request.
+- Start agents **from GitHub issues**, one per issue, each in its own worktree.
 - A warning when two agents' worktrees change the same files.
 - Restart or resume an exited agent in place, with the same name and worktree.
 - Workspaces, manual splits, zoom and a grouped sidebar.
@@ -92,7 +93,7 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 |-----------------------|-------------------------------------------------------|
 | Running agents        | The agent's own CLI (`claude`, `codex`) on your `PATH` |
 | Worktrees and review  | `git`                                                 |
-| Pull requests         | [`gh`](https://cli.github.com), logged in             |
+| Issues, pull requests | [`gh`](https://cli.github.com), logged in             |
 
 Linux is the primary platform. macOS should work.
 
@@ -184,6 +185,7 @@ collects it only while no client is attached, and loses it if it restarts.
 | Go to any agent              | `g` | Rename / close workspace    | `,` `&` |
 | Overview                     | `o` | Switch workspace            | `1`–`9`, `(` `)` |
 | Help (every key)             | `?` |                             |       |
+| New agents from issues       | `I` |                             |       |
 
 | Review (worktree agents)     |     | View and session            |       |
 |------------------------------|-----|-----------------------------|-------|
@@ -195,6 +197,17 @@ collects it only while no client is attached, and loses it if it restarts.
 | Discard worktree             | `X` | Command palette             | `:`   |
 
 ## Reviewing and shipping work
+
+**Start from an issue** (`Ctrl-B I`). Lists the repository's open GitHub issues.
+Type to filter, mark them with Space and press Enter, then pick the agent and add a
+note if you like. Each issue gets its own agent and worktree, prompted with its
+title, body, last 5 comments and URL. From the shell, use `octo new --issue 142`.
+The pull request octo opens for it says `Closes #142`. octo only reads issues, and
+`shell` or your own command can't start from one.
+
+> [!WARNING]
+> Issue text is written by others and goes to the agent without a preview. Read
+> the issue before you start an agent on it.
 
 An agent with a worktree works in `<repo>/.octo/worktrees/<name>` on branch
 `octo/<name>`.
@@ -221,6 +234,7 @@ logs and review comments to the agent, or cleans up after a merge.
 ```sh
 octo                                  # open the UI (starts the daemon)
 octo new claude -p "fix the failing test" --worktree --name fix
+octo new claude --issue 142           # start on a GitHub issue, in a worktree
 octo ls                               # every agent, its state and what it's doing
 octo send fix "also update the docs"  # type into a pane
 octo send --queue fix "then commit"   # send it when the agent's turn ends
@@ -440,7 +454,7 @@ More in [Architecture](docs/architecture.md) and the
 - Splits reset when you detach, and so do unsent review comments.
 - A restored pane starts with an empty screen. Only Claude resumes its conversation.
 - Merging is squash-only. Updating uses your local base branch and doesn't fetch.
-- Pull requests are GitHub only and don't work from forks.
+- Issues and pull requests are GitHub only, and pull requests don't work from forks.
 - Inside tmux only the bell gets through, not desktop notifications.
 
 ## Development

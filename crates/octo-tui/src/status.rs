@@ -94,6 +94,7 @@ fn mode_badge(app: &App) -> (String, Style) {
         Mode::Prompt(PromptFor::PullRequest(_)) => ("PR TITLE", typing),
         Mode::Menu { .. } => ("MENU", typing),
         Mode::ThemePick { .. } => ("THEME", typing),
+        Mode::Issues => ("ISSUES", typing),
         Mode::PrPreview => ("PR FOLLOW-UP", typing),
         Mode::Palette { .. } => ("COMMANDS", typing),
         Mode::PhoneView => ("PHONE VIEW", typing),
@@ -468,6 +469,15 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
             theme,
             &[("↑/↓", "select"), ("enter", "run"), ("esc", "close")],
         ),
+        Mode::Issues => hints(
+            theme,
+            &[
+                ("↑/↓", "choose"),
+                ("space", "mark"),
+                ("enter", "start"),
+                ("esc", "close"),
+            ],
+        ),
         Mode::ThemePick { .. } => hints(
             theme,
             &[("↑/↓", "choose"), ("enter", "save"), ("esc", "cancel")],
@@ -605,6 +615,7 @@ mod tests {
             usage: None,
             touched: Vec::new(),
             changed_files: Vec::new(),
+            issue: None,
         }
     }
 

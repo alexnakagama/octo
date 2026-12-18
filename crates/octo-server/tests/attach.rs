@@ -792,6 +792,34 @@ async fn open_pr_does_not_block_later_requests() {
     assert!(failed(&reply), "{reply:?}");
 }
 
+/// Requests that are refused before `gh` would run.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_requests_answer_on_both_kinds_of_connection() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+
+    let list = ClientMsg::ListIssues {
+        cwd: Some("/no/such/folder".into()),
+    };
+    // A custom command would run the issue's text as commands.
+    let ClientMsg::Spawn(req) = sh("sleep 30") else {
+        unreachable!()
+    };
+    let spawn = ClientMsg::Spawn(SpawnRequest {
+        issue: Some(1),
+        ..req
+    });
+    for (request, expected) in [(list, "/no/such/folder"), (spawn, "prompt as an argument")] {
+        let failed =
+            |m: &ServerMsg| matches!(m, ServerMsg::Error { message } if message.contains(expected));
+        let reply = ctl.request(&request).await.unwrap();
+        assert!(failed(&reply), "{reply:?}");
+        attach.send(&request).await.unwrap();
+        recv_until(&mut attach, failed).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pr_requests_without_a_pull_request_answer_an_error() {
     let (_dir, socket) = start_server().await;

@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use octo_protocol::{
-    Activity, ActivityKind, AgentState, BaseStatus, ENV_PANE_ID, ENV_SOCKET, HookEvent, PaneId,
-    PaneInfo, PaneSize, PrFeedback, PrState, PullRequest, Size, SpawnRequest, Subagent, SubagentOp,
-    TodoItem, TodoOp, WorkspaceId, WorkspaceInfo,
+    Activity, ActivityKind, AgentState, BaseStatus, ENV_PANE_ID, ENV_SOCKET, HookEvent,
+    IssueSummary, PaneId, PaneInfo, PaneSize, PrFeedback, PrState, PullRequest, Size, SpawnRequest,
+    Subagent, SubagentOp, TodoItem, TodoOp, WorkspaceId, WorkspaceInfo,
 };
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::broadcast;
@@ -15,6 +15,7 @@ use tokio::sync::broadcast;
 use crate::agent::{AgentTracker, Heuristics};
 use crate::claude_settings;
 use crate::folder;
+use crate::issue;
 use crate::manifest::{SavedPane, SavedWorkspace, SavedWorktree};
 use crate::overlap::{self, Work};
 use crate::pane::{Pane, PaneParts, PaneState, progress};
@@ -202,6 +203,8 @@ pub enum CoreError {
     NoSuchFolder(String),
     #[error("a pane name cannot be empty")]
     EmptyName,
+    #[error("cannot start from an issue: {0}")]
+    Issue(&'static str),
     #[error("cannot queue a prompt: {0}")]
     Queue(&'static str),
     /// The answer was meant for a prompt that is gone.
@@ -455,7 +458,46 @@ impl Engine {
         Some(st.styled(max))
     }
 
+    /// The open GitHub issues of the repository at `cwd`. Runs `gh`, so it
+    /// can take a while.
+    pub fn list_issues(&self, cwd: Option<&str>) -> Result<Vec<IssueSummary>, CoreError> {
+        let dir = existing_dir(cwd)?;
+        issue::list(&self.inner.config.gh, &dir).map_err(worktree_error)
+    }
+
+    /// Fills `req` in from its issue: a worktree, the issue's name unless one
+    /// was given, and the issue as the prompt, followed by the request's own.
+    /// Runs `gh`, with no lock held.
+    fn with_issue(&self, req: SpawnRequest, number: u64) -> Result<SpawnRequest, CoreError> {
+        let config = &self.inner.config;
+        // Typed into a shell, lines that others wrote would run as commands.
+        let argument = req.command.is_empty()
+            && profile::resolve(&config.profiles, &req.profile)
+                .is_some_and(|p| p.prompt == PromptMode::Argument);
+        if !argument {
+            return Err(CoreError::Issue(
+                "the agent must take its prompt as an argument",
+            ));
+        }
+        let cwd = {
+            let workspaces = lock(&self.inner.workspaces);
+            Self::resolve_workspace(&workspaces, &req)?.1
+        };
+        let dir = existing_dir(cwd.as_deref())?;
+        let issue = issue::fetch(&config.gh, &dir, number).map_err(worktree_error)?;
+        Ok(SpawnRequest {
+            name: req.name.clone().or_else(|| Some(issue::slug(&issue))),
+            prompt: Some(issue::prompt(&issue, req.prompt.as_deref())),
+            worktree: true,
+            ..req
+        })
+    }
+
     pub fn spawn(&self, req: SpawnRequest) -> Result<PaneId, CoreError> {
+        let req = match req.issue {
+            Some(number) => self.with_issue(req, number)?,
+            None => req,
+        };
         let config = &self.inner.config;
         let Resolved {
             command,
@@ -825,6 +867,9 @@ impl Engine {
             usage: None,
             touched: Vec::new(),
             changed_files: Vec::new(),
+            issue: req
+                .issue
+                .or_else(|| restoring.and_then(|saved| saved.issue)),
         };
         let state = PaneState {
             emulator: Emulator::new(size),
@@ -1188,8 +1233,9 @@ impl Engine {
             done
         } else {
             let title = title.unwrap_or_default();
+            let issue = lock(&target.state).info.issue;
             let (opened, created) =
-                pr::publish(gh, wt, &prepared, title).map_err(worktree_error)?;
+                pr::publish(gh, wt, &prepared, title, issue).map_err(worktree_error)?;
             let verb = if created { "opened" } else { "pushed to" };
             let done = format!("{verb} PR #{}: {}", opened.number, opened.url);
             self.set_pr(&target, Some(opened));
@@ -1744,6 +1790,7 @@ fn saved_pane(pane: &Pane, st: &PaneState, workspace: usize) -> SavedPane {
         agent_session: st.agent_session.clone(),
         workspace,
         pr: st.info.pr.clone(),
+        issue: st.info.issue,
     }
 }
 
@@ -1870,6 +1917,7 @@ fn orphan(wt: &Worktree) -> SavedPane {
         agent_session: None,
         workspace: 0,
         pr: None,
+        issue: None,
     }
 }
 
@@ -1922,6 +1970,15 @@ fn worktree_error(e: WorktreeError) -> CoreError {
     match e {
         WorktreeError::Conflict(files) => CoreError::Conflict { files },
         e => CoreError::Worktree(e.to_string()),
+    }
+}
+
+/// `cwd`, or else the daemon's own folder.
+fn existing_dir(cwd: Option<&str>) -> Result<PathBuf, CoreError> {
+    match cwd {
+        Some(cwd) if !Path::new(cwd).is_dir() => Err(CoreError::NoSuchFolder(cwd.to_string())),
+        Some(cwd) => Ok(PathBuf::from(cwd)),
+        None => Ok(std::env::current_dir()?),
     }
 }
 
@@ -2110,6 +2167,7 @@ mod tests {
                 agent_session: Some("abc".into()),
                 workspace: 0,
                 pr: None,
+                issue: None,
             };
             resume_command(&saved, &profile::builtin(), &command)
         };
@@ -3908,6 +3966,98 @@ mod tests {
         Ok(())
     }
 
+    /// An engine whose `gh` is the fixture's, with a `fake` agent that prints
+    /// its arguments.
+    fn issue_engine(f: &crate::pr::tests::Fixture) -> Engine {
+        let mut profiles = profile::builtin();
+        let script = "echo \"args:$*\"; sleep 5";
+        profiles.push(AgentProfile {
+            name: "fake".into(),
+            command: ["sh", "-c", script, "sh"].map(String::from).to_vec(),
+            hooks: AgentHooks::None,
+            env: Vec::new(),
+            prompt: PromptMode::Argument,
+        });
+        Engine::new(EngineConfig {
+            gh: f.gh(),
+            profiles,
+            ..EngineConfig::default()
+        })
+    }
+
+    fn from_issue(repo: &Path, profile: &str) -> SpawnRequest {
+        SpawnRequest {
+            cwd: Some(repo.to_string_lossy().into_owned()),
+            issue: Some(142),
+            prompt: Some("only the CLI".into()),
+            ..SpawnRequest::profile(profile)
+        }
+    }
+
+    const ISSUE: &str = r#"{"number":142,"title":"Fix login","body":"It breaks",
+        "url":"https://github.com/o/r/issues/142","comments":[]}"#;
+
+    #[test]
+    fn spawn_from_issue_prompts_the_agent_and_remembers_the_issue() -> TestResult {
+        let f = crate::pr::tests::Fixture::new()?;
+        f.set("issue", ISSUE)?;
+        let engine = issue_engine(&f);
+        let mut rx = engine.subscribe();
+
+        engine.spawn(from_issue(f.repo.path(), "fake"))?;
+        wait_for_output(&mut rx, "only the CLI");
+        let pane = engine.panes()[0].clone();
+        assert_eq!(pane.name, "issue-142-fix-login");
+        assert_eq!(pane.branch.as_deref(), Some("octo/issue-142-fix-login"));
+        assert_eq!(pane.issue, Some(142));
+
+        let saved = engine.saved().1;
+        assert_eq!(saved[0].issue, Some(142));
+        engine.shutdown();
+        let engine = issue_engine(&f);
+        engine.restore(&saved[0], WorkspaceId(1))?;
+        assert_eq!(engine.panes()[0].issue, Some(142));
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn spawn_from_issue_creates_nothing_when_it_fails() -> TestResult {
+        let f = crate::pr::tests::Fixture::new()?;
+        let engine = issue_engine(&f);
+        // `gh` has no such issue.
+        assert!(engine.spawn(from_issue(f.repo.path(), "fake")).is_err());
+
+        f.set("issue", ISSUE)?;
+        // Its lines would run as commands.
+        assert!(matches!(
+            engine.spawn(from_issue(f.repo.path(), "shell")),
+            Err(CoreError::Issue(_))
+        ));
+        assert!(engine.panes().is_empty());
+        assert!(!f.repo.path().join(".octo").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn open_pr_closes_the_issue_it_was_started_from() -> TestResult {
+        let f = crate::pr::tests::Fixture::new()?;
+        f.set("issue", ISSUE)?;
+        let engine = issue_engine(&f);
+        let mut rx = engine.subscribe();
+        let id = engine.spawn(from_issue(f.repo.path(), "fake"))?;
+        wait_for_output(&mut rx, "only the CLI");
+        let path = PathBuf::from(engine.panes()[0].cwd.clone().ok_or("no cwd")?);
+        std::fs::write(path.join("one.txt"), "one\n")?;
+        engine.hook(id, HookEvent::Idle, None, None)?;
+
+        engine.open_pr(id, Some("Title"))?;
+        let body = std::fs::read_to_string(f.gh_dir.path().join("body"))?;
+        assert!(body.ends_with("\nCloses #142\n"), "{body}");
+        engine.shutdown();
+        Ok(())
+    }
+
     fn pr_checks(engine: &Engine) -> Option<octo_protocol::PrChecks> {
         engine.panes()[0].pr_status.map(|status| status.checks)
     }
@@ -4144,6 +4294,7 @@ mod tests {
             agent_session: Some("abc".into()),
             workspace: 0,
             pr: None,
+            issue: None,
         })
     }
 

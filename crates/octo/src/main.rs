@@ -70,6 +70,10 @@ enum Cmd {
         /// Initial task for the agent. Not saved: a restored pane doesn't get it again.
         #[arg(short, long)]
         prompt: Option<String>,
+        /// Start from this GitHub issue, in a worktree. `--prompt` is added to
+        /// it as a note. Needs an agent profile such as claude or codex.
+        #[arg(long)]
+        issue: Option<u64>,
         /// Workspace id or name to start the pane in (default: the first).
         #[arg(long)]
         workspace: Option<String>,
@@ -262,17 +266,21 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             name,
             worktree,
             prompt,
+            issue,
             workspace,
             command,
         } => {
-            let req = SpawnRequest {
-                command,
-                name,
-                cwd: current_dir(),
-                worktree,
-                prompt,
-                ..SpawnRequest::profile(profile)
-            };
+            let req = new_request(
+                SpawnRequest {
+                    command,
+                    name,
+                    cwd: current_dir(),
+                    worktree,
+                    prompt,
+                    ..SpawnRequest::profile(profile)
+                },
+                issue,
+            );
             new_pane(&cli.session, &socket, req, workspace.as_deref()).await
         }
         Cmd::Workspace(cmd) => workspace(&cli.session, &socket, cmd).await,
@@ -597,6 +605,15 @@ fn hooks_enabled(value: Option<&str>) -> bool {
     })
 }
 
+/// Adds `--issue` to what `octo new` asks for.
+fn new_request(req: SpawnRequest, issue: Option<u64>) -> SpawnRequest {
+    SpawnRequest {
+        worktree: req.worktree || issue.is_some(),
+        issue,
+        ..req
+    }
+}
+
 async fn new_pane(
     session: &str,
     socket: &Path,
@@ -896,7 +913,24 @@ mod tests {
             usage: None,
             touched: Vec::new(),
             changed_files: Vec::new(),
+            issue: None,
         }
+    }
+
+    #[test]
+    fn new_from_an_issue_uses_a_worktree() {
+        let cli = Cli::try_parse_from(["octo", "new", "claude", "--issue", "142", "-p", "note"]);
+        assert!(matches!(
+            cli.map(|c| c.command),
+            Ok(Some(Cmd::New {
+                issue: Some(142),
+                ..
+            }))
+        ));
+        let req = new_request(SpawnRequest::profile("claude"), Some(142));
+        assert_eq!((req.issue, req.worktree), (Some(142), true));
+        let req = new_request(SpawnRequest::profile("claude"), None);
+        assert_eq!((req.issue, req.worktree), (None, false));
     }
 
     #[test]

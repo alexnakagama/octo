@@ -262,9 +262,10 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
             };
         }
         ClientMsg::Discard { pane } => return notice(engine.discard(pane)),
-        ClientMsg::OpenPr { .. } | ClientMsg::PrFeedback { .. } | ClientMsg::CleanUpPr { .. } => {
-            Err(OFF_CONNECTION.to_owned())
-        }
+        ClientMsg::OpenPr { .. }
+        | ClientMsg::PrFeedback { .. }
+        | ClientMsg::CleanUpPr { .. }
+        | ClientMsg::ListIssues { .. } => Err(OFF_CONNECTION.to_owned()),
         ClientMsg::Update { pane } => {
             return match engine.update(pane) {
                 Err(CoreError::Conflict { files }) => ServerMsg::UpdateConflict { pane, files },
@@ -356,10 +357,14 @@ const OFF_CONNECTION: &str = "this request is answered off the connection";
 
 /// True for the requests that [`off_connection`] answers.
 fn waits_on_network(msg: &ClientMsg) -> bool {
-    matches!(
-        msg,
-        ClientMsg::OpenPr { .. } | ClientMsg::PrFeedback { .. } | ClientMsg::CleanUpPr { .. }
-    )
+    match msg {
+        ClientMsg::OpenPr { .. }
+        | ClientMsg::PrFeedback { .. }
+        | ClientMsg::CleanUpPr { .. }
+        | ClientMsg::ListIssues { .. } => true,
+        ClientMsg::Spawn(req) => req.issue.is_some(),
+        _ => false,
+    }
 }
 
 /// Answers a request on a thread of its own: it waits on the network, which
@@ -387,6 +392,18 @@ fn ask_github(engine: &Engine, msg: ClientMsg) -> ServerMsg {
             },
         },
         ClientMsg::CleanUpPr { pane } => notice(engine.clean_up_pr(pane)),
+        ClientMsg::ListIssues { cwd } => match engine.list_issues(cwd.as_deref()) {
+            Ok(issues) => ServerMsg::Issues { issues },
+            Err(e) => ServerMsg::Error {
+                message: e.to_string(),
+            },
+        },
+        ClientMsg::Spawn(req) => match engine.spawn(req) {
+            Ok(pane) => ServerMsg::Spawned { pane },
+            Err(e) => ServerMsg::Error {
+                message: e.to_string(),
+            },
+        },
         _ => ServerMsg::Error {
             message: OFF_CONNECTION.to_owned(),
         },

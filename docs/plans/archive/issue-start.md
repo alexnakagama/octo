@@ -1,3 +1,4 @@
+Status: done 2026-12-18
 # Start agents from GitHub issues
 **Goal:** Pick open GitHub issues (TUI picker or `octo new --issue N`) and start one agent per issue in its own worktree, prompted with the issue; the PR octo opens for it says `Closes #N`.   **ADR:** none yet (builds on 0027 open-pr, 0028 pr-tracking, 0034 new-agent dialog)
 

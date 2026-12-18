@@ -140,6 +140,7 @@ mod tests {
             usage: None,
             touched: Vec::new(),
             changed_files: Vec::new(),
+            issue: None,
         }
     }
 

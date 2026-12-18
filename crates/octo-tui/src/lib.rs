@@ -12,6 +12,7 @@ mod files;
 mod help;
 mod highlight;
 pub mod icons;
+mod issues;
 mod keys;
 mod logo;
 mod mirror;
