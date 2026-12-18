@@ -2756,6 +2756,8 @@ mod tests {
     fn page_deletes_an_agent() {
         assert!(PAGE.contains(r#""/api/panes/" + id + "/close""#));
         assert!(PAGE.contains("Delete agent? Tap again"));
+        assert!(PAGE.contains("sheet.showModal()"));
+        assert!(PAGE.contains("toast("));
     }
 
     #[test]
@@ -2769,6 +2771,12 @@ mod tests {
         assert!(PAGE.contains(r#"visualViewport.addEventListener("resize", fitView)"#));
         assert!(PAGE.contains("var(--vh, 100dvh)"));
         assert!(PAGE.contains("new output"));
+    }
+
+    #[test]
+    fn page_grows_the_reply_box() {
+        assert!(PAGE.contains("growInput(row)"));
+        assert!(PAGE.contains(r#"aria-label", "Send""#));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+Status: done 2026-12-18
 # Phone agent controls: ⋯ sheet and one-line reply bar
 
 **Goal:** In the phone's agent view, move "Delete agent" from the reply controls to a bottom sheet behind a `⋯` button, and turn the reply box into a one-line bar that grows as you type.   **ADR:** to write, 0080 (amends [0061](../../decisions/0061-phone-stop.md), [0063](../../decisions/0063-phone-agent-view.md), [0066](../../decisions/0066-phone-close-agent.md))

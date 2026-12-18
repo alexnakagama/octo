@@ -367,9 +367,11 @@ Tailscale ([ADR 0055](docs/decisions/0055-device-pairing.md)).
 With `reply = true` the page can also send a prompt to an agent, or answer its
 permission prompt with 1, 2, 3 or Deny, on devices paired as can-reply. A question's
 options become buttons; for a multi-select question you tick the boxes, then press
-Submit or Next. The reply box
-is pinned to the bottom of the agent's full-screen view, with one-tap chips above it
-that send the phrases in `quick_replies` (up to 8, each at most 40 characters). The chips
+Submit or Next. The reply bar
+is pinned to the bottom of the agent's full-screen view: one line that grows as you type,
+up to a few lines. Enter adds a new line; only the `↑` button sends. While the agent is
+working, "Stop" sits in the bar and asks for a second tap. One-tap chips above the bar
+send the phrases in `quick_replies` (up to 8, each at most 40 characters). The chips
 are hidden while the agent shows a menu or a permission prompt. **Warning:** anyone who gets a pairing code or a device cookie, from a
 screenshot or from the network's traffic, can then run commands on your computer
 through your agents. Replies are served only with `bind = "tailscale"` or a loopback
@@ -379,6 +381,10 @@ dialog says:
 ```
 replies need bind = "tailscale" or a loopback address; set allow_lan_reply = true to allow 0.0.0.0
 ```
+
+The `⋯` button at the top right of any open agent, shells and exited ones included,
+opens a sheet with "Delete agent". It takes a second tap, stops the agent and removes
+it; uncommitted changes and commits are kept.
 
 On a café or other public Wi-Fi, keep the default and never set `allow_lan_reply = true`.
 Run `octo kill-server` to apply a change

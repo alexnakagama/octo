@@ -117,11 +117,20 @@ pre .u { text-decoration: underline; }
   background: var(--base); color: var(--text); font: inherit; font-size: 16px;
   padding: 9px 12px;
 }
-.reply textarea { flex: 1; min-width: 0; resize: vertical; }
+.compose {
+  display: flex; align-items: flex-end; gap: 6px; width: 100%; padding: 4px;
+  border: 1px solid var(--border); border-radius: 26px; background: var(--base);
+}
+.compose:focus-within { border-color: var(--accent); }
+.reply .compose textarea {
+  flex: 1; min-width: 0; height: 44px; padding: 11px 10px; line-height: 22px;
+  resize: none; border: 0; background: none;
+}
+.reply .compose textarea:focus-visible { outline: none; }
 .reply button { background: var(--raised); font-weight: 600; }
-.reply .send {
-  align-self: flex-end; border-color: var(--accent); background: var(--accent);
-  color: var(--dark);
+.reply .send { border-color: var(--accent); background: var(--accent); color: var(--dark); }
+.reply .compose .send {
+  flex: none; width: 44px; padding: 0; border-radius: 50%; font-size: 20px;
 }
 .reply .deny { color: var(--error); }
 .reply button:active { filter: brightness(1.25); }
@@ -132,8 +141,7 @@ pre .u { text-decoration: underline; }
 .reply .chips button { flex: none; border-radius: 22px; white-space: nowrap; }
 .keys { display: flex; flex: 1; gap: 8px; }
 .keys button { flex: 1; }
-.reply .stop, .reply .close { width: 100%; }
-.reply .close { border-color: var(--error); color: var(--error); }
+.reply .compose .stop { flex: none; margin-left: auto; border-radius: 22px; }
 .options { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; }
 .options button { flex: 1; min-width: 48px; }
 .options .selected { border-color: var(--accent); }
@@ -159,11 +167,13 @@ pre .u { text-decoration: underline; }
 #new-form textarea { resize: vertical; }
 #new-form .send { border-color: var(--accent); background: var(--accent); color: var(--dark); }
 #new-form button:disabled { opacity: .5; }
-.back {
-  position: absolute; top: env(safe-area-inset-top); left: 0; z-index: 1;
+.back, .more {
+  position: absolute; top: env(safe-area-inset-top); z-index: 1;
   width: 48px; height: 48px; border: 0; background: none; color: var(--text);
   font: 28px/1 var(--mono);
 }
+.back { left: 0; }
+.more { right: 0; }
 body.viewing { overflow: hidden; }
 body.viewing > header, body.viewing #new-open, body.viewing #new-off, body.viewing #new-form,
 body.viewing #list > :not(.open) { visibility: hidden; }
@@ -174,7 +184,7 @@ body.viewing #banner { position: fixed; top: 56px; left: 12px; right: 12px; z-in
   max-width: 680px; margin: 0 auto; padding-top: env(safe-area-inset-top);
   border: 0; border-radius: 0;
 }
-.open .head { flex: none; min-height: 48px; padding: 14px 14px 14px 48px; }
+.open .head { flex: none; min-height: 48px; padding: 14px 56px 14px 48px; }
 .open .head:active { background: none; }
 .open .head > :not(.line) { display: none; }
 .open pre { flex: 1; min-height: 0; max-height: none; }
@@ -187,6 +197,31 @@ body.viewing #banner { position: fixed; top: 56px; left: 12px; right: 12px; z-in
 .jump {
   min-height: 44px; border: 0; border-top: 1px solid var(--border);
   background: var(--raised); color: var(--accent); font: 600 13px var(--mono);
+}
+#sheet {
+  width: 100%; max-width: 680px; margin: auto auto 0;
+  padding: 16px 16px calc(16px + env(safe-area-inset-bottom));
+  border: 1px solid var(--border); border-bottom: 0; border-radius: 16px 16px 0 0;
+  background: var(--surface); color: var(--text);
+}
+#sheet[open] { display: flex; flex-direction: column; gap: 10px; animation: rise .2s ease-out; }
+#sheet::backdrop { background: rgb(0 0 0 / .6); }
+@keyframes rise { from { transform: translateY(100%); } }
+@media (prefers-reduced-motion: reduce) { #sheet[open] { animation: none; } }
+#sheet h3 { margin: 0; font: 600 15px var(--mono); overflow-wrap: anywhere; }
+#sheet p { margin: 0; color: var(--muted); }
+#sheet button {
+  flex: none; min-height: 44px; padding: 9px 12px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--raised); color: var(--text);
+  font: 600 16px system-ui, sans-serif;
+}
+#sheet .delete { border-color: var(--error); color: var(--error); }
+#sheet button:disabled { opacity: .5; }
+#toast {
+  position: fixed; bottom: calc(16px + env(safe-area-inset-bottom)); left: 12px; right: 12px;
+  z-index: 4; max-width: 656px; margin: 0 auto; padding: 10px 12px;
+  border: 1px solid var(--accent); border-radius: 8px; background: var(--raised);
+  overflow-wrap: anywhere;
 }
 [hidden] { display: none !important; }
 </style>
@@ -210,6 +245,14 @@ body.viewing #banner { position: fixed; top: 56px; left: 12px; right: 12px; z-in
 </form>
 <main id="list"></main>
 <p id="empty" hidden>No agents running.</p>
+<dialog id="sheet" aria-labelledby="sheet-name">
+<h3 id="sheet-name"></h3>
+<p>Stops the agent and removes it. Uncommitted changes and commits are kept.</p>
+<button id="sheet-delete" class="delete" type="button"></button>
+<button id="sheet-cancel" type="button">Cancel</button>
+<div id="sheet-note" class="note" role="status" hidden></div>
+</dialog>
+<div id="toast" role="status" hidden></div>
 <script>
 "use strict";
 const list = document.getElementById("list");
@@ -268,6 +311,11 @@ function newRow(id) {
   back.setAttribute("aria-label", "Back");
   back.hidden = true;
   back.addEventListener("click", closeView);
+  const more = el("button", "more", root);
+  more.type = "button";
+  more.textContent = "\u22ef";
+  more.setAttribute("aria-label", "Agent options");
+  more.hidden = true;
   const head = el("button", "head", root);
   head.type = "button";
   const line = el("div", "line", head);
@@ -277,6 +325,7 @@ function newRow(id) {
     root,
     head,
     back,
+    more,
     name: el("span", "name", line),
     state: el("span", "state", line),
     activity: el("div", "activity", head),
@@ -302,6 +351,7 @@ function newRow(id) {
   addDiff(id, row);
   addReply(id, row);
   head.addEventListener("click", () => openView(row));
+  more.addEventListener("click", () => openSheet(row));
   return row;
 }
 
@@ -354,6 +404,7 @@ function openView(row) {
 }
 
 function closeView() {
+  closeSheet();
   if (!opened) return;
   const row = opened;
   opened = null;
@@ -363,6 +414,8 @@ function closeView() {
 
 window.addEventListener("popstate", closeView);
 document.addEventListener("keydown", (event) => {
+  // Escape on the open sheet closes only the sheet.
+  if (sheet.open) return;
   if (event.key === "Escape") closeView();
 });
 
@@ -426,12 +479,28 @@ function addReply(id, row) {
   row.reply = el("div", "reply", row.root);
   row.chips = el("div", "chips", row.reply);
   row.chips.hidden = true;
-  row.input = el("textarea", "", row.reply);
-  row.input.rows = 2;
+  row.compose = el("div", "compose", row.reply);
+  row.input = el("textarea", "", row.compose);
+  row.input.rows = 1;
   row.input.placeholder = "Reply to the agent";
-  row.send = el("button", "send", row.reply);
+  row.input.addEventListener("input", () => growInput(row));
+  row.stop = el("button", "deny stop", row.compose);
+  row.stop.type = "button";
+  row.armed = 0;
+  disarm(row);
+  row.stop.addEventListener("click", () => {
+    if (row.armed) {
+      disarm(row);
+      post(id, row, { key: "stop" });
+    } else {
+      row.stop.textContent = "Stop?";
+      row.armed = setTimeout(() => disarm(row), 3000);
+    }
+  });
+  row.send = el("button", "send", row.compose);
   row.send.type = "button";
-  row.send.textContent = "Send";
+  row.send.textContent = "\u2191";
+  row.send.setAttribute("aria-label", "Send");
   row.send.addEventListener("click", () => {
     if (row.input.value.trim()) post(id, row, { text: row.input.value });
   });
@@ -444,34 +513,7 @@ function addReply(id, row) {
     button.addEventListener("click", () => post(id, row, { key }));
     row.buttons.push(button);
   }
-  row.stop = el("button", "deny stop", row.reply);
-  row.stop.type = "button";
-  row.armed = 0;
-  disarm(row);
-  row.stop.addEventListener("click", () => {
-    if (row.armed) {
-      disarm(row);
-      post(id, row, { key: "stop" });
-    } else {
-      row.stop.textContent = "Confirm stop?";
-      row.armed = setTimeout(() => disarm(row), 3000);
-    }
-  });
   row.buttons.push(row.stop);
-  row.close = el("button", "close", row.reply);
-  row.close.type = "button";
-  row.closing = 0;
-  disarmClose(row);
-  row.close.addEventListener("click", () => {
-    if (row.closing) {
-      disarmClose(row);
-      closeAgent(id, row);
-    } else {
-      row.close.textContent = "Delete agent? Tap again";
-      row.closing = setTimeout(() => disarmClose(row), 3000);
-    }
-  });
-  row.buttons.push(row.close);
   row.fixed = row.buttons.slice();
   row.options = el("div", "options", row.reply);
   row.menu = row.menuId = row.typing = null;
@@ -480,21 +522,93 @@ function addReply(id, row) {
   row.reply.hidden = true;
 }
 
+// One line until there is more to show, then up to 132px before it scrolls.
+function growInput(row) {
+  const box = row.input;
+  // A hidden box has no height to measure.
+  if (!box.offsetParent) return;
+  box.style.height = "auto";
+  box.style.height = Math.min(box.scrollHeight, 132) + "px";
+  // The tail gave up the room, so keep its end in sight.
+  if (row.follow) scrollToEnd(row);
+}
+
 function disarm(row) {
   clearTimeout(row.armed);
   row.armed = 0;
   row.stop.textContent = "Stop";
 }
 
-function disarmClose(row) {
-  clearTimeout(row.closing);
-  row.closing = 0;
-  row.close.textContent = "Delete agent";
+const sheet = document.getElementById("sheet");
+const sheetName = document.getElementById("sheet-name");
+const sheetDelete = document.getElementById("sheet-delete");
+const sheetNote = document.getElementById("sheet-note");
+const toastBox = document.getElementById("toast");
+// The row the sheet is about, while it is open.
+let sheetRow = null;
+// Runs while Delete waits for its second tap.
+let confirming = 0;
+let toastTimer = 0;
+
+function disarmDelete() {
+  clearTimeout(confirming);
+  confirming = 0;
+  sheetDelete.textContent = "Delete agent";
 }
 
+function openSheet(row) {
+  // The keyboard would cover a sheet at the bottom of the layout viewport.
+  row.input.blur();
+  sheetRow = row;
+  setText(sheetName, row.name.textContent);
+  setText(sheetNote, "");
+  disarmDelete();
+  sheetDelete.disabled = !!row.deleting;
+  sheet.showModal();
+}
+
+function closeSheet() {
+  disarmDelete();
+  sheetRow = null;
+  if (sheet.open) sheet.close();
+}
+
+// Escape closes a modal dialog without asking closeSheet.
+sheet.addEventListener("close", () => {
+  if (!sheet.open) closeSheet();
+});
+// A tap on the backdrop lands on the dialog, above its box.
+sheet.addEventListener("click", (event) => {
+  if (event.target === sheet && event.clientY < sheet.getBoundingClientRect().top) {
+    closeSheet();
+  }
+});
+document.getElementById("sheet-cancel").addEventListener("click", closeSheet);
+sheetDelete.addEventListener("click", () => {
+  if (confirming) {
+    disarmDelete();
+    closeAgent(sheetRow.id, sheetRow);
+  } else {
+    sheetDelete.textContent = "Delete agent? Tap again";
+    confirming = setTimeout(disarmDelete, 3000);
+  }
+});
+
+function toast(text) {
+  clearTimeout(toastTimer);
+  setText(toastBox, text);
+  toastTimer = setTimeout(() => setText(toastBox, ""), 6000);
+}
+toastBox.addEventListener("click", () => setText(toastBox, ""));
+
 async function closeAgent(id, row) {
-  setSending(row, true);
-  setText(row.note, "");
+  // The answer may come after the sheet closed or moved on to another agent.
+  const fail = (text) => {
+    if (sheetRow === row) setText(sheetNote, text);
+  };
+  row.deleting = true;
+  sheetDelete.disabled = true;
+  setText(sheetNote, "");
   const stop = new AbortController();
   const limit = setTimeout(() => stop.abort(), 5000);
   try {
@@ -505,20 +619,21 @@ async function closeAgent(id, row) {
       signal: stop.signal,
     });
     if (res.status === 200 || res.status === 204) {
-      if (res.status === 200) setText(row.note, await res.text());
+      if (res.status === 200) toast(await res.text());
       // The stream may have removed the row already, and another may be open.
       if (opened === row) closeView();
       refresh();
     } else if (res.status === 422) {
-      setText(row.note, await res.text());
+      fail(await res.text());
     } else {
-      setText(row.note, "not deleted (" + res.status + ")");
+      fail("not deleted (" + res.status + ")");
     }
   } catch (e) {
-    setText(row.note, "no answer, check the list before trying again");
+    fail("no answer, check the list before trying again");
   } finally {
     clearTimeout(limit);
-    setSending(row, false);
+    row.deleting = false;
+    if (sheetRow === row) sheetDelete.disabled = false;
   }
 }
 
@@ -605,15 +720,19 @@ function fillMenu(id, row) {
 // The box goes with an open tail; a menu takes its options and a permission
 // prompt takes keys, not text, until an option that asks for text is picked.
 function showReply(row) {
+  const shown = !!row.input.offsetParent;
   row.reply.hidden = row.tail.hidden || !row.canReply;
+  row.more.hidden = row.tail.hidden || !row.canDelete;
   const menu = !!row.menu && !row.typing;
   const keys = !row.menu && !row.typing && row.prompt;
   row.options.hidden = !menu;
   row.input.hidden = row.send.hidden = menu || keys;
   row.keys.hidden = !keys;
   row.stop.hidden = !(row.canReply && row.working);
+  row.compose.hidden = row.input.hidden && row.stop.hidden;
   row.chips.hidden =
     !row.chips.children.length || !row.canReply || !!row.menu || !!row.prompt;
+  if (!shown) growInput(row);
 }
 
 function setSending(row, sending) {
@@ -640,6 +759,7 @@ async function post(id, row, answer) {
       if (answer.text !== undefined) {
         // A chip leaves a half-written reply alone.
         if (answer.text === row.input.value) row.input.value = "";
+        growInput(row);
         row.typing = null;
       }
       refresh();
@@ -760,6 +880,7 @@ function fillRow(row, pane, status) {
   }
   showTools(row);
   row.since = pane.state_since;
+  row.canDelete = status.reply;
   row.canReply = status.reply && pane.profile !== "shell" && pane.state !== "exited";
   row.prompt = pane.state === "waiting" && pane.activity_kind === "permission";
   row.working = pane.state === "working";
