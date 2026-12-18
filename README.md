@@ -100,7 +100,7 @@ Each [release](https://github.com/alexnakagama/octo/releases/latest) has archive
 for x86_64 and aarch64, on Linux (static) and macOS.
 
 ```sh
-VERSION=v0.12.0
+VERSION=v0.13.0
 TARGET=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl,
                                    #    x86_64-apple-darwin, aarch64-apple-darwin
 curl -LO "https://github.com/alexnakagama/octo/releases/download/$VERSION/octo-$VERSION-$TARGET.tar.gz"
