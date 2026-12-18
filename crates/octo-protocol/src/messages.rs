@@ -106,6 +106,14 @@ pub struct Activity {
     pub text: String,
 }
 
+/// A file the agent changed, and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTouch {
+    pub path: String,
+    /// Unix epoch milliseconds (see [`now_ms`](crate::now_ms)).
+    pub at: u64,
+}
+
 /// Size of a worktree's changes against the commit its branch started at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffStat {
@@ -406,6 +414,10 @@ pub struct PaneInfo {
     pub queued: Vec<String>,
     /// Context and token usage, once read from the agent's transcript.
     pub usage: Option<TokenUsage>,
+    /// Files the agent's hooks reported changing, newest first.
+    pub touched: Vec<FileTouch>,
+    /// Files git reports as changed in the pane's worktree.
+    pub changed_files: Vec<String>,
 }
 
 impl PaneInfo {
@@ -530,6 +542,8 @@ pub enum ClientMsg {
         subagent: Option<SubagentOp>,
         /// Path of the agent's own transcript, which token usage is read from.
         transcript: Option<String>,
+        /// A file the agent is about to change.
+        file: Option<String>,
     },
     /// A Claude Code agent's context window, as Claude Code reports it to
     /// `octo statusline` (ADR 0069, 0070).
@@ -851,6 +865,8 @@ mod tests {
             subagents: Vec::new(),
             queued: Vec::new(),
             usage: None,
+            touched: Vec::new(),
+            changed_files: Vec::new(),
         };
         assert!(!pane.needs_attention());
         pane.pr_status = Some(status(PrChecks::Failing, false));

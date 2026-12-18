@@ -24,6 +24,7 @@ use crate::app::{
 use crate::cards::{self, Grid};
 use crate::commands::{Command, Entry, GROUPS, Group};
 use crate::diff;
+use crate::files;
 use crate::help;
 use crate::logo;
 use crate::palette::{PaletteLine, PaletteRow};
@@ -197,6 +198,8 @@ pub enum Target {
     PaletteOutside,
     /// Outside the help screen, while it is open.
     HelpOutside,
+    /// Outside the file view, while it is open.
+    FilesOutside,
     /// A toast, indexing [`App::toasts`].
     Toast(usize),
 }
@@ -255,6 +258,10 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
         return inner.contains(pos).then(|| {
             Target::ThemeRow(theme_offset(selected, inner.height) + usize::from(row - inner.y))
         });
+    }
+    if let Mode::Files { .. } = app.mode {
+        let area = files_area(screen, &app.file_rows());
+        return (!area.contains(pos)).then_some(Target::FilesOutside);
     }
     if let Mode::Help { .. } = app.mode {
         return (!help_area(screen).contains(pos)).then_some(Target::HelpOutside);
@@ -647,6 +654,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Mode::Overview { selected } = app.mode {
         draw_overview(f, app, selected);
     }
+    if let Mode::Files { selected } = app.mode {
+        draw_files(f, app, selected);
+    }
     if let Mode::Navigator { selected } = app.mode {
         draw_navigator(f, app, selected);
     }
@@ -823,6 +833,7 @@ fn fades_background(app: &App, screen: Rect) -> bool {
         Mode::Confirm(_)
         | Mode::SplitPick { .. }
         | Mode::Overview { .. }
+        | Mode::Files { .. }
         | Mode::Navigator { .. }
         | Mode::PrPreview
         | Mode::PhoneView
@@ -3129,6 +3140,93 @@ fn draw_overview_list(f: &mut Frame, app: &App, order: &[PaneId], selected: usiz
     f.render_stateful_widget(list, area, &mut state);
 }
 
+/// Whether the file view heads each workspace's rows with its name.
+fn files_sectioned(rows: &[files::FileRow]) -> bool {
+    rows.first().map(|r| r.workspace) != rows.last().map(|r| r.workspace)
+}
+
+/// Where the file view goes: room for its rows and section heads.
+fn files_area(screen: Rect, rows: &[files::FileRow]) -> Rect {
+    let heads = if files_sectioned(rows) {
+        rows.chunk_by(|a, b| a.workspace == b.workspace).count()
+    } else {
+        0
+    };
+    overview_area(screen, (rows.len() + heads).max(1))
+}
+
+/// The files being changed, who changed each and how long ago.
+fn draw_files(f: &mut Frame, app: &App, selected: usize) {
+    let theme = app.theme();
+    let rows = app.file_rows();
+    let area = files_area(f.area(), &rows);
+    let block = overlay_block(&theme).title(" files ");
+    f.render_widget(Clear, area);
+    if rows.is_empty() {
+        let empty = Paragraph::new(" No files changed yet").fg(theme.muted);
+        f.render_widget(empty.block(block), area);
+        return;
+    }
+    let inner_width = usize::from(area.width.saturating_sub(2));
+    let now = octo_protocol::now_ms();
+    let sectioned = files_sectioned(&rows);
+    let selected = selected.min(rows.len() - 1);
+    let mut items = Vec::new();
+    let mut highlighted = 0;
+    let mut workspace = None;
+    for (i, row) in rows.iter().enumerate() {
+        if sectioned && workspace != Some(row.workspace) {
+            workspace = Some(row.workspace);
+            let name = app
+                .workspaces
+                .iter()
+                .find(|w| w.id == row.workspace)
+                .map_or_else(String::new, |w| printable(&w.name));
+            let name = truncate(&name, inner_width.saturating_sub(1));
+            items.push(ListItem::new(format!(" {name}").fg(theme.muted).bold()));
+        }
+        if i == selected {
+            highlighted = items.len();
+        }
+
+        let age = match row.last {
+            Some(at) => age_label(at, now),
+            None => "changed".to_owned(),
+        };
+        // The names get at most half the row; the path has the rest.
+        let mut room = inner_width / 2;
+        let mut agents = Vec::new();
+        for &(id, _) in &row.agents {
+            let Some(p) = app.panes.iter().find(|p| p.info.id == id) else {
+                continue;
+            };
+            if room < 3 {
+                break;
+            }
+            let name = truncate(&printable(&display_name(&p.info)), room - 2);
+            room = room.saturating_sub(width(&name) + 2);
+            let (_, color) = state_glyph(p.info.state, app.frame, &theme);
+            agents.push(Span::raw("  "));
+            agents.push(Span::styled(name, Style::default().fg(color)));
+        }
+        let used = 3 + agents.iter().map(Span::width).sum::<usize>() + 2 + 7 + 1;
+        let path_width = inner_width.saturating_sub(used);
+        let path = truncate_start(&printable(&row.path), path_width);
+        let pad = " ".repeat(path_width.saturating_sub(width(&path)));
+
+        let mark = if row.shared { " ⚠ " } else { "   " };
+        let mut spans = vec![Span::raw(mark).fg(theme.warn), Span::raw(path + &pad)];
+        spans.extend(agents);
+        spans.push(Span::raw(format!("  {age:>7}")).fg(theme.muted));
+        items.push(ListItem::new(Line::from(spans)));
+    }
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(Style::default().bg(theme.selection).bold());
+    let mut state = ListState::default().with_selected(Some(highlighted));
+    f.render_stateful_widget(list, area, &mut state);
+}
+
 /// The most file names a card's overlap warning spells out.
 const CARD_FILES: usize = 2;
 
@@ -3717,6 +3815,8 @@ mod tests {
                     subagents: Vec::new(),
                     queued: Vec::new(),
                     usage: None,
+                    touched: Vec::new(),
+                    changed_files: Vec::new(),
                 }],
                 profiles: vec!["claude".into()],
             },
@@ -3874,6 +3974,8 @@ mod tests {
                     subagents: Vec::new(),
                     queued: Vec::new(),
                     usage: None,
+                    touched: Vec::new(),
+                    changed_files: Vec::new(),
                 }],
                 profiles: vec!["claude".into()],
             },
@@ -4562,6 +4664,82 @@ mod tests {
         app.panes[0].info.restored = true;
         // Once in the sidebar, once in the pane header.
         assert_eq!(render(&app).matches("↻ claude").count(), 2);
+    }
+
+    /// Adds or replaces a pane that has just touched `path`.
+    fn touch(app: &mut App, id: u32, workspace: u32, path: &str) {
+        let mut info = app.panes[0].info.clone();
+        info.id = PaneId(id);
+        info.workspace = WorkspaceId(workspace);
+        info.name = format!("agent{id}");
+        info.changed_files = Vec::new();
+        info.touched = vec![octo_protocol::FileTouch {
+            path: path.into(),
+            at: octo_protocol::now_ms() - 7_000,
+        }];
+        app.on_server(ServerMsg::PaneAdded(info));
+    }
+
+    #[test]
+    fn draws_the_file_view() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        let mut info = app.panes[0].info.clone();
+        info.changed_files = vec!["from_git.rs".into()];
+        app.on_server(ServerMsg::PaneUpdated(info));
+        touch(&mut app, 2, 1, &format!("{}/leaf.rs", "deep".repeat(40)));
+        command(&mut app, 'F');
+        let text = render(&app);
+        assert!(text.contains("files"));
+        assert!(text.contains("from_git.rs"));
+        assert!(text.contains("changed"));
+        // A long path keeps its end.
+        assert!(text.contains("/leaf.rs"));
+        assert!(text.contains("agent2"));
+        assert!(text.contains("7s"));
+        assert!(!text.contains('⚠'));
+        let screen = Rect::new(0, 0, 110, 10);
+        assert_eq!(hit(&app, screen, 0, 0), Some(Target::FilesOutside));
+        assert_eq!(hit(&app, screen, 55, 4), None);
+    }
+
+    #[test]
+    fn file_view_marks_shared_files() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        touch(&mut app, 2, 1, "both.rs");
+        touch(&mut app, 3, 1, "both.rs");
+        command(&mut app, 'F');
+        let text = render(&app);
+        assert!(text.contains("⚠ both.rs"));
+        assert!(text.contains("agent2"));
+        assert!(text.contains("agent3"));
+    }
+
+    #[test]
+    fn file_view_heads_each_workspace_when_there_are_several() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.workspaces.push(octo_protocol::WorkspaceInfo {
+            id: WorkspaceId(2),
+            name: "elsewhere".into(),
+            cwd: None,
+        });
+        touch(&mut app, 2, 1, "one.rs");
+        command(&mut app, 'F');
+        assert!(!render(&app).contains(" main "));
+        touch(&mut app, 3, 2, "two.rs");
+        let text = render(&app);
+        // The bar names the workspaces too, so look inside the view.
+        let view = &text[text.find("╭ files").unwrap()..];
+        let at = |s| view.find(s).unwrap();
+        assert!(at(" main ") < at("one.rs"));
+        assert!(at("one.rs") < at("elsewhere "));
+        assert!(at("elsewhere ") < at("two.rs"));
+    }
+
+    #[test]
+    fn file_view_empty_state() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        command(&mut app, 'F');
+        assert!(render(&app).contains("No files changed yet"));
     }
 
     #[test]
@@ -5909,6 +6087,8 @@ mod tests {
                 subagents: Vec::new(),
                 queued: Vec::new(),
                 usage: None,
+                touched: Vec::new(),
+                changed_files: Vec::new(),
             })
             .collect();
         App::new(

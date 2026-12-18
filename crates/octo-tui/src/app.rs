@@ -17,6 +17,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 
 use crate::commands::Command;
+use crate::files::{self, FileRow};
 use crate::highlight::{self, Tokens};
 use crate::icons::IconSet;
 use crate::keys;
@@ -153,6 +154,10 @@ pub enum Mode {
     Diff,
     /// Browsing every pane in [`App::overview_order`].
     Overview {
+        selected: usize,
+    },
+    /// Browsing the files being changed, in [`App::file_rows`].
+    Files {
         selected: usize,
     },
     /// Choosing where to go among [`App::navigator_rows`].
@@ -1311,7 +1316,15 @@ impl App {
             Mode::Overview { selected } => self.overview_order().get(selected).copied(),
             _ => None,
         };
+        let file = match self.mode {
+            Mode::Files { selected } => self.file_rows().into_iter().nth(selected),
+            _ => None,
+        };
         self.apply(msg);
+        // Nor another file selected.
+        if let Some(file) = file {
+            self.files_select(&file);
+        }
         // A change of order must not leave another card selected.
         if let Some(id) = selected {
             self.overview_select(id);
@@ -1867,6 +1880,55 @@ impl App {
                 view.focused = sibling.or(first);
             }
         }
+    }
+
+    /// File view rows, those of a workspace together and in the bar's order.
+    pub fn file_rows(&self) -> Vec<FileRow> {
+        let panes = self.panes.iter().map(|p| &p.info);
+        let mut rows = files::rows(panes, octo_protocol::now_ms());
+        rows.sort_by_key(|row| self.workspaces.iter().position(|w| w.id == row.workspace));
+        rows
+    }
+
+    /// Selects `file` in the file view, if it is open and still lists it.
+    fn files_select(&mut self, file: &FileRow) {
+        if !matches!(self.mode, Mode::Files { .. }) {
+            return;
+        }
+        let found = self
+            .file_rows()
+            .iter()
+            .position(|r| r.workspace == file.workspace && r.path == file.path);
+        if let Some(selected) = found {
+            self.mode = Mode::Files { selected };
+        }
+    }
+
+    fn on_key_files(&mut self, key: KeyEvent, selected: usize) -> Vec<Action> {
+        let rows = self.file_rows();
+        let last = rows.len().saturating_sub(1);
+        // Rows age out, which can leave the selection past the end.
+        let selected = selected.min(last);
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => self.files_move(selected, 1),
+            KeyCode::Up | KeyCode::Char('k') => self.files_move(selected, -1),
+            KeyCode::Enter => {
+                if let Some(&(id, _)) = rows.get(selected).and_then(|r| r.agents.first()) {
+                    self.show(id);
+                }
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('F') => self.mode = Mode::Normal,
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn files_move(&mut self, selected: usize, by: isize) {
+        let last = self.file_rows().len().saturating_sub(1);
+        self.mode = Mode::Files {
+            selected: selected.saturating_add_signed(by).min(last),
+        };
     }
 
     /// Overview rows: waiting panes by age, then the rest by id.
@@ -2530,6 +2592,7 @@ impl App {
             Mode::Confirm(pending) => self.on_key_confirm(key, pending),
             Mode::Overview { .. } if self.reply.is_some() => self.on_key_reply(key),
             Mode::Overview { selected } => self.on_key_overview(key, selected),
+            Mode::Files { selected } => self.on_key_files(key, selected),
             Mode::Navigator { selected } => self.on_key_navigator(key, selected),
             Mode::Prompt(what) => self.on_key_prompt(key, what),
             Mode::Menu { on, selected } => self.on_key_menu(key, on, selected),
@@ -2829,6 +2892,17 @@ impl App {
             match ev.kind {
                 MouseEventKind::ScrollUp => self.scroll_pr_preview(-lines),
                 MouseEventKind::ScrollDown => self.scroll_pr_preview(lines),
+                _ => {}
+            }
+            return Vec::new();
+        }
+        if let Mode::Files { selected } = self.mode {
+            match ev.kind {
+                MouseEventKind::ScrollUp => self.files_move(selected, -1),
+                MouseEventKind::ScrollDown => self.files_move(selected, 1),
+                MouseEventKind::Down(_) if target == Some(Target::FilesOutside) => {
+                    self.mode = Mode::Normal;
+                }
                 _ => {}
             }
             return Vec::new();
@@ -3708,6 +3782,7 @@ impl App {
                     .unwrap_or(0);
                 self.mode = Mode::Overview { selected };
             }
+            Command::Files => self.mode = Mode::Files { selected: 0 },
             Command::GoTo => {
                 self.mode = Mode::Navigator {
                     selected: self
@@ -3901,7 +3976,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use octo_protocol::{AgentState, CheckFailure, PrStatus, PullRequest};
+    use octo_protocol::{AgentState, CheckFailure, FileTouch, PrStatus, PullRequest};
 
     use super::*;
     use crate::split::Dir;
@@ -3930,6 +4005,8 @@ mod tests {
             subagents: Vec::new(),
             queued: Vec::new(),
             usage: None,
+            touched: Vec::new(),
+            changed_files: Vec::new(),
         }
     }
 
@@ -5312,6 +5389,36 @@ mod tests {
         a.on_key(prefix());
         a.on_key(press(KeyCode::Char('a')));
         assert_eq!(a.focused(), Some(PaneId(3)));
+    }
+
+    #[test]
+    fn files_view_moves_and_enter_focuses() {
+        let now = octo_protocol::now_ms();
+        let touched = |id, path: &str, ago| PaneInfo {
+            touched: vec![FileTouch {
+                path: path.into(),
+                at: now - ago,
+            }],
+            ..info(id, AgentState::Idle)
+        };
+        let mut a = app(vec![touched(1, "a", 2000), touched(2, "b", 3000)]);
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('F')));
+        assert_eq!(a.mode, Mode::Files { selected: 0 });
+        a.on_key(press(KeyCode::Char('j')));
+        a.on_key(press(KeyCode::Down));
+        assert_eq!(a.mode, Mode::Files { selected: 1 });
+        // "b" moves to the top and stays selected.
+        a.on_server(ServerMsg::PaneUpdated(touched(2, "b", 0)));
+        assert_eq!(a.mode, Mode::Files { selected: 0 });
+        a.on_key(press(KeyCode::Enter));
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.focused(), Some(PaneId(2)));
+        for close in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('F')] {
+            a.mode = Mode::Files { selected: 0 };
+            a.on_key(press(close));
+            assert_eq!(a.mode, Mode::Normal);
+        }
     }
 
     #[test]

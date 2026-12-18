@@ -420,6 +420,8 @@ mod tests {
             subagents: Vec::new(),
             queued: prompts.iter().map(|p| (*p).into()).collect(),
             usage: None,
+            touched: Vec::new(),
+            changed_files: Vec::new(),
         };
         let mut st = PaneState {
             emulator: Emulator::new(Size::DEFAULT),

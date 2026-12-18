@@ -15,6 +15,7 @@ pub mod profile;
 mod prompt;
 mod sync;
 pub mod term;
+mod touch;
 mod usage;
 mod worktree;
 

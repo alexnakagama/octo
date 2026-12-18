@@ -7,6 +7,7 @@ mod cards;
 mod clipboard;
 mod commands;
 mod diff;
+mod files;
 mod help;
 mod highlight;
 pub mod icons;

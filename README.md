@@ -56,6 +56,8 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 - A brief glow when an agent starts waiting, finishes or fails.
 - An **attention queue**: one key jumps to whoever has waited longest.
 - An **overview** with a card per agent. Reply or answer a permission prompt from there.
+- A **file view** (prefix `F`) of the files being changed, which agents are on each
+  and how long ago.
 - Desktop notifications, also while you are detached.
 
 **Working in parallel**

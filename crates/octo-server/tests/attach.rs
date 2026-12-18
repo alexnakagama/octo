@@ -232,6 +232,7 @@ async fn hooks_and_close_update_attached_clients() {
         todo: None,
         subagent: None,
         transcript: None,
+        file: None,
     };
     assert_eq!(ctl.request(&hook).await.unwrap(), ServerMsg::Ok);
     recv_until(
@@ -279,6 +280,7 @@ async fn hook_todo_updates_attached_clients() {
         })),
         subagent: None,
         transcript: None,
+        file: None,
     };
     assert_eq!(ctl.request(&hook(pane)).await.unwrap(), ServerMsg::Ok);
     let expected = Some(TodoProgress {
@@ -290,6 +292,40 @@ async fn hook_todo_updates_attached_clients() {
         &mut attach,
         |m| matches!(m, ServerMsg::PaneUpdated(i) if i.todos == expected),
     )
+    .await;
+
+    assert!(matches!(
+        ctl.request(&hook(PaneId(999))).await.unwrap(),
+        ServerMsg::Error { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hook_file_updates_attached_clients() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let ServerMsg::Spawned { pane } = ctl.request(&sh("sleep 5")).await.unwrap() else {
+        panic!("expected Spawned")
+    };
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+
+    // The pane runs in `/`, so the path is published without it. No event:
+    // the file alone must be applied.
+    let hook = |pane| ClientMsg::Hook {
+        pane,
+        event: None,
+        session: None,
+        activity: None,
+        todo: None,
+        subagent: None,
+        transcript: None,
+        file: Some("/src/lib.rs".into()),
+    };
+    assert_eq!(ctl.request(&hook(pane)).await.unwrap(), ServerMsg::Ok);
+    recv_until(&mut attach, |m| {
+        matches!(m, ServerMsg::PaneUpdated(i)
+            if i.touched.first().is_some_and(|t| t.path == "src/lib.rs"))
+    })
     .await;
 
     assert!(matches!(
@@ -315,6 +351,7 @@ async fn hook_usage_updates_attached_clients() {
         todo: None,
         subagent: None,
         transcript: Some(path.to_str().unwrap().to_owned()),
+        file: None,
     };
     // A transcript that can't be read doesn't fail the hook.
     let missing = dir.path().join("missing.jsonl");
@@ -355,6 +392,7 @@ async fn hook_subagent_updates_attached_clients() {
         todo: None,
         subagent: Some(op),
         transcript: None,
+        file: None,
     };
     let start = SubagentOp::Start {
         id: "t1".into(),
@@ -465,6 +503,7 @@ async fn spawn_waiting_pane(ctl: &mut Connection) {
         todo: None,
         subagent: None,
         transcript: None,
+        file: None,
     };
     assert_eq!(ctl.request(&hook).await.unwrap(), ServerMsg::Ok);
 }
@@ -880,6 +919,7 @@ async fn hook_with(
         todo: None,
         subagent: None,
         transcript: None,
+        file: None,
     };
     assert_eq!(ctl.request(&msg).await.unwrap(), ServerMsg::Ok);
 }
@@ -1399,6 +1439,7 @@ async fn web_reply_reaches_the_agent_only_when_enabled() {
         todo: None,
         subagent: None,
         transcript: None,
+        file: None,
     };
     assert_eq!(ctl.request(&hook).await.unwrap(), ServerMsg::Ok);
     let since = shown_since(&web, pane).await;

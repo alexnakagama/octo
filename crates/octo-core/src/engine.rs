@@ -24,6 +24,7 @@ use crate::prompt::{self, Menu};
 use crate::sync::lock;
 use crate::term::Emulator;
 use crate::term::StyledLine;
+use crate::touch;
 use crate::usage::UsageReader;
 use crate::worktree::{self, Cleanup, Worktree, WorktreeError};
 
@@ -822,6 +823,8 @@ impl Engine {
             subagents: Vec::new(),
             queued: Vec::new(),
             usage: None,
+            touched: Vec::new(),
+            changed_files: Vec::new(),
         };
         let state = PaneState {
             emulator: Emulator::new(size),
@@ -1407,6 +1410,11 @@ impl Engine {
         let mut st = lock(&pane.state);
         let mut changed = false;
         if let Some((stat, files)) = measured {
+            let listed: Vec<String> = files.iter().take(overlap::MAX_FILES).cloned().collect();
+            if st.info.changed_files != listed {
+                st.info.changed_files = listed;
+                changed = true;
+            }
             st.changed_files = Arc::new(files);
             if st.info.changes != Some(stat) {
                 st.info.changes = Some(stat);
@@ -1612,6 +1620,26 @@ impl Engine {
         let info = st.info.clone();
         drop(st);
         let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
+        Ok(())
+    }
+
+    /// A file the agent is changing, as reported by its hooks.
+    pub fn touch(&self, pane: PaneId, path: &str) -> Result<(), CoreError> {
+        let pane = self.pane(pane)?;
+        let cwd = lock(&pane.state).info.cwd.clone();
+        let worktree = pane.worktree.as_ref().map(|wt| wt.path.as_path());
+        let roots: Vec<&Path> = worktree
+            .into_iter()
+            .chain(cwd.as_deref().map(Path::new))
+            .collect();
+        // Reads the filesystem, so not under the lock.
+        let path = touch::relative(path, &roots);
+        let mut st = lock(&pane.state);
+        touch::record(&mut st.info.touched, path, octo_protocol::now_ms());
+        let _ = self
+            .inner
+            .events
+            .send(EngineEvent::PaneUpdated(st.info.clone()));
         Ok(())
     }
 
@@ -3647,6 +3675,53 @@ mod tests {
         ));
         assert!(rx.try_recv().is_err());
         assert_eq!(engine.panes()[0].changes.map(|c| c.files), Some(1));
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_changes_lists_changed_files() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
+        let path = PathBuf::from(engine.panes()[0].cwd.clone().ok_or("no cwd")?);
+        std::fs::write(path.join("new.txt"), "work")?;
+        engine.refresh_changes();
+        let mut rx = engine.subscribe();
+
+        // Same size of change, so only the list differs.
+        std::fs::rename(path.join("new.txt"), path.join("other.txt"))?;
+        engine.refresh_changes();
+        engine.refresh_changes();
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(EngineEvent::PaneUpdated(info)) if info.changed_files == ["other.txt"]
+        ));
+        assert!(rx.try_recv().is_err());
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn touch_is_published_relative_to_the_worktree() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(in_worktree(repo.path(), "sleep 5"))?;
+        let cwd = PathBuf::from(engine.panes()[0].cwd.clone().ok_or("no cwd")?);
+        let mut rx = engine.subscribe();
+
+        engine.touch(id, &cwd.join("src/new.rs").to_string_lossy())?;
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(EngineEvent::PaneUpdated(info))
+                if info.touched.len() == 1 && info.touched[0].path == "src/new.rs"
+        ));
+        assert!(matches!(
+            engine.touch(PaneId(999), "a"),
+            Err(CoreError::NoSuchPane(_))
+        ));
         engine.shutdown();
         Ok(())
     }

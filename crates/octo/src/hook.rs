@@ -276,6 +276,21 @@ fn todo_op(event: &str, payload: Option<&str>) -> Option<TodoOp> {
     }
 }
 
+/// The file an edit tool is about to change, from the hook payload.
+fn touched_file(event: &str, payload: Option<&str>) -> Option<String> {
+    if normalize(event) != "pretooluse" {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(payload?).ok()?;
+    let key = match value.get("tool_name")?.as_str()? {
+        "Edit" | "Write" | "MultiEdit" => "file_path",
+        "NotebookEdit" => "notebook_path",
+        _ => return None,
+    };
+    let path = value.get("tool_input")?.get(key)?.as_str()?;
+    (!path.is_empty()).then(|| path.to_owned())
+}
+
 /// The change to the agent's running sub-agents, from the hook payload.
 /// A background sub-agent outlives its tool call and its turn, so its end is
 /// reported by `SubagentStop`, or by missing from a `Stop`'s task list.
@@ -388,6 +403,7 @@ fn message(pane: PaneId, raw_event: &str, payload: Option<&str>) -> ClientMsg {
         todo: todo_op(raw_event, payload).filter(|_| !child),
         subagent: subagent_op(raw_event, payload),
         transcript: payload.and_then(transcript),
+        file: touched_file(raw_event, payload).filter(|_| own),
     }
 }
 
@@ -628,6 +644,40 @@ mod tests {
         let other = r#"{"tool_name":"Grep","tool_input":{"pattern":"x"}}"#;
         assert_eq!(activity("PreToolUse", Some(other)), tool("Grep"));
         assert_eq!(activity("PreToolUse", None), None);
+    }
+
+    #[test]
+    fn pre_tool_use_reports_the_edited_file() {
+        for (tool, key) in [
+            ("Edit", "file_path"),
+            ("Write", "file_path"),
+            ("MultiEdit", "file_path"),
+            ("NotebookEdit", "notebook_path"),
+        ] {
+            let payload = format!(r#"{{"tool_name":"{tool}","tool_input":{{"{key}":"a.rs"}}}}"#);
+            let ClientMsg::Hook { file, .. } = message(PaneId(1), "PreToolUse", Some(&payload))
+            else {
+                panic!("not a hook message");
+            };
+            assert_eq!(file.as_deref(), Some("a.rs"), "{tool}");
+        }
+    }
+
+    #[test]
+    fn read_is_not_a_touch() {
+        for payload in [
+            r#"{"tool_name":"Read","tool_input":{"file_path":"a.rs"}}"#,
+            r#"{"tool_name":"Edit","tool_input":{"file_path":""}}"#,
+            "not json",
+        ] {
+            assert_eq!(touched_file("PreToolUse", Some(payload)), None, "{payload}");
+        }
+    }
+
+    #[test]
+    fn post_tool_use_reports_no_file() {
+        let edit = r#"{"tool_name":"Edit","tool_input":{"file_path":"a.rs"}}"#;
+        assert_eq!(touched_file("PostToolUse", Some(edit)), None);
     }
 
     #[test]

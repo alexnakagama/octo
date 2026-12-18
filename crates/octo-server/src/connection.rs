@@ -193,6 +193,7 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
             todo,
             subagent,
             transcript,
+            file,
         } => event
             .map_or(Ok(()), |event| engine.hook(pane, event, session, activity))
             // After `hook`, which clears the usage and the list of an earlier
@@ -200,6 +201,7 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
             .map(|()| read_usage(engine, pane, transcript))
             .and_then(|()| todo.map_or(Ok(()), |op| engine.todo(pane, op)))
             .and_then(|()| subagent.map_or(Ok(()), |op| engine.subagent(pane, op)))
+            .and_then(|()| file.map_or(Ok(()), |path| engine.touch(pane, &path)))
             .map_err(|e| e.to_string()),
         ClientMsg::ContextWindow { pane, window, used } => engine
             .context_window(pane, window, used)

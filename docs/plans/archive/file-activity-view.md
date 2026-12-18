@@ -1,3 +1,4 @@
+Status: done 2026-12-18
 # File activity view
 **Goal:** a full-screen TUI overlay that lists the files agents are changing right now, grouped by file: which agents edited each one, how long ago, and whether two agents are on the same file. Enter jumps to the agent.   **ADR:** builds on 0016 (activity), 0039 (overlaps), 0026/0045 (overlays)
 

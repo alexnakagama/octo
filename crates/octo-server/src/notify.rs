@@ -212,6 +212,8 @@ mod tests {
             subagents: Vec::new(),
             queued: Vec::new(),
             usage: None,
+            touched: Vec::new(),
+            changed_files: Vec::new(),
         }
     }
 

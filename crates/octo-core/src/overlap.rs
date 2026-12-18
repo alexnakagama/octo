@@ -7,7 +7,7 @@ use std::sync::Arc;
 use octo_protocol::{Overlap, PaneId};
 
 /// Most paths listed per peer; `PaneInfo` is resent often, so it stays small.
-const MAX_FILES: usize = 200;
+pub(crate) const MAX_FILES: usize = 200;
 
 /// Lockfiles: nearly every branch that adds a dependency rewrites them.
 const LOCKFILES: [&str; 10] = [
