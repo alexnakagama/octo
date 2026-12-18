@@ -510,11 +510,13 @@ fn state_age(info: &PaneInfo) -> String {
 }
 
 /// The lines of the card shown over an exited pane: how it ended, how long it
-/// ran, and the key to close it. `ran` is left out when the spawn time is unknown.
+/// ran, and the keys to restart or close it. `ran` is left out when the spawn
+/// time is unknown; the close key is left out when `width` can't fit it.
 fn exit_card_lines(
     info: &PaneInfo,
     now_ms: u64,
     prefix: &str,
+    width: u16,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let code = match info.state {
@@ -543,8 +545,47 @@ fn exit_card_lines(
     if !times.is_empty() {
         lines.push(Line::from(times.join(" · ")).style(Style::default().fg(theme.text)));
     }
-    lines.push(Line::from(format!("{prefix} x close")).style(Style::default().fg(theme.muted)));
+    // Only Claude's conversation is resumed for certain.
+    let claude = info
+        .command
+        .first()
+        .and_then(|c| c.rsplit('/').next())
+        .is_some_and(|name| name == "claude");
+    let (keys, short) = if claude {
+        ("r resume · R fresh", "r resume · R new")
+    } else {
+        ("r restart", "r restart")
+    };
+    let mut hint = Line::from(format!("{keys} · {prefix} x close"));
+    // The card's borders take two columns.
+    if hint.width() + 2 > usize::from(width) {
+        hint = Line::from(short);
+    }
+    lines.push(hint.style(Style::default().fg(theme.muted)));
     lines
+}
+
+/// Whether pane `id` has the exit card over it, at the size last asked for it;
+/// the card's keys only act while it does.
+pub fn shows_exit_card(app: &App, id: PaneId) -> bool {
+    app.sent_size(id)
+        .is_some_and(|size| exit_card_over(app, id, size.cols, size.rows))
+}
+
+/// An exited pane is covered unless its output is being read, or its terminal
+/// area is too small for the card.
+fn exit_card_over(app: &App, id: PaneId, width: u16, height: u16) -> bool {
+    app.panes
+        .iter()
+        .find(|p| p.info.id == id)
+        .is_some_and(|entry| {
+            entry.info.state.is_exited()
+                && app.selection.as_ref().is_none_or(|s| s.pane() != id)
+                && !(app.focused() == Some(id) && app.search.is_some())
+                && entry.mirror.scroll_offset() == 0
+                && width >= EXIT_CARD_MIN.0
+                && height >= EXIT_CARD_MIN.1
+        })
 }
 
 pub fn draw(f: &mut Frame, app: &App) {
@@ -1850,12 +1891,7 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
     });
     // An exited pane keeps its last screen, dimmed, under a card with how it
     // ended. The card gets out of the way when the output is being read.
-    let card = entry.info.state.is_exited()
-        && selection.is_none()
-        && !(focused && app.search.is_some())
-        && entry.mirror.scroll_offset() == 0
-        && term.width >= EXIT_CARD_MIN.0
-        && term.height >= EXIT_CARD_MIN.1;
+    let card = exit_card_over(app, id, term.width, term.height);
     let term_view = TermView::new(screen)
         .selection(selection)
         .matches(matches)
@@ -1863,7 +1899,13 @@ fn draw_pane(f: &mut Frame, app: &App, id: PaneId, header: Rect, term: Rect) {
     f.render_widget(term_view, term);
     if card {
         let prefix = app.prefix.to_string();
-        let lines = exit_card_lines(&entry.info, octo_protocol::now_ms(), &prefix, theme);
+        let lines = exit_card_lines(
+            &entry.info,
+            octo_protocol::now_ms(),
+            &prefix,
+            term.width,
+            theme,
+        );
         let inner_w = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 2;
         let w = (inner_w + 2).clamp(EXIT_CARD_MIN.0, term.width);
         let h = (lines.len() as u16 + 2).min(term.height);
@@ -2570,9 +2612,10 @@ fn key_column(group: &Group, theme: &Theme) -> (Vec<Line<'static>>, u16) {
     let rows: Vec<(String, &str)> = group
         .entries
         .iter()
-        .map(|entry| match *entry {
-            Entry::One(command) => (command.key().to_string(), command.label()),
-            Entry::Keys { keys, label, .. } => (keys.to_string(), label),
+        .filter_map(|entry| match *entry {
+            Entry::One(command) => command.key().map(|key| (key.to_string(), command.label())),
+            Entry::Palette(_) => None,
+            Entry::Keys { keys, label, .. } => Some((keys.to_string(), label)),
         })
         .collect();
     let key_width = rows
@@ -3579,13 +3622,11 @@ fn palette_pane(app: &App, id: PaneId, width: usize) -> Line<'static> {
 /// A command's title, with its prefix key at the right edge.
 fn palette_command(command: Command, theme: &Theme, width: usize) -> Line<'static> {
     let title = truncate(command.title(), width.saturating_sub(5));
+    let key = command.key().map(String::from).unwrap_or_default();
     let gap = width.saturating_sub(4 + self::width(&title));
     Line::from(vec![
         Span::raw(format!("  {title}{}", " ".repeat(gap))),
-        Span::styled(
-            command.key().to_string(),
-            Style::default().fg(theme.accent).bold(),
-        ),
+        Span::styled(key, Style::default().fg(theme.accent).bold()),
     ])
 }
 
@@ -5668,22 +5709,43 @@ mod tests {
 
         info.state = AgentState::Exited { code: Some(0) };
         assert_eq!(
-            text(exit_card_lines(&info, now, "ctrl+b", &theme)),
-            ["✔ finished", "ran 42m · exited 3m ago", "ctrl+b x close"]
+            text(exit_card_lines(&info, now, "ctrl+b", 80, &theme)),
+            [
+                "✔ finished",
+                "ran 42m · exited 3m ago",
+                "r restart · ctrl+b x close"
+            ]
         );
         info.state = AgentState::Exited { code: Some(2) };
         assert_eq!(
-            exit_card_lines(&info, now, "ctrl+b", &theme)[0].to_string(),
+            exit_card_lines(&info, now, "ctrl+b", 80, &theme)[0].to_string(),
             "✘ exit code 2"
         );
         info.state = AgentState::Exited { code: None };
         assert_eq!(
-            exit_card_lines(&info, now, "ctrl+b", &theme)[0].to_string(),
+            exit_card_lines(&info, now, "ctrl+b", 80, &theme)[0].to_string(),
             "✘ killed by signal"
         );
         info.spawned_at = 0;
-        let l = text(exit_card_lines(&info, now, "ctrl+b", &theme));
+        let l = text(exit_card_lines(&info, now, "ctrl+b", 80, &theme));
         assert_eq!(l[1], "exited 3m ago");
+    }
+
+    #[test]
+    fn exit_card_hint_offers_resume_for_claude_and_shortens_when_narrow() {
+        let theme = Theme::default();
+        let mut info = many(1).panes[0].info.clone();
+        info.state = AgentState::Exited { code: Some(0) };
+        info.command = vec!["/usr/bin/claude".into()];
+        let hint = |info: &PaneInfo, width| {
+            let lines = exit_card_lines(info, 0, "ctrl+b", width, &theme);
+            lines.last().map(ToString::to_string).unwrap_or_default()
+        };
+        assert_eq!(hint(&info, 80), "r resume · R fresh · ctrl+b x close");
+        assert_eq!(hint(&info, EXIT_CARD_MIN.0), "r resume · R new");
+        info.command = vec!["codex".into()];
+        assert_eq!(hint(&info, 80), "r restart · ctrl+b x close");
+        assert_eq!(hint(&info, EXIT_CARD_MIN.0), "r restart");
     }
 
     fn exited_app(code: Option<u32>, w: u16, h: u16) -> (App, Terminal<TestBackend>) {

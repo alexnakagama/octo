@@ -510,6 +510,11 @@ pub enum ClientMsg {
     Close {
         pane: PaneId,
     },
+    /// Start an exited pane's command again in place; `fresh` skips resuming
+    Restart {
+        pane: PaneId,
+        fresh: bool,
+    },
     Hook {
         pane: PaneId,
         /// `None` reports only `subagent`, leaving the pane's state and

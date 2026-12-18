@@ -7,6 +7,7 @@ pub enum Command {
     Spawn,
     Rename,
     Close,
+    Restart,
     Next,
     Prev,
     OldestWaiting,
@@ -43,6 +44,8 @@ pub enum Command {
 #[derive(Debug)]
 pub enum Entry {
     One(Command),
+    /// A command with no prefix key: only the palette lists it.
+    Palette(Command),
     /// Several keys sharing a row.
     Keys {
         keys: &'static str,
@@ -63,7 +66,7 @@ pub struct Group {
 /// The prefix commands by topic, in the order they are listed.
 pub const GROUPS: &[Group] = {
     use Command as C;
-    use Entry::{Keys, One};
+    use Entry::{Keys, One, Palette};
     &[
         Group {
             title: "Agents",
@@ -72,6 +75,7 @@ pub const GROUPS: &[Group] = {
                 One(C::Spawn),
                 One(C::Rename),
                 One(C::Close),
+                Palette(C::Restart),
                 Keys {
                     keys: "n/p",
                     label: "next/prev",
@@ -156,9 +160,10 @@ pub const GROUPS: &[Group] = {
 };
 
 impl Command {
-    /// The key that runs it after the prefix.
-    pub fn key(self) -> char {
-        match self {
+    /// The key that runs it after the prefix, if it has one.
+    pub fn key(self) -> Option<char> {
+        Some(match self {
+            Self::Restart => return None,
             Self::Spawn => 'c',
             Self::Rename => 'r',
             Self::Close => 'x',
@@ -192,7 +197,7 @@ impl Command {
             Self::Help => '?',
             Self::Detach => 'd',
             Self::Quit => 'q',
-        }
+        })
     }
 
     /// Short name, under its group's title in the prefix menu.
@@ -201,6 +206,7 @@ impl Command {
             Self::Spawn | Self::NewWorkspace => "new",
             Self::Rename | Self::RenameWorkspace => "rename",
             Self::Close | Self::CloseWorkspace => "close",
+            Self::Restart => "restart",
             Self::Next | Self::NextWorkspace => "next",
             Self::Prev | Self::PrevWorkspace => "prev",
             Self::OldestWaiting => "oldest waiting",
@@ -235,6 +241,7 @@ impl Command {
             Self::Spawn => "New agent",
             Self::Rename => "Rename agent",
             Self::Close => "Close agent",
+            Self::Restart => "Restart agent",
             Self::Next => "Next agent",
             Self::Prev => "Previous agent",
             Self::OldestWaiting => "Oldest waiting agent",
@@ -273,7 +280,7 @@ impl Command {
         match key {
             'j' => Some(Self::Next),
             'k' => Some(Self::Prev),
-            _ => Self::all(true).find(|c| c.key() == key),
+            _ => Self::all(true).find(|c| c.key() == Some(key)),
         }
     }
 
@@ -284,7 +291,7 @@ impl Command {
             .filter(move |g| review || !g.review)
             .flat_map(|g| g.entries)
             .flat_map(|entry| match entry {
-                Entry::One(command) => std::slice::from_ref(command),
+                Entry::One(command) | Entry::Palette(command) => std::slice::from_ref(command),
                 Entry::Keys { commands, .. } => commands,
             })
             .copied()
@@ -300,7 +307,9 @@ mod tests {
     #[test]
     fn every_key_maps_back_to_its_command() {
         for command in Command::all(true) {
-            assert_eq!(Command::from_key(command.key()), Some(command));
+            if let Some(key) = command.key() {
+                assert_eq!(Command::from_key(key), Some(command));
+            }
         }
         assert_eq!(Command::from_key('j'), Some(Command::Next));
         assert_eq!(Command::from_key('k'), Some(Command::Prev));
@@ -310,7 +319,9 @@ mod tests {
     fn keys_are_unique() {
         let mut keys = HashSet::from(['j', 'k']);
         for command in Command::all(true) {
-            assert!(keys.insert(command.key()), "{command:?} reuses a key");
+            if let Some(key) = command.key() {
+                assert!(keys.insert(key), "{command:?} reuses a key");
+            }
         }
     }
 

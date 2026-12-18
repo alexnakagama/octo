@@ -63,6 +63,7 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 - Detach and reattach; agents keep running.
 - A git **worktree and branch per agent**, on request.
 - A warning when two agents' worktrees change the same files.
+- Restart or resume an exited agent in place, with the same name and worktree.
 - Workspaces, manual splits, zoom and a grouped sidebar.
 - `cd` to a project in a shell and new agents start there (Linux).
 - Sessions survive a daemon restart, and Claude resumes its conversation.
@@ -161,6 +162,10 @@ Press the prefix, `Ctrl-B`, then a key. The menu in the UI lists them all, and
 `Ctrl-↑` and `Ctrl-↓` switch to the previous or next agent without the prefix.
 Agents don't receive these two keys.
 
+On an exited agent that shows its summary card, `r` restarts it in place (Claude
+resumes its conversation) and `R` starts a new conversation. Neither needs the
+prefix. "Restart agent" in the command palette does the same as `r`.
+
 | Agents                       |     | Splits and workspaces       |       |
 |------------------------------|-----|-----------------------------|-------|
 | New agent                    | `c` | Split right / down          | `\|` `-` |
@@ -214,6 +219,7 @@ octo wait fix --change --timeout 10m  # block until it needs you or goes idle
 octo capture fix --lines 40           # the last 40 lines of its screen
 octo diff fix                         # the worktree's changes
 octo rename fix flaky-test
+octo restart fix                      # run an exited agent again; --fresh doesn't resume
 octo workspace new api --cwd ~/code/api
 octo kill-server                      # stop everything; --forget drops saved panes
 ```

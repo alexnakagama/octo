@@ -29,7 +29,7 @@ use crate::spawn::{Field, SpawnForm};
 use crate::split::{Dir, Side, Splits};
 use crate::theme::Theme;
 use crate::toast::{Toast, ToastKind, Toasts};
-use crate::view::Target;
+use crate::view::{self, Target};
 
 /// How old a pane's state must be before its row leaves its sidebar group.
 const GROUP_HOLD_MS: u64 = 3_000;
@@ -1219,6 +1219,11 @@ impl App {
             default,
             panes: changed,
         }))
+    }
+
+    /// The size pane `id` was last asked to be; `None` before it was drawn.
+    pub fn sent_size(&self, id: PaneId) -> Option<Size> {
+        self.sent_sizes.get(&id).copied()
     }
 
     /// The size the focused pane was last asked to be.
@@ -3521,6 +3526,19 @@ impl App {
             return Vec::new();
         };
         if entry.info.state.is_exited() {
+            let pane = entry.info.id;
+            let fresh = match key.code {
+                KeyCode::Char('r') if key.modifiers.is_empty() => Some(false),
+                KeyCode::Char('R') if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
+                    Some(true)
+                }
+                _ => None,
+            };
+            if let Some(fresh) = fresh
+                && view::shows_exit_card(self, pane)
+            {
+                return vec![Action::Send(ClientMsg::Restart { pane, fresh })];
+            }
             self.set_flash(format!(
                 "this agent has exited: {} x closes it",
                 self.prefix
@@ -3633,6 +3651,15 @@ impl App {
                     name: None,
                     cwd: None,
                 })];
+            }
+            Command::Restart => {
+                if let Some(entry) = self.focused_entry() {
+                    let pane = entry.info.id;
+                    if entry.info.state.is_exited() {
+                        return vec![Action::Send(ClientMsg::Restart { pane, fresh: false })];
+                    }
+                    self.set_flash("only an exited agent can restart");
+                }
             }
             Command::SortSidebar => {
                 self.sidebar_order = match self.sidebar_order {
@@ -3919,6 +3946,35 @@ mod tests {
             workspace: WorkspaceId(workspace),
             ..info(id, state)
         }
+    }
+
+    #[test]
+    fn exit_card_keys_restart_only_while_the_card_shows() {
+        let mut a = app(vec![info(1, AgentState::Exited { code: Some(0) })]);
+        let restart = |fresh| {
+            vec![Action::Send(ClientMsg::Restart {
+                pane: PaneId(1),
+                fresh,
+            })]
+        };
+        assert!(a.on_key(press(KeyCode::Char('r'))).is_empty(), "not drawn");
+
+        let draw_at = |a: &mut App, rows, cols| {
+            let size = Size { rows, cols };
+            let pane = PaneId(1);
+            a.set_sizes(size, vec![PaneSize { pane, size }]);
+        };
+        draw_at(&mut a, 20, 80);
+        assert_eq!(a.on_key(press(KeyCode::Char('r'))), restart(false));
+        assert_eq!(a.on_key(press(KeyCode::Char('R'))), restart(true));
+        let shifted = KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT);
+        assert_eq!(a.on_key(shifted), restart(true));
+        assert!(a.on_key(ctrl('r')).is_empty());
+        assert!(a.on_key(press(KeyCode::Char('x'))).is_empty());
+
+        draw_at(&mut a, 4, 80);
+        assert!(a.on_key(press(KeyCode::Char('r'))).is_empty(), "no card");
+        assert!(a.flash().is_some_and(|f| f.contains("has exited")));
     }
 
     /// Panes 1, 2 in workspace 1 and 3, 4 in workspace 2.
@@ -7869,6 +7925,24 @@ mod tests {
             Mode::Palette { selected } => selected,
             mode => panic!("palette is closed: {mode:?}"),
         }
+    }
+
+    #[test]
+    fn palette_restarts_only_an_exited_agent() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        let row = PaletteRow::Command(Command::Restart);
+        assert!(a.palette_pick(row).is_empty());
+        assert_eq!(a.flash(), Some("only an exited agent can restart"));
+
+        a.on_server(ServerMsg::PaneUpdated(info(
+            1,
+            AgentState::Exited { code: Some(1) },
+        )));
+        let restart = ClientMsg::Restart {
+            pane: PaneId(1),
+            fresh: false,
+        };
+        assert_eq!(a.palette_pick(row), vec![Action::Send(restart)]);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+Status: done 2026-12-18
 # Restart / resume an exited agent
 **Goal:** From the exit card, respawn an exited pane in place: same id, name, workspace, worktree and branch. `r` resumes Claude's conversation (a plain restart for other agents); `R` starts fresh. Also `octo restart <pane> [--fresh]`.
 **ADR:** builds on `docs/decisions/0075-exit-summary-card.md`, `0008-session-restore.md`; new ADR 0076 at the end.

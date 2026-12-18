@@ -1524,3 +1524,40 @@ async fn push_is_posted_for_a_wait_that_follows_a_brief_one() {
         .expect("no push for the second wait")
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_brings_an_exited_pane_back_under_its_id() {
+    let (_dir, socket) = start_server().await;
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+    attach.send(&sh("exit 3")).await.unwrap();
+    let mut pane = None;
+    recv_until(&mut attach, |m| match m {
+        ServerMsg::PaneAdded(info) | ServerMsg::PaneUpdated(info) if info.state.is_exited() => {
+            pane = Some(info.id);
+            true
+        }
+        _ => false,
+    })
+    .await;
+    let pane = pane.unwrap();
+
+    attach
+        .send(&ClientMsg::Restart { pane, fresh: false })
+        .await
+        .unwrap();
+    let mut added = false;
+    let msgs = recv_until(&mut attach, |m| match m {
+        ServerMsg::PaneAdded(info) => {
+            added = info.id == pane;
+            false
+        }
+        ServerMsg::Snapshot { pane: p, .. } => added && *p == pane,
+        _ => false,
+    })
+    .await;
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| matches!(m, ServerMsg::PaneRemoved { .. } | ServerMsg::Error { .. }))
+    );
+}

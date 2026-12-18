@@ -182,6 +182,9 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
                 },
             };
         }
+        ClientMsg::Restart { pane, fresh } => {
+            engine.restart(pane, fresh).map_err(|e| e.to_string())
+        }
         ClientMsg::Hook {
             pane,
             event,

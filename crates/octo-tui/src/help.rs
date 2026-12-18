@@ -14,6 +14,10 @@ pub struct Section {
 /// handlers in `app.rs`.
 const OTHER: &[(&str, &[(&str, &str)])] = &[
     (
+        "Exited agent",
+        &[("r", "resume/restart"), ("R", "start fresh")],
+    ),
+    (
         "Scroll",
         &[
             ("j/k ↑/↓", "line"),
@@ -87,9 +91,12 @@ pub fn sections(prefix: &Prefix, review: bool) -> Vec<Section> {
             rows: group
                 .entries
                 .iter()
-                .map(|entry| match *entry {
-                    Entry::One(command) => (format!("{prefix} {}", command.key()), command.label()),
-                    Entry::Keys { keys, label, .. } => (format!("{prefix} {keys}"), label),
+                .filter_map(|entry| match *entry {
+                    Entry::One(command) => command
+                        .key()
+                        .map(|key| (format!("{prefix} {key}"), command.label())),
+                    Entry::Palette(_) => None,
+                    Entry::Keys { keys, label, .. } => Some((format!("{prefix} {keys}"), label)),
                 })
                 .collect(),
         })
@@ -135,7 +142,9 @@ mod tests {
     fn every_command_is_listed_once() {
         let keys = prefixed(&Prefix::default(), true);
         for command in Command::all(true) {
-            let key = command.key().to_string();
+            let Some(key) = command.key().map(String::from) else {
+                continue;
+            };
             let rows = keys
                 .iter()
                 .filter(|row| **row == key || row.split('/').any(|k| k == key))

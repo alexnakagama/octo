@@ -132,6 +132,14 @@ enum Cmd {
         #[arg(long)]
         scrollback: bool,
     },
+    /// Start an exited pane's agent again in place, resuming its conversation.
+    Restart {
+        /// Pane id or name.
+        pane: String,
+        /// Start a new conversation instead of resuming.
+        #[arg(long)]
+        fresh: bool,
+    },
     /// Print the changes in a pane's worktree.
     Diff {
         /// Pane id or name.
@@ -246,6 +254,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             scrollback,
         } => capture(&socket, &pane, lines, scrollback).await,
         Cmd::Diff { pane } => diff(&socket, &pane).await,
+        Cmd::Restart { pane, fresh } => restart(&socket, &pane, fresh).await,
         Cmd::Attach => attach(&cli.session, &socket, cli.notify, config).await,
         Cmd::Server { daemon } => server(&cli.session, socket, daemon, config).await,
         Cmd::New {
@@ -343,6 +352,15 @@ async fn diff(socket: &Path, target: &str) -> Result<()> {
             }
             Ok(())
         }
+        ServerMsg::Error { message } => bail!(message),
+        other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
+async fn restart(socket: &Path, target: &str, fresh: bool) -> Result<()> {
+    let (mut conn, pane) = control_pane(socket, target).await?;
+    match conn.request(&ClientMsg::Restart { pane, fresh }).await? {
+        ServerMsg::Ok => Ok(()),
         ServerMsg::Error { message } => bail!(message),
         other => bail!("unexpected reply: {other:?}"),
     }

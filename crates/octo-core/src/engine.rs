@@ -42,6 +42,16 @@ const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
 /// A resumed agent that fails sooner than this is started again from scratch.
 const RESUME_GRACE: Duration = Duration::from_secs(2);
 
+/// The identity a restarted pane takes over from the one it replaces.
+struct Reuse {
+    id: PaneId,
+    /// The old pane's last sequence number, so that the new one counts on and
+    /// clients don't drop its output as already seen.
+    seq: u64,
+    /// Clients send a size only when a tile changes, so it carries over.
+    size: Size,
+}
+
 /// Environment variables to set for a pane, as name and value.
 type Env = Vec<(String, String)>;
 
@@ -183,6 +193,8 @@ pub enum CoreError {
     EmptyCommand,
     #[error("no such pane: {0}")]
     NoSuchPane(PaneId),
+    #[error("pane {0} is still running")]
+    NotExited(PaneId),
     #[error("no such workspace: {0}")]
     NoSuchWorkspace(WorkspaceId),
     #[error("no such folder: {0}")]
@@ -478,7 +490,7 @@ impl Engine {
             None
         };
 
-        let result = self.start_pane(&req, command, env, name, worktree.clone(), None);
+        let result = self.start_pane(&req, command, env, name, worktree.clone(), None, None);
         drop(workspaces);
         if result.is_ok()
             && let Some(cwd) = &req.cwd
@@ -519,19 +531,50 @@ impl Engine {
             .iter()
             .map(|pane| {
                 let st = lock(&pane.state);
-                SavedPane {
-                    name: st.info.name.clone(),
-                    profile: st.profile.clone(),
-                    command: st.requested_command.clone(),
-                    cwd: st.info.cwd.clone(),
-                    worktree: pane.worktree.as_ref().map(SavedWorktree::from),
-                    agent_session: st.agent_session.clone(),
-                    workspace: index.get(&st.info.workspace).copied().unwrap_or(0),
-                    pr: st.info.pr.clone(),
-                }
+                let workspace = index.get(&st.info.workspace).copied().unwrap_or(0);
+                saved_pane(pane, &st, workspace)
             })
             .collect();
         (workspaces, panes)
+    }
+
+    /// Starts an exited pane's command again in its place: same id, name,
+    /// workspace and worktree. The agent's conversation is resumed where
+    /// possible, unless `fresh`. A failure leaves the exited pane as it was.
+    pub fn restart(&self, pane: PaneId, fresh: bool) -> Result<(), CoreError> {
+        // Taken out without `PaneRemoved`, so clients keep its place.
+        let old = {
+            let mut panes = lock(&self.inner.panes);
+            let target = panes.get(&pane).ok_or(CoreError::NoSuchPane(pane))?;
+            if !lock(&target.state).info.state.is_exited() {
+                return Err(CoreError::NotExited(pane));
+            }
+            panes.remove(&pane).ok_or(CoreError::NoSuchPane(pane))?
+        };
+        // Its reader may still be about to report the exit.
+        old.closed.store(true, Ordering::SeqCst);
+        lock(&self.inner.usage).remove(&pane);
+
+        let (mut saved, workspace, reuse) = {
+            let st = lock(&old.state);
+            let reuse = Reuse {
+                id: pane,
+                seq: st.seq,
+                size: st.emulator.size(),
+            };
+            (saved_pane(&old, &st, 0), st.info.workspace, reuse)
+        };
+        if fresh {
+            saved.agent_session = None;
+        }
+        match self.restore_into(&saved, workspace, Some(reuse)) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                old.closed.store(false, Ordering::SeqCst);
+                lock(&self.inner.panes).entry(pane).or_insert(old);
+                Err(e)
+            }
+        }
     }
 
     /// Replaces the default workspace with the saved ones, numbered from 1 in
@@ -567,8 +610,18 @@ impl Engine {
 
     /// Starts a saved pane again, in its old worktree if it had one, resuming
     /// the agent's conversation where possible. If the resumed agent fails at
-    /// once, it is replaced by a fresh one under a new id.
+    /// once, it is restarted fresh under the same id.
     pub fn restore(&self, saved: &SavedPane, workspace: WorkspaceId) -> Result<PaneId, CoreError> {
+        self.restore_into(saved, workspace, None)
+    }
+
+    /// [`Engine::restore`], in the place of the pane named by `reuse`.
+    fn restore_into(
+        &self,
+        saved: &SavedPane,
+        workspace: WorkspaceId,
+        reuse: Option<Reuse>,
+    ) -> Result<PaneId, CoreError> {
         let req = SpawnRequest {
             workspace: Some(workspace),
             command: saved.command.clone(),
@@ -599,10 +652,10 @@ impl Engine {
             .map_err(|e| CoreError::Worktree(e.to_string()))?;
         // A failure leaves the worktree alone: it may hold work.
         let name = saved.name.clone();
-        let id = self.start_pane(&req, command, env, name, worktree, Some(saved))?;
+        let id = self.start_pane(&req, command, env, name, worktree, Some(saved), reuse)?;
         drop(workspaces);
         if resumed {
-            self.watch_resume(id, workspace, saved.clone())?;
+            self.watch_resume(id)?;
         }
         Ok(id)
     }
@@ -629,15 +682,11 @@ impl Engine {
         results
     }
 
-    /// Replaces pane `id` with a fresh agent if resuming fails.
-    fn watch_resume(
-        &self,
-        id: PaneId,
-        workspace: WorkspaceId,
-        mut saved: SavedPane,
-    ) -> std::io::Result<()> {
+    /// Restarts pane `id` with a fresh agent if resuming fails.
+    fn watch_resume(&self, id: PaneId) -> Result<(), CoreError> {
         let engine = self.clone();
-        saved.agent_session = None;
+        // Tells this run of the pane from a later one under the same id.
+        let spawned_at = lock(&self.pane(id)?.state).info.spawned_at;
         std::thread::Builder::new()
             .name(format!("octo-pane-{id}-resume"))
             .spawn(move || {
@@ -645,16 +694,22 @@ impl Engine {
                 while Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(50));
                     let Ok(pane) = engine.pane(id) else {
-                        return; // Closed meanwhile.
+                        continue; // Closed, or being restarted.
                     };
-                    let state = lock(&pane.state).info.state;
+                    let (state, current) = {
+                        let st = lock(&pane.state);
+                        (st.info.state, st.info.spawned_at)
+                    };
+                    if current != spawned_at {
+                        return;
+                    }
                     let AgentState::Exited { code } = state else {
                         continue;
                     };
-                    if code != Some(0) && engine.remove(id).is_ok() {
+                    if code != Some(0) {
                         tracing::warn!(pane = %id, "resume failed, starting fresh");
-                        if let Err(e) = engine.restore(&saved, workspace) {
-                            tracing::error!(name = %saved.name, "restore failed: {e}");
+                        if let Err(e) = engine.restart(id, true) {
+                            tracing::error!(pane = %id, "restart failed: {e}");
                         }
                     }
                     return;
@@ -664,7 +719,9 @@ impl Engine {
     }
 
     /// Starts `command` on a new PTY, inside `worktree` if there is one.
-    /// `restoring` is the saved pane this one brings back, if any.
+    /// `restoring` is the saved pane this one brings back, if any. The pane
+    /// gets a new id unless `reuse` gives it one.
+    #[allow(clippy::too_many_arguments)]
     fn start_pane(
         &self,
         req: &SpawnRequest,
@@ -673,6 +730,7 @@ impl Engine {
         name: String,
         worktree: Option<Worktree>,
         restoring: Option<&SavedPane>,
+        reuse: Option<Reuse>,
     ) -> Result<PaneId, CoreError> {
         let (program, args) = command.split_first().ok_or(CoreError::EmptyCommand)?;
         // Callers resolve the workspace under its lock; see `resolve_workspace`.
@@ -684,8 +742,13 @@ impl Engine {
             None => req.cwd.clone(),
         };
 
-        let id = PaneId(self.inner.next_id.fetch_add(1, Ordering::SeqCst));
-        let size = *lock(&self.inner.size);
+        let (id, seq, size) = match reuse {
+            Some(reuse) => (reuse.id, reuse.seq + 1, reuse.size),
+            None => {
+                let id = PaneId(self.inner.next_id.fetch_add(1, Ordering::SeqCst));
+                (id, 0, *lock(&self.inner.size))
+            }
+        };
 
         let pty = native_pty_system()
             .openpty(PtySize {
@@ -762,7 +825,7 @@ impl Engine {
         };
         let state = PaneState {
             emulator: Emulator::new(size),
-            seq: 0,
+            seq,
             // A custom command may be an agent, whatever its profile says.
             tracker: if req.profile == "shell" && req.command.is_empty() {
                 AgentTracker::for_shell(self.inner.config.heuristics)
@@ -1142,7 +1205,7 @@ impl Engine {
     fn set_pr(&self, pane: &Pane, pr: Option<PullRequest>) {
         // Holding the map keeps this update ahead of any `PaneRemoved`.
         let panes = lock(&self.inner.panes);
-        if !panes.contains_key(&pane.id) {
+        if !is_current(&panes, pane) {
             return;
         }
         let mut st = lock(&pane.state);
@@ -1260,7 +1323,7 @@ impl Engine {
         };
         // Holding the map keeps this update ahead of any `PaneRemoved`.
         let panes = lock(&self.inner.panes);
-        if !panes.contains_key(&pane.id) {
+        if !is_current(&panes, pane) {
             return;
         }
         let mut st = lock(&pane.state);
@@ -1310,7 +1373,7 @@ impl Engine {
         // Holding the map keeps these updates ahead of any `PaneRemoved`.
         let map = lock(&self.inner.panes);
         for pane in &panes {
-            if !map.contains_key(&pane.id) {
+            if !is_current(&map, pane) {
                 continue;
             }
             let mut overlaps = found.remove(&pane.id).unwrap_or_default();
@@ -1338,7 +1401,7 @@ impl Engine {
         let base = base_status(wt).inspect_err(failed).ok();
         // Holding the map keeps this update ahead of any `PaneRemoved`.
         let panes = lock(&self.inner.panes);
-        if !panes.contains_key(&pane.id) {
+        if !is_current(&panes, pane) {
             return;
         }
         let mut st = lock(&pane.state);
@@ -1606,7 +1669,7 @@ impl Engine {
             }
             // Holding the map keeps this update ahead of any `PaneRemoved`.
             let panes = lock(&self.inner.panes);
-            if !panes.contains_key(&pane.id) {
+            if !is_current(&panes, &pane) {
                 continue;
             }
             let mut st = lock(&pane.state);
@@ -1640,6 +1703,28 @@ impl Engine {
     fn pane_list(&self) -> Vec<Arc<Pane>> {
         lock(&self.inner.panes).values().cloned().collect()
     }
+}
+
+/// What it takes to start `pane` again, in the `workspace`th saved workspace.
+fn saved_pane(pane: &Pane, st: &PaneState, workspace: usize) -> SavedPane {
+    SavedPane {
+        name: st.info.name.clone(),
+        profile: st.profile.clone(),
+        command: st.requested_command.clone(),
+        cwd: st.info.cwd.clone(),
+        worktree: pane.worktree.as_ref().map(SavedWorktree::from),
+        agent_session: st.agent_session.clone(),
+        workspace,
+        pr: st.info.pr.clone(),
+    }
+}
+
+/// Whether `pane` is still the one registered under its id: not closed, and
+/// not replaced by a restart.
+fn is_current(panes: &BTreeMap<PaneId, Arc<Pane>>, pane: &Pane) -> bool {
+    panes
+        .get(&pane.id)
+        .is_some_and(|p| std::ptr::eq(Arc::as_ptr(p), pane))
 }
 
 /// What a spawn request runs.
@@ -4010,7 +4095,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_starts_fresh_if_resuming_fails_at_once() -> TestResult {
+    fn failed_resume_restarts_in_place() -> TestResult {
         let dir = tempfile::tempdir()?;
         let engine = Engine::new(EngineConfig::default());
         let mut rx = engine.subscribe();
@@ -4027,9 +4112,159 @@ mod tests {
         });
         let panes = engine.panes();
         assert_eq!(panes.len(), 1);
-        assert_ne!(panes[0].id, first);
+        assert_eq!(panes[0].id, first);
         assert!(panes[0].restored);
         assert_eq!(engine.saved().1[0].agent_session, None);
+        engine.shutdown();
+        Ok(())
+    }
+
+    fn wait_for_exit(rx: &mut broadcast::Receiver<EngineEvent>) -> Vec<EngineEvent> {
+        wait_for(
+            rx,
+            |ev| matches!(ev, EngineEvent::PaneUpdated(info) if info.state.is_exited()),
+        )
+    }
+
+    fn wait_for_output(rx: &mut broadcast::Receiver<EngineEvent>, wanted: &str) {
+        let mut text = String::new();
+        wait_for(rx, |ev| {
+            if let EngineEvent::Output { data, .. } = ev {
+                text.push_str(&String::from_utf8_lossy(data));
+            }
+            text.contains(wanted)
+        });
+    }
+
+    #[test]
+    fn restart_keeps_id_name_and_worktree() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let id = engine.spawn(in_worktree(repo.path(), "exit 3"))?;
+        wait_for_exit(&mut rx);
+        engine.rename_pane(id, "mine".into())?;
+        let before = engine.panes().remove(0);
+        while rx.try_recv().is_ok() {}
+
+        engine.restart(id, false)?;
+
+        let events = wait_for_exit(&mut rx);
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, EngineEvent::PaneRemoved(_)))
+        );
+        assert!(matches!(&events[0], EngineEvent::PaneAdded(info) if info.id == id));
+        let after = engine.panes().remove(0);
+        assert_eq!(
+            (after.id, after.name, after.workspace),
+            (before.id, before.name, before.workspace)
+        );
+        assert_eq!((after.cwd, after.branch), (before.cwd, before.branch));
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn restart_resumes_the_conversation() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let saved = saved_claude(dir.path(), "echo \"args:$*\"")?;
+        let id = engine.restore(&saved, WorkspaceId(1))?;
+        wait_for_exit(&mut rx);
+
+        engine.restart(id, false)?;
+
+        wait_for_output(&mut rx, "args:--resume abc");
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn restart_fresh_skips_resume() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let saved = saved_claude(dir.path(), "echo \"args:$*.\"")?;
+        let id = engine.restore(&saved, WorkspaceId(1))?;
+        wait_for_exit(&mut rx);
+
+        engine.restart(id, true)?;
+
+        wait_for_output(&mut rx, "args:.");
+        assert_eq!(engine.saved().1[0].agent_session, None);
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn restart_refuses_a_running_pane() -> TestResult {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5"))?;
+
+        let running = engine.restart(id, false);
+        let missing = engine.restart(PaneId(99), false);
+
+        assert!(matches!(running, Err(CoreError::NotExited(_))));
+        assert!(matches!(missing, Err(CoreError::NoSuchPane(_))));
+        assert_eq!(engine.panes().len(), 1);
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn failed_restart_keeps_the_exited_pane() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let saved = saved_claude(dir.path(), "exit 0")?;
+        let id = engine.restore(&saved, WorkspaceId(1))?;
+        wait_for_exit(&mut rx);
+        std::fs::remove_file(&saved.command[0])?;
+
+        let result = engine.restart(id, false);
+
+        assert!(matches!(result, Err(CoreError::Pty(_))));
+        let info = engine.panes().remove(0);
+        assert_eq!(info.id, id);
+        assert!(info.state.is_exited());
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn restart_keeps_the_pane_size() -> TestResult {
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let id = engine.spawn(sh("exit 3"))?;
+        wait_for_exit(&mut rx);
+        let size = Size { rows: 10, cols: 30 };
+        engine.resize(Size::DEFAULT, &[PaneSize { pane: id, size }]);
+
+        engine.restart(id, false)?;
+
+        assert_eq!(engine.snapshot(id).ok_or("no snapshot")?.size, size);
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn restart_continues_seq() -> TestResult {
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let id = engine.spawn(sh("echo hello"))?;
+        wait_for_exit(&mut rx);
+        let before = engine.snapshot(id).ok_or("no snapshot")?.seq;
+
+        engine.restart(id, false)?;
+
+        let events = wait_for(&mut rx, |ev| matches!(ev, EngineEvent::Output { .. }));
+        assert!(matches!(
+            events.last(),
+            Some(EngineEvent::Output { seq, .. }) if *seq > before
+        ));
         engine.shutdown();
         Ok(())
     }
