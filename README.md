@@ -52,7 +52,7 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 - How far an agent is through its todo list, such as `2/5` (Claude Code), in the
   sidebar and the overview.
 - How full an agent's context window is, as a bar such as `▰▰▰▰▱ 62%` (Claude Code
-  and Codex), in the sidebar and the overview.
+  and Codex), in the sidebar, the overview and the phone view.
 - A brief glow when an agent starts waiting, finishes or fails.
 - An **attention queue**: one key jumps to whoever has waited longest.
 - An **overview** with a card per agent. Reply or answer a permission prompt from there.
@@ -105,7 +105,7 @@ Each [release](https://github.com/alexnakagama/octo/releases/latest) has archive
 for x86_64 and aarch64, on Linux (static) and macOS.
 
 ```sh
-VERSION=v0.13.0
+VERSION=v0.14.0
 TARGET=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl,
                                    #    x86_64-apple-darwin, aarch64-apple-darwin
 curl -LO "https://github.com/alexnakagama/octo/releases/download/$VERSION/octo-$VERSION-$TARGET.tar.gz"
@@ -351,6 +351,9 @@ Tapping an agent opens it full screen, with its screen in the terminal's colors 
 "Diff" button that shows the changes in its worktree, read-only and cut at 256 KiB
 ([ADR 0056](docs/decisions/0056-phone-screen-view.md)). `‹` or the phone's back gesture
 returns to the list.
+Claude Code and Codex agents also show how full their context is; from 80%, a
+can-reply device gets a `/compact` chip, which takes a second tap
+([ADR 0081](docs/decisions/0081-phone-context-gauge.md)).
 The list of agents updates live while the page is open, at no extra setup or cost.
 Up to 4 pages can stream at once; any more refresh every 2 s instead, as does a page
 whose stream fails ([ADR 0059](docs/decisions/0059-phone-live-updates.md)).
