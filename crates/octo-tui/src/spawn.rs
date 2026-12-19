@@ -65,6 +65,8 @@ pub struct SpawnForm {
     /// task is a note added to them, the name comes from the issue, and the
     /// folder and worktree are fixed.
     pub issues: Vec<u64>,
+    /// The prefix key was the last one pressed.
+    pub prefixed: bool,
 }
 
 impl SpawnForm {
@@ -84,6 +86,7 @@ impl SpawnForm {
             field: Field::Task,
             split,
             issues: Vec::new(),
+            prefixed: false,
         }
     }
 

@@ -1,3 +1,4 @@
+Status: done 2026-12-18
 # Welcome launchpad
 **Goal:** The welcome screen says where you are (folder, branch, changed files, open issues), warns only about tools that aren't ready, and the octopus blinks.   **ADR:** to write (0082); amends 0023 and 0035
 

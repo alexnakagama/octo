@@ -5,7 +5,8 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use octo_protocol::{
-    AgentState, DiffStat, PaneId, PaneInfo, PrChecks, PrState, PrTrouble, Size, WorkspaceId,
+    AgentState, DiffStat, GithubStatus, PaneId, PaneInfo, PrChecks, PrState, PrTrouble, Size,
+    WorkspaceId,
 };
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -1684,8 +1685,9 @@ fn sidebar_line2(
     Line::from(spans)
 }
 
-/// What an empty workspace shows: the logo, then either the agent list or how
-/// to open it. When rows run out the logo goes first, then the tagline.
+/// What an empty workspace shows: the logo, where you are and what isn't
+/// ready, then either the agent list or how to open it. When rows run out the
+/// blank ones go first, then the logo, tagline, info row and problem row.
 fn draw_welcome(f: &mut Frame, app: &App, main: Rect) {
     let theme = app.theme();
     let style = Style::default().fg(theme.text).bg(theme.base);
@@ -1719,18 +1721,41 @@ fn draw_welcome(f: &mut Frame, app: &App, main: Rect) {
 
     let rows = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
     let form_rows = rows(form.len());
-    // A blank line sets the form or the footer apart.
-    let gap = u16::from(!form.is_empty() || !footer.is_empty());
-    let body = form_rows.saturating_add(1 + gap + rows(footer.len()));
-    let logo_rows = logo::HEIGHT + 1;
-    let tagline_rows = 2;
-    let tagline = body.saturating_add(tagline_rows) <= main.height;
-    let logo = tagline
-        && logo::WIDTH <= main.width
-        && body.saturating_add(tagline_rows + logo_rows) <= main.height;
+    let info = launch_line(app, main.width.into());
+    let problem = launch_problem(app).map(|line| fit_line(line, main.width.into()));
+
+    // The heading, form and footer come first; the rest takes what is left.
+    let body = form_rows.saturating_add(1 + rows(footer.len()));
+    let mut left = main.height.saturating_sub(body);
+    let mut take = |wanted: bool, n: u16| {
+        let fits = wanted && n <= left;
+        if fits {
+            left -= n;
+        }
+        fits
+    };
+    let show_problem = take(problem.is_some(), 1);
+    let show_info = take(info.is_some(), 1) && (show_problem || problem.is_none());
+    let tagline =
+        take(true, 1) && (show_info || info.is_none()) && (show_problem || problem.is_none());
+    let logo = tagline && logo::WIDTH <= main.width && take(true, logo::HEIGHT);
+    // Blank lines set the logo, the header rows and the form or footer apart.
+    let logo_gap = take(logo, 1);
+    let head_gap = take(tagline || show_info || show_problem, 1);
+    let gap = take(!form.is_empty() || !footer.is_empty(), 1);
+
+    let logo_rows = if logo {
+        logo::HEIGHT + u16::from(logo_gap)
+    } else {
+        0
+    };
     let total = body
-        .saturating_add(if tagline { tagline_rows } else { 0 })
-        .saturating_add(if logo { logo_rows } else { 0 });
+        .saturating_add(logo_rows)
+        .saturating_add(u16::from(tagline))
+        .saturating_add(u16::from(show_info))
+        .saturating_add(u16::from(show_problem))
+        .saturating_add(u16::from(head_gap))
+        .saturating_add(u16::from(gap));
 
     let mut y = main.y + main.height.saturating_sub(total) / 2;
     let line = |f: &mut Frame, y: u16, line: Line| {
@@ -1741,23 +1766,28 @@ fn draw_welcome(f: &mut Frame, app: &App, main: Rect) {
         // Centered as one block: the lines differ in length.
         let x = main.x + (main.width - logo::WIDTH) / 2;
         let area = Rect::new(x, y, logo::WIDTH, logo::HEIGHT).intersection(main);
-        f.render_widget(Paragraph::new(logo::lines(app.frame, &theme)), area);
+        let art = logo::lines(app.frame, app.animations, &theme);
+        f.render_widget(Paragraph::new(art), area);
         y += logo_rows;
     }
     if tagline {
         line(f, y, muted(TAGLINE.into()));
-        y += tagline_rows;
+        y += 1;
     }
+    for (text, shown) in [(info, show_info), (problem, show_problem)] {
+        if let Some(text) = text.filter(|_| shown) {
+            line(f, y, text);
+            y += 1;
+        }
+    }
+    y += u16::from(head_gap);
 
     // On a tiny screen the form keeps its rows before the heading.
     if main.height > form_rows {
         line(f, y, head);
         y += 1;
     }
-    // The gap is the first thing to give.
-    if main.bottom().saturating_sub(y) > form_rows.saturating_add(rows(footer.len())) {
-        y += gap;
-    }
+    y += u16::from(gap);
     if !form.is_empty() {
         let x = main.x + (main.width - column) / 2;
         let area = Rect::new(x, y, column, form_rows).intersection(main);
@@ -1766,6 +1796,93 @@ fn draw_welcome(f: &mut Frame, app: &App, main: Rect) {
     for text in footer {
         line(f, y, text);
         y = y.saturating_add(1);
+    }
+}
+
+/// `~/code/octo · ⎇ master · 3 changed · 4 issues (Ctrl-B I)`: the folder a
+/// new agent starts in, and what the daemon has said about it so far.
+fn launch_line(app: &App, width: usize) -> Option<Line<'static>> {
+    let cwd = match &app.launch {
+        Some(launch) => launch.cwd.clone(),
+        None => app.default_folder()?,
+    };
+    let repo = app.launch.as_ref().and_then(|l| l.repo.as_ref());
+    let branch = repo
+        .and_then(|r| r.branch.as_deref())
+        .map(|b| format!(" · ⎇ {b}"))
+        .unwrap_or_default();
+    let changed = match repo.map_or(0, |r| r.changed) {
+        0 => String::new(),
+        n => format!(" · {n} changed"),
+    };
+    let issues = match app.launch.as_ref().and_then(|l| l.github.as_ref()) {
+        Some(&GithubStatus::OpenIssues(n)) if n > 0 => {
+            // The daemon stops counting at 100.
+            let count = if n >= 100 {
+                "100+".to_owned()
+            } else {
+                n.to_string()
+            };
+            let s = if n == 1 { "" } else { "s" };
+            format!(" · {count} issue{s} ({} I)", app.prefix)
+        }
+        _ => String::new(),
+    };
+
+    let folder = tilde(app.home.as_deref(), &cwd);
+    let mut tail = format!("{branch}{changed}{issues}");
+    for shorter in [format!("{branch}{changed}"), branch.clone()] {
+        if self::width(&folder) + self::width(&tail) > width {
+            tail = shorter;
+        }
+    }
+    let room = width.saturating_sub(self::width(&tail));
+    let text = if room >= 2 {
+        format!("{}{tail}", truncate_start(&folder, room))
+    } else {
+        truncate(&format!("{folder}{tail}"), width)
+    };
+    Some(Line::from(text).fg(app.theme().muted))
+}
+
+/// The first thing that would keep an agent, or what the welcome screen
+/// offers, from working.
+fn launch_problem(app: &App) -> Option<Line<'static>> {
+    let launch = app.launch.as_ref()?;
+    let repo = launch.repo.as_ref();
+    // Only the agent about to be started is worth a warning.
+    let missing = app
+        .spawn
+        .as_ref()
+        .and_then(|form| app.profiles.get(form.profile))
+        .filter(|p| repo.is_some_and(|r| r.missing_profiles.contains(p)));
+    let text = if repo.is_some_and(|r| r.git_missing) {
+        "git is not installed".to_owned()
+    } else if let Some(profile) = missing {
+        format!("the command for {profile} is not installed")
+    } else {
+        match launch.github {
+            Some(GithubStatus::NotInstalled) => "gh is not installed".to_owned(),
+            Some(GithubStatus::NotLoggedIn) => "gh is not logged in: run gh auth login".to_owned(),
+            _ => return None,
+        }
+    };
+    Some(Line::from(text).fg(app.theme().warn))
+}
+
+/// `line`, a single span, cut to `width` columns.
+fn fit_line(mut line: Line<'static>, width: usize) -> Line<'static> {
+    for span in &mut line.spans {
+        span.content = truncate(&span.content, width).into();
+    }
+    line
+}
+
+/// `folder` with the home directory written `~`.
+fn tilde(home: Option<&str>, folder: &str) -> String {
+    match home.and_then(|home| folder.strip_prefix(home)) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+        _ => folder.to_owned(),
     }
 }
 
@@ -2877,20 +2994,16 @@ fn spawn_form_lines(
     };
 
     let home = app.home.as_deref();
-    let tilde = |folder: &str| match home.and_then(|home| folder.strip_prefix(home)) {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
-        _ => folder.to_owned(),
-    };
     let folder = match &form.folder {
         Some(folder) if !folder.trim().is_empty() => {
             vec![
-                Span::raw(fit(&tilde(folder))),
+                Span::raw(fit(&tilde(home, folder))),
                 Span::raw(cursor(Field::Folder)),
             ]
         }
         edited => {
             let default = form.default_folder.as_deref().unwrap_or_default();
-            let default = Span::styled(fit(&tilde(default)), muted);
+            let default = Span::styled(fit(&tilde(home, default)), muted);
             // Typing adds to the default, but replaces a cleared one.
             let cursor = Span::raw(cursor(Field::Folder));
             match edited {
@@ -3843,8 +3956,8 @@ mod tests {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::*;
-    use crate::app::PrPreview;
-    use octo_protocol::WebStatus;
+    use crate::app::{Launch, PrPreview};
+    use octo_protocol::{RepoInfo, WebStatus};
 
     #[test]
     fn layout_slims_sidebar_when_narrow() {
@@ -4237,6 +4350,107 @@ mod tests {
             let tentacles = (top + 5..top + 8).contains(&row);
             assert_eq!(a != b, tentacles, "row {row}:\n{rest}\n{waved}");
         }
+    }
+
+    /// [`welcome_app`] in a repository, with everything answered.
+    fn welcome_launch_app(github: GithubStatus) -> App {
+        let mut app = welcome_app();
+        app.home = Some("/home/u".into());
+        app.launch = Some(Launch {
+            cwd: "/home/u/code/octo".into(),
+            repo: Some(RepoInfo {
+                repo: true,
+                branch: Some("master".into()),
+                changed: 3,
+                ..RepoInfo::default()
+            }),
+            github: Some(github),
+        });
+        app
+    }
+
+    #[test]
+    fn welcome_says_where_you_are() {
+        let app = welcome_launch_app(GithubStatus::OpenIssues(4));
+        // The sidebar leaves 50 of 80 columns: too few for the issues.
+        assert!(screen(&app, 80, 24).contains("master · 3 changed"));
+        let text = screen(&app, 100, 24);
+        for part in [
+            EYES,
+            TAGLINE,
+            "~/code/octo · ⎇ master · 3 changed · 4 issues (Ctrl-B I)",
+            "start an agent",
+            "task      ▏",
+            "worktree  [ ] off",
+        ] {
+            assert!(text.contains(part), "missing {part} in\n{text}");
+        }
+    }
+
+    #[test]
+    fn welcome_info_row_narrows_from_the_end() {
+        let app = welcome_launch_app(GithubStatus::OpenIssues(100));
+        let row = |width| launch_line(&app, width).unwrap().to_string();
+        assert!(row(80).ends_with("100+ issues (Ctrl-B I)"));
+        assert_eq!(row(40), "~/code/octo · ⎇ master · 3 changed");
+        assert_eq!(row(30), "~/code/octo · ⎇ master");
+        assert_eq!(row(18), "…e/octo · ⎇ master");
+        for width in 0..20 {
+            assert!(self::width(&row(width)) <= width, "{width}");
+        }
+    }
+
+    #[test]
+    fn welcome_omits_what_is_zero() {
+        let mut app = welcome_launch_app(GithubStatus::OpenIssues(0));
+        app.launch.as_mut().unwrap().repo.as_mut().unwrap().changed = 0;
+        let row = launch_line(&app, 80).unwrap().to_string();
+        assert_eq!(row, "~/code/octo · ⎇ master");
+    }
+
+    #[test]
+    fn welcome_reports_the_first_problem() {
+        let mut app = welcome_launch_app(GithubStatus::NotLoggedIn);
+        let problem = |app: &App| launch_problem(app).map(|l| l.to_string());
+        let gh = "gh is not logged in: run gh auth login";
+        assert!(screen(&app, 80, 24).contains(gh));
+
+        let repo = |app: &mut App, change: fn(&mut RepoInfo)| {
+            change(app.launch.as_mut().unwrap().repo.as_mut().unwrap());
+        };
+        repo(&mut app, |r| r.missing_profiles = vec!["codex".into()]);
+        assert_eq!(problem(&app).as_deref(), Some(gh), "claude is chosen");
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Right);
+        let codex = "the command for codex is not installed";
+        assert_eq!(problem(&app).as_deref(), Some(codex));
+        repo(&mut app, |r| r.git_missing = true);
+        assert_eq!(problem(&app).as_deref(), Some("git is not installed"));
+
+        app.launch.as_mut().unwrap().repo = None;
+        app.launch.as_mut().unwrap().github = Some(GithubStatus::Unavailable);
+        assert_eq!(problem(&app), None);
+    }
+
+    #[test]
+    fn welcome_rows_never_take_from_the_form() {
+        let app = welcome_launch_app(GithubStatus::NotLoggedIn);
+        let mut bare = welcome_app();
+        bare.home = app.home.clone();
+        let fields = |text: &str| {
+            ["start an agent", "task ", "folder", "worktree"].map(|part| text.contains(part))
+        };
+        for h in 1..26 {
+            let with = screen(&app, 80, h);
+            assert_eq!(fields(&with), fields(&screen(&bare, 80, h)), "{h}:\n{with}");
+        }
+        // The problem outlasts the info row, which outlasts the tagline.
+        let text = screen(&app, 80, 12);
+        assert!(text.contains("gh is not logged in"), "{text}");
+        assert!(
+            !text.contains("master") && !text.contains(TAGLINE),
+            "{text}"
+        );
     }
 
     #[test]

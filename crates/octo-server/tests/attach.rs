@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use octo_client::{ClientError, Connection, connect};
 use octo_core::profile;
 use octo_protocol::{
-    Activity, ActivityKind, AgentState, ClientKind, ClientMsg, HookEvent, PROTOCOL_VERSION, PaneId,
-    ServerMsg, Size, SpawnRequest, SubagentOp, TodoItem, TodoOp, TodoProgress, TodoStatus, WaitFor,
-    WorkspaceId,
+    Activity, ActivityKind, AgentState, ClientKind, ClientMsg, GithubStatus, HookEvent,
+    PROTOCOL_VERSION, PaneId, ServerMsg, Size, SpawnRequest, SubagentOp, TodoItem, TodoOp,
+    TodoProgress, TodoStatus, WaitFor, WorkspaceId,
 };
 use octo_server::{Notifier, ServerConfig, WebBind, WebConfig, run};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -817,6 +817,36 @@ async fn issue_requests_answer_on_both_kinds_of_connection() {
         assert!(failed(&reply), "{reply:?}");
         attach.send(&request).await.unwrap();
         recv_until(&mut attach, failed).await;
+    }
+}
+
+/// A repository without a GitHub remote, so that `gh` is never run, and a
+/// folder that isn't there.
+#[tokio::test(flavor = "multi_thread")]
+async fn launch_requests_answer_on_both_kinds_of_connection() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    let folder = repo.path().to_string_lossy().into_owned();
+
+    for (cwd, is_repo) in [(folder, true), ("/no/such/folder".to_owned(), false)] {
+        let ask = ClientMsg::RepoInfo { cwd: cwd.clone() };
+        let answered = |m: &ServerMsg| matches!(m, ServerMsg::RepoInfo { cwd: c, info } if *c == cwd && info.repo == is_repo);
+        let reply = ctl.request(&ask).await.unwrap();
+        assert!(answered(&reply), "{reply:?}");
+        attach.send(&ask).await.unwrap();
+        recv_until(&mut attach, answered).await;
+
+        let ask = ClientMsg::GithubInfo { cwd: cwd.clone() };
+        let expected = ServerMsg::GithubInfo {
+            cwd: cwd.clone(),
+            status: GithubStatus::NoRemote,
+        };
+        assert_eq!(ctl.request(&ask).await.unwrap(), expected);
+        attach.send(&ask).await.unwrap();
+        recv_until(&mut attach, |m| *m == expected).await;
     }
 }
 

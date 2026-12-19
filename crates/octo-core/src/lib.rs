@@ -8,6 +8,7 @@ pub mod claude_settings;
 mod engine;
 mod folder;
 mod issue;
+mod launch;
 pub mod manifest;
 mod overlap;
 mod pane;

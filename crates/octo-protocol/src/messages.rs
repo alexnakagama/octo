@@ -263,6 +263,33 @@ pub struct IssueSummary {
     pub updated: String,
 }
 
+/// What the daemon can tell about a folder without the network.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoInfo {
+    /// Whether the folder is in a git repository.
+    pub repo: bool,
+    /// `None` on a detached HEAD.
+    pub branch: Option<String>,
+    /// Files with uncommitted changes, untracked ones included.
+    pub changed: u32,
+    pub git_missing: bool,
+    /// Names of the agent profiles whose command isn't installed.
+    pub missing_profiles: Vec<String>,
+}
+
+/// What GitHub says about a repository. Failures are values, not errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GithubStatus {
+    /// Not a repository with a `github.com` remote.
+    NoRemote,
+    /// The `gh` command is missing.
+    NotInstalled,
+    NotLoggedIn,
+    /// `gh` failed for another reason.
+    Unavailable,
+    OpenIssues(u32),
+}
+
 /// Identifies a workspace (a named group of panes) for the lifetime of a daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct WorkspaceId(pub u32);
@@ -683,6 +710,17 @@ pub enum ClientMsg {
     ListIssues {
         cwd: Option<String>,
     },
+    /// Ask what is known locally about `cwd`; the reply is
+    /// [`ServerMsg::RepoInfo`].
+    RepoInfo {
+        cwd: String,
+    },
+    /// Ask GitHub about the repository containing `cwd`; the reply is
+    /// [`ServerMsg::GithubInfo`]. Apart from [`ClientMsg::RepoInfo`] so a slow
+    /// network doesn't hold back the local answer.
+    GithubInfo {
+        cwd: String,
+    },
 }
 
 /// Whether the daemon is serving the phone view, and where.
@@ -853,6 +891,16 @@ pub enum ServerMsg {
     /// Reply to [`ClientMsg::ListIssues`].
     Issues {
         issues: Vec<IssueSummary>,
+    },
+    /// Reply to [`ClientMsg::RepoInfo`], echoing its `cwd`.
+    RepoInfo {
+        cwd: String,
+        info: RepoInfo,
+    },
+    /// Reply to [`ClientMsg::GithubInfo`], echoing its `cwd`.
+    GithubInfo {
+        cwd: String,
+        status: GithubStatus,
     },
 }
 

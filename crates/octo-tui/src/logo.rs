@@ -1,4 +1,5 @@
-//! The welcome screen's octopus: a color gradient and slowly waving tentacles.
+//! The welcome screen's octopus: a color gradient, slowly waving tentacles and
+//! an occasional blink.
 
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -12,6 +13,15 @@ const HEAD: [&str; 5] = [
     r"      |     u     |",
     r"      '.         .'",
 ];
+
+/// The row of the head with the eyes, and how it looks during a blink.
+const EYES: usize = 2;
+const SHUT: &str = r"      /  -     -  \";
+/// A blink starts every this many frames and lasts [`BLINK_FRAMES`]; the
+/// first comes after a full pass of the wave.
+const BLINK_EVERY: usize = 40;
+const BLINK_AT: usize = 30;
+const BLINK_FRAMES: usize = 2;
 
 /// The tentacle rows of each pose. The first is at rest.
 const TENTACLES: [[&str; 3]; 3] = [
@@ -42,10 +52,17 @@ const FRAMES_PER_POSE: usize = 4;
 pub const WIDTH: u16 = 23;
 pub const HEIGHT: u16 = 9;
 
-/// The logo as it looks at animation frame `frame`.
-pub fn lines(frame: usize, theme: &Theme) -> Vec<Line<'static>> {
+/// The logo as it looks at animation frame `frame`, or at rest unless
+/// `animate`.
+pub fn lines(frame: usize, animate: bool, theme: &Theme) -> Vec<Line<'static>> {
+    let frame = if animate { frame } else { 0 };
     let pose = WAVE[frame / FRAMES_PER_POSE % WAVE.len()];
-    let rows = HEAD.iter().chain(&TENTACLES[pose]).chain([&NAME]);
+    let blink = (BLINK_AT..BLINK_AT + BLINK_FRAMES).contains(&(frame % BLINK_EVERY));
+    let mut head = HEAD;
+    if blink {
+        head[EYES] = SHUT;
+    }
+    let rows = head.iter().chain(&TENTACLES[pose]).chain([&NAME]);
     // The gradient runs diagonally: a row counts for two columns.
     let span = f32::from(WIDTH - 1 + 2 * (HEIGHT - 1));
     (0..HEIGHT)
@@ -74,7 +91,7 @@ mod tests {
     use super::*;
 
     fn text(frame: usize) -> Vec<String> {
-        lines(frame, &Theme::default())
+        lines(frame, true, &Theme::default())
             .iter()
             .map(ToString::to_string)
             .collect()
@@ -82,7 +99,12 @@ mod tests {
 
     #[test]
     fn every_pose_fits() {
-        for row in HEAD.iter().chain(TENTACLES.iter().flatten()).chain([&NAME]) {
+        for row in HEAD
+            .iter()
+            .chain([&SHUT])
+            .chain(TENTACLES.iter().flatten())
+            .chain([&NAME])
+        {
             assert!(row.is_ascii(), "{row}");
             assert!(row.len() <= usize::from(WIDTH), "{row}");
         }
@@ -109,9 +131,24 @@ mod tests {
     }
 
     #[test]
+    fn the_eyes_blink_now_and_then() {
+        let shut = |frame| text(frame)[EYES].contains('-');
+        let blinks: Vec<usize> = (0..80).filter(|&f| shut(f)).collect();
+        assert_eq!(blinks, [30, 31, 70, 71]);
+    }
+
+    #[test]
+    fn without_animation_the_logo_stays_at_rest() {
+        let theme = Theme::default();
+        for frame in [4, 12, 30] {
+            assert_eq!(lines(frame, false, &theme), lines(0, false, &theme));
+        }
+    }
+
+    #[test]
     fn the_gradient_runs_diagonally_and_the_name_is_bold() {
         let theme = Theme::default();
-        let art = lines(0, &theme);
+        let art = lines(0, true, &theme);
         let first = &art[0].spans[0];
         let last = art[8].spans.last().unwrap();
         assert_eq!(first.style.fg, Some(theme.logo_color(0.0)));

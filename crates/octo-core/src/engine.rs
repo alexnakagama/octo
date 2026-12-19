@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use octo_protocol::{
-    Activity, ActivityKind, AgentState, BaseStatus, ENV_PANE_ID, ENV_SOCKET, HookEvent,
-    IssueSummary, PaneId, PaneInfo, PaneSize, PrFeedback, PrState, PullRequest, Size, SpawnRequest,
-    Subagent, SubagentOp, TodoItem, TodoOp, WorkspaceId, WorkspaceInfo,
+    Activity, ActivityKind, AgentState, BaseStatus, ENV_PANE_ID, ENV_SOCKET, GithubStatus,
+    HookEvent, IssueSummary, PaneId, PaneInfo, PaneSize, PrFeedback, PrState, PullRequest,
+    RepoInfo, Size, SpawnRequest, Subagent, SubagentOp, TodoItem, TodoOp, WorkspaceId,
+    WorkspaceInfo,
 };
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::broadcast;
@@ -16,6 +17,7 @@ use crate::agent::{AgentTracker, Heuristics};
 use crate::claude_settings;
 use crate::folder;
 use crate::issue;
+use crate::launch;
 use crate::manifest::{SavedPane, SavedWorkspace, SavedWorktree};
 use crate::overlap::{self, Work};
 use crate::pane::{Pane, PaneParts, PaneState, progress};
@@ -463,6 +465,24 @@ impl Engine {
     pub fn list_issues(&self, cwd: Option<&str>) -> Result<Vec<IssueSummary>, CoreError> {
         let dir = existing_dir(cwd)?;
         issue::list(&self.inner.config.gh, &dir).map_err(worktree_error)
+    }
+
+    /// What can be told about `cwd` without the network; nothing for a folder
+    /// that isn't there. Runs git, so it can take a while.
+    pub fn repo_info(&self, cwd: &str) -> RepoInfo {
+        match existing_dir(Some(cwd)) {
+            Ok(dir) => launch::repo_info(&dir, &self.inner.config.profiles),
+            Err(_) => RepoInfo::default(),
+        }
+    }
+
+    /// What GitHub says about the repository at `cwd`. Runs `gh`, so it can
+    /// take a while.
+    pub fn github_status(&self, cwd: &str) -> GithubStatus {
+        match existing_dir(Some(cwd)) {
+            Ok(dir) => launch::github_status(&self.inner.config.gh, &dir),
+            Err(_) => GithubStatus::NoRemote,
+        }
     }
 
     /// Fills `req` in from its issue: a worktree, the issue's name unless one

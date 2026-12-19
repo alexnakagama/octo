@@ -1,6 +1,7 @@
 # ADR 0035: Status line and living logo
 
-Status: Accepted
+Status: Accepted, amended by [ADR 0082](0082-welcome-launchpad.md) (the logo blinks, and
+`animations = false` stills it)
 Date: 2026-12-12
 
 Amends [ADR 0023](0023-welcome-and-dialogs.md) (the logo is no longer static).

@@ -1,7 +1,9 @@
 # ADR 0023: Welcome screen and dialogs
 
-Status: Accepted, amended by [ADR 0034](0034-new-agent-dialog.md) (the agent list is now a form) and
-[ADR 0035](0035-status-line-and-logo.md) (the logo has a gradient and moves)
+Status: Accepted, amended by [ADR 0034](0034-new-agent-dialog.md) (the agent list is now a form),
+[ADR 0035](0035-status-line-and-logo.md) (the logo has a gradient and moves) and
+[ADR 0082](0082-welcome-launchpad.md) (info and problem rows; blank lines go first when rows
+run out)
 Date: 2026-12-11
 
 Builds on the color roles of [ADR 0019](0019-themes.md). Changes the empty screen,

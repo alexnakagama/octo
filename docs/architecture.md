@@ -46,7 +46,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0065](decisions/0065-phone-checkbox-menus.md) (menus of checkboxes on the phone),
 [0066](decisions/0066-phone-close-agent.md) (close an agent from the phone),
 [0080](decisions/0080-phone-agent-controls.md) (phone agent controls),
-[0081](decisions/0081-phone-context-gauge.md) (phone context gauge and `/compact` chip).
+[0081](decisions/0081-phone-context-gauge.md) (phone context gauge and `/compact` chip),
+[0082](decisions/0082-welcome-launchpad.md) (welcome launchpad).
 
 ## Processes
 
@@ -84,7 +85,7 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 | Crate           | Owns                                                        | Entry points |
 |-----------------|-------------------------------------------------------------|--------------|
 | `octo-protocol` | `ClientMsg`/`ServerMsg`, framing, `PROTOCOL_VERSION`, paths | `src/messages.rs`, `src/frame.rs` |
-| `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state, git worktrees (diff, merge, update, discard, pull requests), the saved-panes file, workspaces | `src/engine.rs`, `src/pane.rs`, `src/worktree.rs`, `src/pr.rs`, `src/manifest.rs` |
+| `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state, git worktrees (diff, merge, update, discard, pull requests), what the welcome screen says about a folder, the saved-panes file, workspaces | `src/engine.rs`, `src/pane.rs`, `src/worktree.rs`, `src/pr.rs`, `src/launch.rs`, `src/manifest.rs` |
 | `octo-server`   | Socket listener, one task per connection, resync, periodic tasks, phone view | `src/lib.rs` (`run`), `src/connection.rs`, `src/web.rs` |
 | `octo-client`   | Connect + handshake, autostart, typed send/recv             | `src/lib.rs` |
 | `octo-tui`      | `App` state (pure), layout/drawing, diff view, key encoding, mirrors | `src/app.rs`, `src/view.rs`, `src/diff.rs`, `src/lib.rs` (`run`) |
@@ -149,6 +150,12 @@ each running shell and sends `PaneUpdated` when `PaneInfo.cwd` changes. A worksp
 created without a name is renamed after the git repository found there, which sends
 `WorkspaceUpdated` ([ADR 0038](decisions/0038-workspace-folder.md)).
 
+**Welcome screen.** While the current workspace is empty, the client sends `RepoInfo`
+(branch, changed files, missing commands) and `GithubInfo` (open issues, or why `gh`
+can't say) for the folder a new agent would start in. The daemon answers each off the
+connection and reports failures as values, never as `Error`
+([ADR 0082](decisions/0082-welcome-launchpad.md)).
+
 **Save and restore.** Before accepting connections, the daemon starts every saved
 pane again, reattaching its worktree and, for Claude, resuming the conversation
 whose id `octo hook` reported. Octo worktrees that no saved pane owns get a shell
@@ -205,7 +212,8 @@ running until the state matches or the pane goes away
   thread each time. While the phone view is on, one task accepts its connections, with up
   to 16 short-lived tasks serving them. A resumed pane also gets a thread that watches it for 2 s, to start
   it fresh if resuming fails. Each `OpenPr`, `PrFeedback` and `CleanUpPr` gets a thread
-  of its own. Shutdown doesn't wait for these `gh` threads.
+  of its own, as do `ListIssues`, a `Spawn` from an issue, `RepoInfo` and `GithubInfo`.
+  Shutdown doesn't wait for these `git` and `gh` threads.
 - Client: one input thread (crossterm `read`), one server-reader task, and the main
   `select!` loop.
 

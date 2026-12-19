@@ -265,7 +265,9 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
         ClientMsg::OpenPr { .. }
         | ClientMsg::PrFeedback { .. }
         | ClientMsg::CleanUpPr { .. }
-        | ClientMsg::ListIssues { .. } => Err(OFF_CONNECTION.to_owned()),
+        | ClientMsg::ListIssues { .. }
+        | ClientMsg::RepoInfo { .. }
+        | ClientMsg::GithubInfo { .. } => Err(OFF_CONNECTION.to_owned()),
         ClientMsg::Update { pane } => {
             return match engine.update(pane) {
                 Err(CoreError::Conflict { files }) => ServerMsg::UpdateConflict { pane, files },
@@ -361,14 +363,17 @@ fn waits_on_network(msg: &ClientMsg) -> bool {
         ClientMsg::OpenPr { .. }
         | ClientMsg::PrFeedback { .. }
         | ClientMsg::CleanUpPr { .. }
-        | ClientMsg::ListIssues { .. } => true,
+        | ClientMsg::ListIssues { .. }
+        // git can be slow too, in a large repository.
+        | ClientMsg::RepoInfo { .. }
+        | ClientMsg::GithubInfo { .. } => true,
         ClientMsg::Spawn(req) => req.issue.is_some(),
         _ => false,
     }
 }
 
-/// Answers a request on a thread of its own: it waits on the network, which
-/// must stall neither the client nor a tokio worker. Unlike `spawn_blocking`,
+/// Answers a request on a thread of its own: it waits on the network or on
+/// git, which must stall neither the client nor a tokio worker. Unlike `spawn_blocking`,
 /// the thread does not hold up daemon shutdown.
 fn off_connection(
     engine: &Engine,
@@ -398,6 +403,14 @@ fn ask_github(engine: &Engine, msg: ClientMsg) -> ServerMsg {
                 message: e.to_string(),
             },
         },
+        ClientMsg::RepoInfo { cwd } => {
+            let info = engine.repo_info(&cwd);
+            ServerMsg::RepoInfo { cwd, info }
+        }
+        ClientMsg::GithubInfo { cwd } => {
+            let status = engine.github_status(&cwd);
+            ServerMsg::GithubInfo { cwd, status }
+        }
         ClientMsg::Spawn(req) => match engine.spawn(req) {
             Ok(pane) => ServerMsg::Spawned { pane },
             Err(e) => ServerMsg::Error {

@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use crate::away::{self, AwayRow};
 use octo_client::Welcome;
 use octo_protocol::{
-    Activity, ActivityKind, AgentState, AwayDigest, BaseStatus, ClientMsg, PaneId, PaneInfo,
-    PaneSize, PrChecks, PrFeedback, PrState, PrTrouble, ServerMsg, Size, SpawnRequest, WebStatus,
-    WorkspaceId, WorkspaceInfo,
+    Activity, ActivityKind, AgentState, AwayDigest, BaseStatus, ClientMsg, GithubStatus, PaneId,
+    PaneInfo, PaneSize, PrChecks, PrFeedback, PrState, PrTrouble, RepoInfo, ServerMsg, Size,
+    SpawnRequest, WebStatus, WorkspaceId, WorkspaceInfo,
 };
 use octo_protocol::{paths, version};
 use ratatui::crossterm::event::{
@@ -711,7 +711,19 @@ pub struct StateCounts {
     pub exited: usize,
 }
 
+/// What the daemon said about the folder the welcome screen describes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launch {
+    pub cwd: String,
+    /// `None` until the daemon answers.
+    pub repo: Option<RepoInfo>,
+    /// Comes later than `repo`: it asks GitHub.
+    pub github: Option<GithubStatus>,
+}
+
 pub struct App {
+    /// Only while the workspace is empty.
+    pub launch: Option<Launch>,
     /// What happened while no client was attached, kept for the session.
     pub away: Option<AwayDigest>,
     /// Every pane of the session, in every workspace.
@@ -832,6 +844,7 @@ impl App {
             .map(|p| p.info.id);
         let empty = panes.is_empty() && !welcome.profiles.is_empty();
         let mut app = App {
+            launch: None,
             away: welcome.away,
             focused: first,
             splits: first.map(Splits::new),
@@ -1136,6 +1149,31 @@ impl App {
         }
         self.toasts.expire(Instant::now(), FLASH_FOR);
         self.submit_review();
+        self.request_launch();
+    }
+
+    /// Asks about the welcome screen's folder, once for as long as it stays.
+    fn request_launch(&mut self) {
+        if !self.workspace_empty() {
+            self.launch = None;
+            return;
+        }
+        let Some(cwd) = self.default_folder() else {
+            self.launch = None;
+            return;
+        };
+        if self.launch.as_ref().is_some_and(|l| l.cwd == cwd) {
+            return;
+        }
+        self.queued.extend([
+            Action::Send(ClientMsg::RepoInfo { cwd: cwd.clone() }),
+            Action::Send(ClientMsg::GithubInfo { cwd: cwd.clone() }),
+        ]);
+        self.launch = Some(Launch {
+            cwd,
+            repo: None,
+            github: None,
+        });
     }
 
     /// Sends the Enters that pasted text is waiting for, once they are due.
@@ -1501,6 +1539,16 @@ impl App {
                 }
             }
             ServerMsg::PrFeedback { pane, feedback } => self.open_pr_preview(pane, &feedback),
+            ServerMsg::RepoInfo { cwd, info } => {
+                if let Some(launch) = self.launch.as_mut().filter(|l| l.cwd == cwd) {
+                    launch.repo = Some(info);
+                }
+            }
+            ServerMsg::GithubInfo { cwd, status } => {
+                if let Some(launch) = self.launch.as_mut().filter(|l| l.cwd == cwd) {
+                    launch.github = Some(status);
+                }
+            }
             ServerMsg::WorkspaceCreated { workspace } => {
                 if !std::mem::take(&mut self.awaiting_workspace) {
                     return;
@@ -3731,6 +3779,8 @@ impl App {
         if self.profiles.is_empty() {
             self.set_flash("the server offers no agent profiles");
         } else {
+            // Opening the form asks again: the folder may have changed since.
+            self.launch = None;
             self.spawn = Some(SpawnForm::new(
                 profile,
                 self.spawn_worktree,
@@ -3744,7 +3794,7 @@ impl App {
     /// Where a new agent starts unless the form says otherwise: the focused
     /// pane's folder, else the workspace's, else the one octo was launched
     /// from.
-    fn default_folder(&self) -> Option<String> {
+    pub(crate) fn default_folder(&self) -> Option<String> {
         let pane = self
             .focused_entry()
             .filter(|p| p.info.workspace == self.current)
@@ -4074,10 +4124,27 @@ impl App {
 
     fn on_key_spawn(&mut self, key: KeyEvent) -> Vec<Action> {
         let len = self.profiles.len().max(1);
+        let welcome = self.workspace_empty();
         let Some(form) = self.spawn.as_mut() else {
             self.mode = Mode::Normal;
             return Vec::new();
         };
+        if std::mem::take(&mut form.prefixed) {
+            if key.code != KeyCode::Char('I') {
+                return Vec::new();
+            }
+            if !form.task.trim().is_empty() {
+                self.set_flash("clear the task to pick issues");
+                return Vec::new();
+            }
+            self.spawn = None;
+            return self.open_issues();
+        }
+        // The welcome screen offers its issues while the form covers it.
+        if welcome && form.issues.is_empty() && self.prefix.matches(&key) {
+            form.prefixed = true;
+            return Vec::new();
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -4262,6 +4329,114 @@ mod tests {
     fn open_navigator(a: &mut App) {
         a.on_key(a.prefix.key());
         a.on_key(press(KeyCode::Char('g')));
+    }
+
+    #[test]
+    fn launch_is_asked_once_per_folder() {
+        let mut a = app(Vec::new());
+        let asks = |cwd: &str| {
+            vec![
+                Action::Send(ClientMsg::RepoInfo { cwd: cwd.into() }),
+                Action::Send(ClientMsg::GithubInfo { cwd: cwd.into() }),
+            ]
+        };
+        a.tick();
+        assert_eq!(a.take_actions(), asks("/repo"));
+        a.tick();
+        assert!(a.take_actions().is_empty());
+
+        a.on_server(ServerMsg::WorkspaceUpdated(WorkspaceInfo {
+            cwd: Some("/other".into()),
+            ..ws(1, "main")
+        }));
+        a.tick();
+        assert_eq!(a.take_actions(), asks("/other"));
+
+        a.open_spawn(0, None);
+        assert_eq!(a.launch, None);
+        a.tick();
+        assert_eq!(a.take_actions(), asks("/other"));
+    }
+
+    #[test]
+    fn launch_keeps_only_replies_for_its_folder() {
+        let mut a = app(Vec::new());
+        a.tick();
+        let repo = |cwd: &str| ServerMsg::RepoInfo {
+            cwd: cwd.into(),
+            info: RepoInfo::default(),
+        };
+        let github = |cwd: &str| ServerMsg::GithubInfo {
+            cwd: cwd.into(),
+            status: GithubStatus::OpenIssues(4),
+        };
+        a.on_server(repo("/old"));
+        a.on_server(github("/old"));
+        let launch = a.launch.as_ref().unwrap();
+        assert_eq!((&launch.repo, &launch.github), (&None, &None));
+
+        a.on_server(repo("/repo"));
+        a.on_server(github("/repo"));
+        let launch = a.launch.as_ref().unwrap();
+        assert_eq!(launch.repo, Some(RepoInfo::default()));
+        assert_eq!(launch.github, Some(GithubStatus::OpenIssues(4)));
+    }
+
+    #[test]
+    fn launch_clears_when_a_pane_appears() {
+        let mut a = app(Vec::new());
+        a.tick();
+        a.take_actions();
+        a.on_server(ServerMsg::PaneAdded(info(1, AgentState::Idle)));
+        a.tick();
+        assert_eq!(a.launch, None);
+        assert!(!a.take_actions().iter().any(|x| matches!(
+            x,
+            Action::Send(ClientMsg::RepoInfo { .. } | ClientMsg::GithubInfo { .. })
+        )));
+    }
+
+    #[test]
+    fn prefix_i_picks_issues_from_the_welcome_form() {
+        let mut a = app(Vec::new());
+        a.on_key(prefix());
+        let actions = a.on_key(press(KeyCode::Char('I')));
+        assert_eq!(a.mode, Mode::Issues);
+        assert_eq!(a.spawn, None);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Send(ClientMsg::ListIssues { .. })]
+        ));
+    }
+
+    #[test]
+    fn prefix_i_keeps_a_typed_task() {
+        let mut a = app(Vec::new());
+        a.on_key(press(KeyCode::Char('x')));
+        a.on_key(prefix());
+        assert!(a.on_key(press(KeyCode::Char('I'))).is_empty());
+        assert_eq!(a.mode, Mode::Spawn);
+        assert_eq!(a.spawn.as_ref().unwrap().task, "x");
+        assert_eq!(a.flash(), Some("clear the task to pick issues"));
+    }
+
+    #[test]
+    fn prefix_i_needs_the_prefix_right_before_it() {
+        let mut a = app(Vec::new());
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Esc));
+        assert_eq!(a.mode, Mode::Spawn, "swallowed");
+        a.on_key(press(KeyCode::Char('I')));
+        assert_eq!(a.spawn.as_ref().unwrap().task, "I");
+    }
+
+    #[test]
+    fn prefix_i_is_ignored_by_a_form_over_panes() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.open_spawn(0, None);
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('I')));
+        assert_eq!(a.spawn.as_ref().unwrap().task, "I");
     }
 
     #[test]

@@ -65,6 +65,8 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 **Working in parallel**
 
 - Detach and reattach; agents keep running.
+- An empty workspace shows the folder, branch, changed files and open issues (as
+  width allows), and warns when `git`, `gh` or the chosen agent isn't ready.
 - A git **worktree and branch per agent**, on request.
 - Start agents **from GitHub issues**, one per issue, each in its own worktree.
 - A warning when two agents' worktrees change the same files.
@@ -272,7 +274,7 @@ away_digest_min = 5           # minutes away before the "While you were away"
                               # list opens on reattaching; 0 never opens it
 mouse = true
 nerd_font = false             # powerline status line; needs a Nerd Font
-animations = true             # glow when an agent changes state
+animations = true             # state-change glow; the logo's wave and blink
 update_check = true           # look for a newer release once an hour
 icons = "unicode"             # agent icons next to names, or "off"
 agent_hooks = true            # inject Claude Code hooks
