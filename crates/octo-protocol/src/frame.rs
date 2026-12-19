@@ -59,7 +59,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ClientMsg, PaneId, PaneSize, RepoInfo, ServerMsg, Size};
+    use crate::{CatchUp, ClientMsg, PaneId, PaneSize, RepoInfo, ServerMsg, Size};
 
     #[tokio::test]
     async fn round_trips_messages() {
@@ -113,6 +113,25 @@ mod tests {
                 changed: 3,
                 git_missing: false,
                 missing_profiles: vec!["codex".into()],
+            },
+        };
+        write_msg(&mut a, &reply).await.unwrap();
+        let got: ServerMsg = read_msg(&mut b).await.unwrap().unwrap();
+        assert_eq!(got, reply);
+
+        let (mut a, mut b) = tokio::io::duplex(1024);
+        let ask = ClientMsg::CatchUp { pane: PaneId(2) };
+        write_msg(&mut a, &ask).await.unwrap();
+        let got: ClientMsg = read_msg(&mut b).await.unwrap().unwrap();
+        assert_eq!(got, ask);
+        let reply = ServerMsg::CatchUp {
+            pane: PaneId(2),
+            catch_up: CatchUp {
+                prompt: Some("fix it".into()),
+                message: None,
+                commands: 3,
+                files: vec!["a.rs".into()],
+                total_files: 1,
             },
         };
         write_msg(&mut a, &reply).await.unwrap();

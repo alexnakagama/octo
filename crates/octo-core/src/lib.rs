@@ -4,6 +4,7 @@
 //! [`Engine::subscribe`].
 
 pub mod agent;
+mod catch_up;
 pub mod claude_settings;
 mod engine;
 mod folder;

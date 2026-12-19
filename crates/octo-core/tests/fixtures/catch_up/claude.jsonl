@@ -1,0 +1,19 @@
+{"type":"user","origin":{"kind":"human"},"message":{"role":"user","content":"an older prompt"}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}},{"type":"tool_use","name":"Write","input":{"file_path":"/repo/old.rs"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"add a retry to the fetcher"}]}}
+{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hmm"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Looking at it."}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"/repo/src/a.rs"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"ok"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}},{"type":"tool_use","name":"NotebookEdit","input":{"notebook_path":"/repo/n.ipynb"}},{"type":"tool_use","name":"Read","input":{"file_path":"/repo/read.rs"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"MultiEdit","input":{"file_path":"/repo/src/a.rs"}}]}}
+{"type":"user","isMeta":true,"message":{"role":"user","content":"meta text"}}
+{"type":"user","isSidechain":true,"message":{"role":"user","content":"sub-agent prompt"}}
+{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"summary"}}
+{"type":"user","origin":{"kind":"task-notification"},"message":{"role":"user","content":"a task finished"}}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}
+{"type":"user","message":{"role":"user","content":"<local-command-stdout></local-command-stdout>"}}
+{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"sub-agent reply"},{"type":"tool_use","name":"Bash","input":{}}]}}
+not json
+{"type":"file-history-snapshot"}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Added the retry."}]}}

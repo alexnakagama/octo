@@ -267,7 +267,8 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
         | ClientMsg::CleanUpPr { .. }
         | ClientMsg::ListIssues { .. }
         | ClientMsg::RepoInfo { .. }
-        | ClientMsg::GithubInfo { .. } => Err(OFF_CONNECTION.to_owned()),
+        | ClientMsg::GithubInfo { .. }
+        | ClientMsg::CatchUp { .. } => Err(OFF_CONNECTION.to_owned()),
         ClientMsg::Update { pane } => {
             return match engine.update(pane) {
                 Err(CoreError::Conflict { files }) => ServerMsg::UpdateConflict { pane, files },
@@ -366,14 +367,16 @@ fn waits_on_network(msg: &ClientMsg) -> bool {
         | ClientMsg::ListIssues { .. }
         // git can be slow too, in a large repository.
         | ClientMsg::RepoInfo { .. }
-        | ClientMsg::GithubInfo { .. } => true,
+        | ClientMsg::GithubInfo { .. }
+        // A transcript can take a while to read and parse.
+        | ClientMsg::CatchUp { .. } => true,
         ClientMsg::Spawn(req) => req.issue.is_some(),
         _ => false,
     }
 }
 
-/// Answers a request on a thread of its own: it waits on the network or on
-/// git, which must stall neither the client nor a tokio worker. Unlike `spawn_blocking`,
+/// Answers a request on a thread of its own: it waits on the network, on git
+/// or on a large file, which must stall neither the client nor a tokio worker. Unlike `spawn_blocking`,
 /// the thread does not hold up daemon shutdown.
 fn off_connection(
     engine: &Engine,
@@ -411,6 +414,12 @@ fn ask_github(engine: &Engine, msg: ClientMsg) -> ServerMsg {
             let status = engine.github_status(&cwd);
             ServerMsg::GithubInfo { cwd, status }
         }
+        ClientMsg::CatchUp { pane } => match engine.catch_up(pane) {
+            Ok(catch_up) => ServerMsg::CatchUp { pane, catch_up },
+            Err(e) => ServerMsg::Error {
+                message: e.to_string(),
+            },
+        },
         ClientMsg::Spawn(req) => match engine.spawn(req) {
             Ok(pane) => ServerMsg::Spawned { pane },
             Err(e) => ServerMsg::Error {

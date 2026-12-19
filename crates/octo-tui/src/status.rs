@@ -96,6 +96,7 @@ fn mode_badge(app: &App) -> (String, Style) {
         Mode::ThemePick { .. } => ("THEME", typing),
         Mode::Issues => ("ISSUES", typing),
         Mode::PrPreview => ("PR FOLLOW-UP", typing),
+        Mode::CatchUp => ("CATCH UP", typing),
         Mode::Palette { .. } => ("COMMANDS", typing),
         Mode::PhoneView => ("PHONE VIEW", typing),
         Mode::PhoneDevices { .. } => ("DEVICES", typing),
@@ -433,6 +434,7 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
             theme,
             &[("↑/↓", "scroll"), ("enter", "send"), ("esc", "cancel")],
         ),
+        Mode::CatchUp => hints(theme, &[("↑/↓", "scroll"), ("esc", "close")]),
         Mode::Scroll => match &app.search {
             Some(search) if search.typing => search_input(app, search, room),
             Some(_) => hints(theme, &[("n/N", "match"), ("esc", "clear"), ("q", "exit")]),
@@ -876,6 +878,7 @@ mod tests {
             (Mode::Diff, " DIFF "),
             (Mode::Overview { selected: 0 }, " OVERVIEW "),
             (Mode::PrPreview, " PR FOLLOW-UP "),
+            (Mode::CatchUp, " CATCH UP "),
             (Mode::Help { scroll: 0 }, " HELP "),
             (Mode::ThemePick { selected: 0 }, " THEME "),
             (Mode::Confirm(Pending::Quit), " CONFIRM "),

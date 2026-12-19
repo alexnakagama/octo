@@ -61,6 +61,9 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 - Desktop notifications, also while you are detached.
 - A **while you were away** list on reattaching: turns each agent finished, who is
   waiting or exited, files touched and pull request changes.
+- **Catch me up** (prefix `b`) on one agent: what you last asked, what it did since,
+  what it said and what it needs now. Read from its own transcript, with no model call
+  (Claude Code and Codex).
 
 **Working in parallel**
 
@@ -188,6 +191,7 @@ collects it only while no client is attached, and loses it if it restarts.
 | Overview                     | `o` | Switch workspace            | `1`–`9`, `(` `)` |
 | Help (every key)             | `?` |                             |       |
 | New agents from issues       | `I` |                             |       |
+| Catch me up                  | `b` |                             |       |
 
 | Review (worktree agents)     |     | View and session            |       |
 |------------------------------|-----|-----------------------------|-------|
@@ -466,6 +470,8 @@ More in [Architecture](docs/architecture.md) and the
 - A restored pane starts with an empty screen. Only Claude resumes its conversation.
 - Merging is squash-only. Updating uses your local base branch and doesn't fetch.
 - Issues and pull requests are GitHub only, and pull requests don't work from forks.
+- "Catch me up" has nothing to show for a restored or restarted agent until its first
+  hook.
 - Inside tmux only the bell gets through, not desktop notifications.
 
 ## Development

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use octo_protocol::{
-    Activity, ActivityKind, AgentState, BaseStatus, ENV_PANE_ID, ENV_SOCKET, GithubStatus,
+    Activity, ActivityKind, AgentState, BaseStatus, CatchUp, ENV_PANE_ID, ENV_SOCKET, GithubStatus,
     HookEvent, IssueSummary, PaneId, PaneInfo, PaneSize, PrFeedback, PrState, PullRequest,
     RepoInfo, Size, SpawnRequest, Subagent, SubagentOp, TodoItem, TodoOp, WorkspaceId,
     WorkspaceInfo,
@@ -14,6 +14,7 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::broadcast;
 
 use crate::agent::{AgentTracker, Heuristics};
+use crate::catch_up;
 use crate::claude_settings;
 use crate::folder;
 use crate::issue;
@@ -207,6 +208,8 @@ pub enum CoreError {
     EmptyName,
     #[error("cannot start from an issue: {0}")]
     Issue(&'static str),
+    #[error("no conversation to catch up on yet")]
+    NoConversation,
     #[error("cannot queue a prompt: {0}")]
     Queue(&'static str),
     /// The answer was meant for a prompt that is gone.
@@ -910,6 +913,7 @@ impl Engine {
             agent_session: restoring.and_then(|saved| saved.agent_session.clone()),
             changed_files: Arc::default(),
             todos: Vec::new(),
+            transcript: None,
             queue: Default::default(),
             enter_at: None,
             awaiting_turn: false,
@@ -1531,6 +1535,7 @@ impl Engine {
         let new_session = session.is_some() && st.agent_session != session;
         if new_session {
             st.agent_session = session;
+            st.transcript = None;
             // Another conversation has another todo list, sub-agents and usage.
             st.todos.clear();
             st.info.todos = None;
@@ -1568,9 +1573,14 @@ impl Engine {
         // Looked up under the readers' lock, so a pane removed meanwhile
         // doesn't get a reader back.
         let target = self.pane(pane)?;
-        if lock(&target.state).info.state.is_exited() {
-            readers.remove(&pane);
-            return Ok(());
+        {
+            let mut st = lock(&target.state);
+            // Kept for `catch_up`, which also reads after the agent exits.
+            st.transcript = Some(path.to_owned());
+            if st.info.state.is_exited() {
+                readers.remove(&pane);
+                return Ok(());
+            }
         }
         // The read happens without the pane lock (ADR 0002).
         let Some(usage) = readers.entry(pane).or_default().poll(path)? else {
@@ -1585,6 +1595,27 @@ impl Engine {
         drop(st);
         let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
         Ok(())
+    }
+
+    /// What the pane's agent did since its latest prompt, read from the
+    /// transcript its hooks named.
+    pub fn catch_up(&self, pane: PaneId) -> Result<CatchUp, CoreError> {
+        let pane = self.pane(pane)?;
+        let (path, cwd) = {
+            let st = lock(&pane.state);
+            (st.transcript.clone(), st.info.cwd.clone())
+        };
+        // Reads the filesystem, so not under the lock.
+        let mut catch_up = catch_up::read(&path.ok_or(CoreError::NoConversation)?)?;
+        let worktree = pane.worktree.as_ref().map(|wt| wt.path.as_path());
+        let roots: Vec<&Path> = worktree
+            .into_iter()
+            .chain(cwd.as_deref().map(Path::new))
+            .collect();
+        for file in &mut catch_up.files {
+            *file = touch::relative(file, &roots);
+        }
+        Ok(catch_up)
     }
 
     /// The agent's context window, as Claude Code reported it to
@@ -3469,6 +3500,58 @@ mod tests {
         // The reader is gone too: the same file is read from the start.
         engine.transcript(id, file.path()).unwrap();
         assert!(engine.panes()[0].usage.is_some());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn catch_up_reads_the_transcript_even_after_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = Engine::new(EngineConfig::default());
+        let mut req = sh("read line");
+        req.cwd = Some(tmp.path().to_string_lossy().into_owned());
+        let id = engine.spawn(req).unwrap();
+        assert!(matches!(
+            engine.catch_up(id),
+            Err(CoreError::NoConversation)
+        ));
+
+        let transcript = tmp.path().join("t.jsonl");
+        let edit = serde_json::json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Edit", "input": {"file_path": tmp.path().join("a.rs")}},
+        ]}});
+        std::fs::write(&transcript, format!("{edit}\n")).unwrap();
+        engine.transcript(id, &transcript).unwrap();
+        assert_eq!(engine.catch_up(id).unwrap().files, ["a.rs"]);
+
+        let mut rx = engine.subscribe();
+        engine.write(id, b"\n".to_vec()).unwrap();
+        wait_for(
+            &mut rx,
+            |ev| matches!(ev, EngineEvent::PaneUpdated(info) if info.state.is_exited()),
+        );
+        assert_eq!(engine.catch_up(id).unwrap().files, ["a.rs"]);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn catch_up_forgets_the_transcript_of_an_earlier_conversation() {
+        let engine = Engine::new(EngineConfig::default());
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        let report = |session: &str| {
+            engine
+                .hook(id, HookEvent::Working, Some(session.into()), None)
+                .unwrap();
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        report("abc");
+        engine.transcript(id, file.path()).unwrap();
+        report("abc");
+        assert!(engine.catch_up(id).is_ok());
+        report("def");
+        assert!(matches!(
+            engine.catch_up(id),
+            Err(CoreError::NoConversation)
+        ));
         engine.shutdown();
     }
 

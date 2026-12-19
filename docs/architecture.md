@@ -47,7 +47,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0066](decisions/0066-phone-close-agent.md) (close an agent from the phone),
 [0080](decisions/0080-phone-agent-controls.md) (phone agent controls),
 [0081](decisions/0081-phone-context-gauge.md) (phone context gauge and `/compact` chip),
-[0082](decisions/0082-welcome-launchpad.md) (welcome launchpad).
+[0082](decisions/0082-welcome-launchpad.md) (welcome launchpad),
+[0083](decisions/0083-catch-me-up.md) (catch me up).
 
 ## Processes
 
@@ -156,6 +157,11 @@ can't say) for the folder a new agent would start in. The daemon answers each of
 connection and reports failures as values, never as `Error`
 ([ADR 0082](decisions/0082-welcome-launchpad.md)).
 
+**Catch me up.** `CatchUp` reads the tail of the transcript the pane's hooks named and
+returns the latest prompt and what the agent did since. The daemon answers it off the
+connection; the TUI words it and adds what the agent needs now
+([ADR 0083](decisions/0083-catch-me-up.md)).
+
 **Save and restore.** Before accepting connections, the daemon starts every saved
 pane again, reattaching its worktree and, for Claude, resuming the conversation
 whose id `octo hook` reported. Octo worktrees that no saved pane owns get a shell
@@ -212,8 +218,8 @@ running until the state matches or the pane goes away
   thread each time. While the phone view is on, one task accepts its connections, with up
   to 16 short-lived tasks serving them. A resumed pane also gets a thread that watches it for 2 s, to start
   it fresh if resuming fails. Each `OpenPr`, `PrFeedback` and `CleanUpPr` gets a thread
-  of its own, as do `ListIssues`, a `Spawn` from an issue, `RepoInfo` and `GithubInfo`.
-  Shutdown doesn't wait for these `git` and `gh` threads.
+  of its own, as do `ListIssues`, a `Spawn` from an issue, `RepoInfo`, `GithubInfo` and `CatchUp`.
+  Shutdown doesn't wait for these threads.
 - Client: one input thread (crossterm `read`), one server-reader task, and the main
   `select!` loop.
 
@@ -243,6 +249,8 @@ running until the state matches or the pane goes away
 - PR status is polled once a minute, unknown after a push until the next poll, and not
   saved. Logs come only from GitHub Actions, and cleanup doesn't fetch
   ([ADR 0028](decisions/0028-pr-tracking.md)).
+- "Catch me up" needs a hook to have named the transcript since the pane started, and
+  reads only its last 16 MiB ([ADR 0083](decisions/0083-catch-me-up.md)).
 - The diff view is a snapshot; `R` fetches it again. It has no syntax highlighting,
   side-by-side view or wrapping: long lines are cut
   ([ADR 0040](decisions/0040-diff-design.md)).

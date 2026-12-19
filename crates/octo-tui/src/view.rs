@@ -23,6 +23,7 @@ use crate::app::{
     ReplyKind, SidebarGroup, SidebarOrder, SplitChoice,
 };
 use crate::cards::{self, Grid};
+use crate::catch_up;
 use crate::commands::{Command, Entry, GROUPS, Group};
 use crate::diff;
 use crate::files;
@@ -687,6 +688,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     if app.mode == Mode::PrPreview {
         draw_pr_preview(f, app);
     }
+    if app.mode == Mode::CatchUp {
+        draw_catch_up(f, app);
+    }
     if let Mode::Help { scroll } = app.mode {
         draw_help(f, app, scroll);
     }
@@ -849,6 +853,7 @@ fn fades_background(app: &App, screen: Rect) -> bool {
         | Mode::Away { .. }
         | Mode::Navigator { .. }
         | Mode::PrPreview
+        | Mode::CatchUp
         | Mode::PhoneView
         | Mode::PhoneDevices { .. }
         | Mode::Help { .. }
@@ -2487,6 +2492,38 @@ fn draw_pr_preview(f: &mut Frame, app: &App) {
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn draw_catch_up(f: &mut Frame, app: &App) {
+    let Some(view) = &app.catch_up else {
+        return;
+    };
+    let Some(entry) = app.panes.iter().find(|p| p.info.id == view.pane) else {
+        return;
+    };
+    let area = preview_area(f.area());
+    let (cols, height) = pr_preview_size(f.area());
+    let rows = catch_up::rows(&view.data, &entry.info, cols.into());
+    let first = view.scroll.min(rows.len().saturating_sub(height.into()));
+    let last = rows.len().min(first + usize::from(height));
+    let title = format!(
+        " catch me up: {}  {}-{last}/{} ",
+        display_name(&entry.info),
+        first + 1,
+        rows.len()
+    );
+    let lines: Vec<Line> = rows[first..last]
+        .iter()
+        .map(|row| {
+            let line = Line::from(row.text.as_str());
+            if row.title { line.bold() } else { line }
+        })
+        .collect();
+    let block = overlay_block(&app.theme())
+        .title(title)
+        .padding(Padding::horizontal(1));
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 /// The phone view's QR code, address and state. The code is left out when the
 /// screen is too small for all of it.
 fn draw_phone_view(f: &mut Frame, app: &App) {
@@ -3956,7 +3993,8 @@ mod tests {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::*;
-    use crate::app::{Launch, PrPreview};
+    use crate::app::{CatchUpView, Launch, PrPreview};
+    use octo_protocol::CatchUp;
     use octo_protocol::{RepoInfo, WebStatus};
 
     #[test]
@@ -4947,6 +4985,38 @@ mod tests {
         assert!(text.contains("enter send"), "{text}");
         app.pr_preview.as_mut().unwrap().scroll = usize::MAX;
         assert!(screen(&app, 80, 24).contains("row-40"));
+    }
+
+    #[test]
+    fn catch_up_shows_its_sections_even_on_a_small_screen() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.catch_up = Some(CatchUpView {
+            pane: PaneId(1),
+            data: CatchUp {
+                prompt: Some("fix\x1b[2J it".into()),
+                message: Some((1..=40).map(|n| format!("row-{n:02}\n")).collect()),
+                ..CatchUp::default()
+            },
+            scroll: 0,
+        });
+        app.mode = Mode::CatchUp;
+        let text = screen(&app, 80, 24);
+        assert!(text.contains("catch me up: "), "{text}");
+        assert!(
+            text.contains("You asked") && text.contains("fix[2J it"),
+            "{text}"
+        );
+        assert!(!text.contains("row-40"), "{text}");
+        assert!(text.contains("esc close"), "{text}");
+        app.catch_up.as_mut().unwrap().scroll = usize::MAX;
+        let text = screen(&app, 80, 24);
+        assert!(
+            text.contains("row-40") && text.contains("Needs now"),
+            "{text}"
+        );
+        for (w, h) in [(20, 6), (4, 3), (1, 1)] {
+            screen(&app, w, h);
+        }
     }
 
     #[test]

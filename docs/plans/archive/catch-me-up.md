@@ -1,3 +1,4 @@
+Status: done 2026-12-19
 # Catch me up
 **Goal:** `prefix b` on the focused agent opens a dialog: what you last asked, what it did since, what it needs now.   **ADR:** to write, `docs/decisions/0083-catch-me-up.md` (task 7)
 ## Decisions

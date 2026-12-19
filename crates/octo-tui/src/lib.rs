@@ -5,6 +5,7 @@ mod age;
 mod app;
 mod away;
 mod cards;
+mod catch_up;
 mod clipboard;
 mod commands;
 mod diff;

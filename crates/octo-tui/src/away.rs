@@ -89,7 +89,7 @@ fn work_line(away: &AwayPane) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-fn plural(n: u32, noun: &str) -> String {
+pub(crate) fn plural(n: u32, noun: &str) -> String {
     let s = if n == 1 { "" } else { "s" };
     format!("{n} {noun}{s}")
 }

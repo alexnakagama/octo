@@ -5,11 +5,12 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use crate::away::{self, AwayRow};
+use crate::catch_up;
 use octo_client::Welcome;
 use octo_protocol::{
-    Activity, ActivityKind, AgentState, AwayDigest, BaseStatus, ClientMsg, GithubStatus, PaneId,
-    PaneInfo, PaneSize, PrChecks, PrFeedback, PrState, PrTrouble, RepoInfo, ServerMsg, Size,
-    SpawnRequest, WebStatus, WorkspaceId, WorkspaceInfo,
+    Activity, ActivityKind, AgentState, AwayDigest, BaseStatus, CatchUp, ClientMsg, GithubStatus,
+    PaneId, PaneInfo, PaneSize, PrChecks, PrFeedback, PrState, PrTrouble, RepoInfo, ServerMsg,
+    Size, SpawnRequest, WebStatus, WorkspaceId, WorkspaceInfo,
 };
 use octo_protocol::{paths, version};
 use ratatui::crossterm::event::{
@@ -189,6 +190,8 @@ pub enum Mode {
     /// Reading what would be sent about a pull request, held in
     /// [`App::pr_preview`].
     PrPreview,
+    /// Reading what the focused agent did, held in [`App::catch_up`].
+    CatchUp,
     /// Looking at how to open the phone view, held in [`App::web`].
     PhoneView,
     /// Looking through the paired devices in [`App::web`]; `selected` indexes
@@ -213,6 +216,15 @@ pub struct PrPreview {
     pub pane: PaneId,
     pub number: u64,
     pub text: String,
+    /// Index of the first visible row of the wrapped text.
+    pub scroll: usize,
+}
+
+/// What a pane's agent did since it was last asked something.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatchUpView {
+    pub pane: PaneId,
+    pub data: CatchUp,
     /// Index of the first visible row of the wrapped text.
     pub scroll: usize,
 }
@@ -796,6 +808,7 @@ pub struct App {
     /// Whether the next pairing code lets the phone reply.
     pub pair_reply: bool,
     pub pr_preview: Option<PrPreview>,
+    pub catch_up: Option<CatchUpView>,
     pub toasts: Toasts,
     /// The size each pane was last asked to be.
     sent_sizes: HashMap<PaneId, Size>,
@@ -882,6 +895,7 @@ impl App {
             web: None,
             pair_reply: false,
             pr_preview: None,
+            catch_up: None,
             toasts: Toasts::default(),
             sent_sizes: HashMap::new(),
             sent_default: None,
@@ -1386,7 +1400,7 @@ impl App {
         }
         // A pane that lost the focus, was removed or got covered by the diff
         // is no longer being selected in.
-        let covered = self.diff.is_some() || self.pr_preview.is_some();
+        let covered = self.diff.is_some() || self.pr_preview.is_some() || self.catch_up.is_some();
         let focused = self.focused;
         if self
             .selection
@@ -1539,6 +1553,7 @@ impl App {
                 }
             }
             ServerMsg::PrFeedback { pane, feedback } => self.open_pr_preview(pane, &feedback),
+            ServerMsg::CatchUp { pane, catch_up } => self.open_catch_up(pane, catch_up),
             ServerMsg::RepoInfo { cwd, info } => {
                 if let Some(launch) = self.launch.as_mut().filter(|l| l.cwd == cwd) {
                     launch.repo = Some(info);
@@ -1682,6 +1697,50 @@ impl App {
             KeyCode::PageUp => self.scroll_pr_preview(-page),
             KeyCode::Home | KeyCode::Char('g') => self.scroll_pr_preview(isize::MIN),
             KeyCode::End | KeyCode::Char('G') => self.scroll_pr_preview(isize::MAX),
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// Shows the summary we asked for, unless the user has since moved on.
+    fn open_catch_up(&mut self, pane: PaneId, data: CatchUp) {
+        if self.mode != Mode::Normal || self.focused != Some(pane) {
+            return;
+        }
+        self.catch_up = Some(CatchUpView {
+            pane,
+            data,
+            scroll: 0,
+        });
+        self.mode = Mode::CatchUp;
+    }
+
+    fn scroll_catch_up(&mut self, delta: isize) {
+        let (cols, rows) = self.preview_size;
+        let Some(view) = &self.catch_up else {
+            return;
+        };
+        let Some(entry) = self.panes.iter().find(|p| p.info.id == view.pane) else {
+            return;
+        };
+        let last = catch_up::rows(&view.data, &entry.info, cols.into())
+            .len()
+            .saturating_sub(rows.into());
+        if let Some(view) = &mut self.catch_up {
+            view.scroll = view.scroll.min(last).saturating_add_signed(delta).min(last);
+        }
+    }
+
+    fn on_key_catch_up(&mut self, key: KeyEvent) -> Vec<Action> {
+        let page = isize::try_from(self.preview_size.1.max(1)).unwrap_or(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.leave_review(),
+            KeyCode::Down | KeyCode::Char('j') => self.scroll_catch_up(1),
+            KeyCode::Up | KeyCode::Char('k') => self.scroll_catch_up(-1),
+            KeyCode::PageDown => self.scroll_catch_up(page),
+            KeyCode::PageUp => self.scroll_catch_up(-page),
+            KeyCode::Home | KeyCode::Char('g') => self.scroll_catch_up(isize::MIN),
+            KeyCode::End | KeyCode::Char('G') => self.scroll_catch_up(isize::MAX),
             _ => {}
         }
         Vec::new()
@@ -1832,13 +1891,14 @@ impl App {
         Vec::new()
     }
 
-    /// The pane the diff view, the preview or the confirmation prompt is about.
+    /// The pane the diff view, a dialog or the confirmation prompt is about.
     fn reviewed_pane(&self) -> Option<PaneId> {
         match self.mode {
             Mode::Diff | Mode::Prompt(PromptFor::Comment) => self.diff.as_ref().map(|d| d.pane),
             Mode::Prompt(PromptFor::PullRequest(pane)) => Some(pane),
             Mode::Confirm(pending) => pending.pane(),
             Mode::PrPreview => self.pr_preview.as_ref().map(|p| p.pane),
+            Mode::CatchUp => self.catch_up.as_ref().map(|c| c.pane),
             _ => None,
         }
     }
@@ -1847,6 +1907,7 @@ impl App {
         self.mode = Mode::Normal;
         self.diff = None;
         self.pr_preview = None;
+        self.catch_up = None;
     }
 
     fn upsert(&mut self, info: PaneInfo) {
@@ -2730,6 +2791,7 @@ impl App {
             Mode::Menu { on, selected } => self.on_key_menu(key, on, selected),
             Mode::ThemePick { selected } => self.on_key_theme_pick(key, selected),
             Mode::PrPreview => self.on_key_pr_preview(key),
+            Mode::CatchUp => self.on_key_catch_up(key),
             Mode::PhoneView => self.on_key_phone_view(key),
             Mode::PhoneDevices { selected } => self.on_key_phone_devices(key, selected),
             Mode::Help { scroll } => self.on_key_help(key, scroll),
@@ -3024,6 +3086,15 @@ impl App {
             match ev.kind {
                 MouseEventKind::ScrollUp => self.scroll_pr_preview(-lines),
                 MouseEventKind::ScrollDown => self.scroll_pr_preview(lines),
+                _ => {}
+            }
+            return Vec::new();
+        }
+        if self.mode == Mode::CatchUp {
+            let lines = WHEEL_LINES;
+            match ev.kind {
+                MouseEventKind::ScrollUp => self.scroll_catch_up(-lines),
+                MouseEventKind::ScrollDown => self.scroll_catch_up(lines),
                 _ => {}
             }
             return Vec::new();
@@ -3933,6 +4004,11 @@ impl App {
                 self.mode = Mode::Overview { selected };
             }
             Command::Files => self.mode = Mode::Files { selected: 0 },
+            Command::CatchUp => {
+                if let Some(pane) = self.focused {
+                    return vec![Action::Send(ClientMsg::CatchUp { pane })];
+                }
+            }
             Command::Away => {
                 if self.away_rows().is_empty() {
                     self.set_flash("nothing new");
@@ -6517,6 +6593,65 @@ mod tests {
         assert_eq!(scroll(&a), last);
         a.on_key(press(KeyCode::Char('g')));
         assert_eq!(scroll(&a), 0);
+    }
+
+    fn caught_up(pane: u32, message: &str) -> ServerMsg {
+        ServerMsg::CatchUp {
+            pane: PaneId(pane),
+            catch_up: CatchUp {
+                prompt: Some("fix it".into()),
+                message: Some(message.into()),
+                ..CatchUp::default()
+            },
+        }
+    }
+
+    #[test]
+    fn catch_up_is_asked_for_shown_and_closed() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.on_key(prefix());
+        assert_eq!(
+            a.on_key(press(KeyCode::Char('b'))),
+            vec![Action::Send(ClientMsg::CatchUp { pane: PaneId(1) })]
+        );
+        for close in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('q')] {
+            a.on_server(caught_up(1, "done"));
+            assert_eq!(a.mode, Mode::CatchUp);
+            assert!(a.on_paste("typed".into()).is_empty());
+            assert!(a.on_key(press(close)).is_empty());
+            assert_eq!(a.mode, Mode::Normal);
+            assert!(a.catch_up.is_none());
+        }
+    }
+
+    #[test]
+    fn catch_up_reply_is_dropped_after_moving_on() {
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.on_server(caught_up(2, "done"));
+        assert_eq!(a.mode, Mode::Normal);
+        a.on_key(prefix());
+        a.on_server(caught_up(1, "done"));
+        assert!(a.catch_up.is_none());
+    }
+
+    #[test]
+    fn catch_up_scrolls_within_the_text_and_closes_with_its_pane() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.preview_size = (80, 5);
+        a.on_server(caught_up(1, &"line\n".repeat(20)));
+        let scroll = |a: &App| a.catch_up.as_ref().unwrap().scroll;
+        a.on_key(press(KeyCode::Char('k')));
+        assert_eq!(scroll(&a), 0);
+        a.on_key(press(KeyCode::Char('G')));
+        let last = scroll(&a);
+        assert!(last > 0);
+        a.on_key(press(KeyCode::Char('j')));
+        assert_eq!(scroll(&a), last);
+        a.on_key(press(KeyCode::Char('g')));
+        assert_eq!(scroll(&a), 0);
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(1) });
+        assert_eq!(a.mode, Mode::Normal);
+        assert!(a.catch_up.is_none());
     }
 
     #[test]

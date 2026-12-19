@@ -225,6 +225,22 @@ impl PrStatus {
     }
 }
 
+/// What an agent did since the latest prompt it was given, read from its own
+/// transcript. The text is the agent's and the user's, so it can't be trusted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatchUp {
+    /// The latest prompt, or `None` if the transcript shows none.
+    pub prompt: Option<String>,
+    /// The agent's latest reply to it.
+    pub message: Option<String>,
+    /// Shell commands run since the prompt.
+    pub commands: u32,
+    /// Files changed since the prompt, newest first; only some of them.
+    pub files: Vec<String>,
+    /// How many files changed, including those left out of `files`.
+    pub total_files: u32,
+}
+
 /// What a pull request's checks and reviewers complain about. All of it is
 /// text written by others, so it can't be trusted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -649,6 +665,11 @@ pub enum ClientMsg {
     PrFeedback {
         pane: PaneId,
     },
+    /// Ask what a pane's agent did since its latest prompt. The reply is
+    /// [`ServerMsg::CatchUp`] or [`ServerMsg::Error`].
+    CatchUp {
+        pane: PaneId,
+    },
     /// Close the pane and delete its worktree and branch once its pull request
     /// is merged and nothing would be lost. The reply is
     /// [`ServerMsg::Notice`] or [`ServerMsg::Error`].
@@ -856,6 +877,11 @@ pub enum ServerMsg {
     PrFeedback {
         pane: PaneId,
         feedback: PrFeedback,
+    },
+    /// Reply to [`ClientMsg::CatchUp`].
+    CatchUp {
+        pane: PaneId,
+        catch_up: CatchUp,
     },
     /// Reply to [`ClientMsg::Update`]: the conflicts are left in the worktree.
     UpdateConflict {

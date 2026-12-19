@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -54,6 +55,8 @@ pub(crate) struct PaneState {
     pub requested_command: Vec<String>,
     /// The agent's own conversation id, as last reported by a hook.
     pub agent_session: Option<String>,
+    /// The transcript of that conversation, as last named by a hook.
+    pub transcript: Option<PathBuf>,
     /// Paths the worktree has changed, as last measured.
     pub changed_files: Arc<BTreeSet<String>>,
     /// The agent's todo list; `info.todos` is its summary.
@@ -434,6 +437,7 @@ mod tests {
             profile: "claude".into(),
             requested_command: Vec::new(),
             agent_session: None,
+            transcript: None,
             changed_files: Arc::default(),
             todos: Vec::new(),
             enter_at: None,

@@ -376,6 +376,47 @@ async fn hook_usage_updates_attached_clients() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn catch_up_reads_the_transcript_a_hook_named() {
+    let (dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let ServerMsg::Spawned { pane } = ctl.request(&sh("sleep 5")).await.unwrap() else {
+        panic!("expected Spawned")
+    };
+    let ask = ClientMsg::CatchUp { pane };
+    assert!(matches!(
+        ctl.request(&ask).await.unwrap(),
+        ServerMsg::Error { .. }
+    ));
+
+    let path = dir.path().join("abc.jsonl");
+    std::fs::write(
+        &path,
+        concat!(
+            r#"{"type":"user","message":{"role":"user","content":"fix the bug"}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let hook = ClientMsg::Hook {
+        pane,
+        event: Some(HookEvent::Working),
+        session: Some("abc".into()),
+        activity: None,
+        todo: None,
+        subagent: None,
+        transcript: Some(path.to_str().unwrap().to_owned()),
+        file: None,
+    };
+    assert_eq!(ctl.request(&hook).await.unwrap(), ServerMsg::Ok);
+    let reply = ctl.request(&ask).await.unwrap();
+    assert!(
+        matches!(&reply, ServerMsg::CatchUp { pane: p, catch_up }
+            if *p == pane && catch_up.prompt.as_deref() == Some("fix the bug")),
+        "{reply:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn hook_subagent_updates_attached_clients() {
     let (_dir, socket) = start_server().await;
     let mut ctl = control(&socket).await;

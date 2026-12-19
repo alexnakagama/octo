@@ -1,0 +1,9 @@
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"an older prompt"}]}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution"}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"rename the flag"}]}}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"ignored"}]}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","command":["rg","flag"]}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","changes":{"/repo/src/cli.rs":{"type":"update"}}}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","changes":["unknown shape"]}}}
+{"type":"event_msg","payload":{"type":"token_count","info":null}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"type":"Text","text":"Renamed it."}]}}}

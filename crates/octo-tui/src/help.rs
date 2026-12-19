@@ -69,6 +69,15 @@ const OTHER: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "Catch me up",
+        &[
+            ("j/k ↑/↓", "line"),
+            ("PgUp/PgDn", "page"),
+            ("g/G", "top/bottom"),
+            ("q/esc/enter", "close"),
+        ],
+    ),
+    (
         "Mouse",
         &[
             ("click", "switch to it"),
