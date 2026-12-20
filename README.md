@@ -54,6 +54,8 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 - How full an agent's context window is, as a bar such as `▰▰▰▰▱ 62%` (Claude Code
   and Codex), in the sidebar, the overview and the phone view.
 - A brief glow when an agent starts waiting, finishes or fails.
+- A small octopus at the bottom of the sidebar, one arm per agent, posed and colored
+  by its state (shown when there is room).
 - An **attention queue**: one key jumps to whoever has waited longest.
 - An **overview** with a card per agent. Reply or answer a permission prompt from there.
 - A **file view** (prefix `F`) of the files being changed, which agents are on each
@@ -278,7 +280,7 @@ away_digest_min = 5           # minutes away before the "While you were away"
                               # list opens on reattaching; 0 never opens it
 mouse = true
 nerd_font = false             # powerline status line; needs a Nerd Font
-animations = true             # state-change glow; the logo's wave and blink
+animations = true             # state-change glow; the logo's wave and blink, the sidebar octopus's motion
 update_check = true           # look for a newer release once an hour
 icons = "unicode"             # agent icons next to names, or "off"
 agent_hooks = true            # inject Claude Code hooks

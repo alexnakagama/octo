@@ -29,6 +29,7 @@ use crate::diff;
 use crate::files;
 use crate::help;
 use crate::logo;
+use crate::mascot;
 use crate::palette::{PaletteLine, PaletteRow};
 use crate::phone;
 use crate::review::{self, Comment};
@@ -1034,6 +1035,9 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     let total = usize::from(inner.width);
     let focused = app.focused();
     let rows = sidebar_rows(app, inner);
+    if let Some(area) = mascot_area(&rows, inner) {
+        draw_mascot(f, app, &order, area);
+    }
     // Every parent has its tree, or none does.
     let tree = rows
         .iter()
@@ -1069,6 +1073,27 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
         }
         f.render_widget(Paragraph::new(lines).style(style), rect);
     }
+}
+
+/// The octopus under the list: one arm per agent, in list order.
+fn draw_mascot(f: &mut Frame, app: &App, order: &[PaneId], area: Rect) {
+    let arms: Vec<mascot::Arm> = order
+        .iter()
+        .filter_map(|id| app.panes.iter().find(|p| p.info.id == *id))
+        .map(|p| mascot::arm(p.info.state, p.info.needs_attention()))
+        .collect();
+    if arms.is_empty() {
+        return;
+    }
+    let shown = arms.len().min(mascot::MAX_ARMS);
+    let lines = mascot::lines(
+        &arms[..shown],
+        arms.len() - shown,
+        app.frame,
+        app.animations,
+        &app.theme(),
+    );
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 fn draw_rail(f: &mut Frame, app: &App, area: Rect) {
@@ -1223,6 +1248,23 @@ fn with_trees(app: &App, rows: Vec<(SidebarRow, Rect)>, inner: Rect) -> Vec<(Sid
         }
     }
     out
+}
+
+/// Where the mascot goes: the bottom of `inner`, centered, if the rows left
+/// below `rows` hold all of it plus a blank row above. Trees were added to
+/// `rows` first, so they win.
+fn mascot_area(rows: &[(SidebarRow, Rect)], inner: Rect) -> Option<Rect> {
+    let used = rows.last().map_or(inner.y, |(_, r)| r.bottom());
+    let free = inner.bottom().saturating_sub(used);
+    if free < mascot::HEIGHT + 1 || inner.width < mascot::WIDTH {
+        return None;
+    }
+    Some(Rect::new(
+        inner.x + (inner.width - mascot::WIDTH) / 2,
+        inner.bottom() - mascot::HEIGHT,
+        mascot::WIDTH,
+        mascot::HEIGHT,
+    ))
 }
 
 /// A parent's tree block: its focus bar, then the tree under its glyph.
@@ -3996,6 +4038,75 @@ mod tests {
     use crate::app::{CatchUpView, Launch, PrPreview};
     use octo_protocol::CatchUp;
     use octo_protocol::{RepoInfo, WebStatus};
+
+    fn mascot_rows(app: &App, height: u16) -> Vec<String> {
+        let mut term = Terminal::new(TestBackend::new(110, height)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        (0..height).map(|y| sidebar_line(&term, y)).collect()
+    }
+
+    fn has_head(rows: &[String]) -> bool {
+        rows.iter().any(|r| r.contains("(  o o  )"))
+    }
+
+    #[test]
+    fn sidebar_mascot_shows_with_room_and_hides_without() {
+        assert!(has_head(&mascot_rows(&many(2), 40)));
+        assert!(!has_head(&mascot_rows(&many(2), 12)));
+        assert!(!has_head(&mascot_rows(&many(0), 40)));
+        // The rail has no room for it.
+        let mut term = Terminal::new(TestBackend::new(50, 40)).unwrap();
+        let app = many(2);
+        term.draw(|f| draw(f, &app)).unwrap();
+        assert!(!(0..40).any(|y| row_text(&term, y).contains("(  o o  )")));
+    }
+
+    #[test]
+    fn sidebar_mascot_raises_an_arm_for_a_waiting_agent() {
+        let mut app = many(2);
+        app.panes[1].info.state = AgentState::Waiting;
+        let mut term = Terminal::new(TestBackend::new(110, 40)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        let y = (0..40)
+            .find(|&y| sidebar_line(&term, y).contains("(  o o  )"))
+            .unwrap();
+        let waiting = app.theme().waiting;
+        let found = (0..29).any(|x| {
+            (y + 1..y + 4).any(|y| buf[(x, y)].symbol() == "|" && buf[(x, y)].fg == waiting)
+        });
+        assert!(found);
+    }
+
+    #[test]
+    fn sidebar_mascot_counts_agents_past_eight() {
+        let rows = mascot_rows(&many(10), 60);
+        assert!(has_head(&rows));
+        assert!(rows.iter().any(|r| r.trim_end().ends_with("+2")));
+    }
+
+    #[test]
+    fn mascot_area_needs_the_free_rows_and_width() {
+        let inner = Rect::new(2, 3, 29, 20);
+        let row = |bottom: u16| (SidebarRow::Pane(PaneId(1)), Rect::new(2, 3, 29, bottom - 3));
+        // Bottom-aligned and centered.
+        let area = mascot_area(&[], inner).unwrap();
+        assert_eq!(
+            area,
+            Rect::new(
+                2 + (29 - mascot::WIDTH) / 2,
+                23 - mascot::HEIGHT,
+                mascot::WIDTH,
+                mascot::HEIGHT
+            )
+        );
+        // Exactly the height plus a blank row is enough; one less is not.
+        let fits = 23 - mascot::HEIGHT - 1;
+        assert!(mascot_area(&[row(fits)], inner).is_some());
+        assert!(mascot_area(&[row(fits + 1)], inner).is_none());
+        // Too narrow.
+        assert!(mascot_area(&[], Rect::new(0, 0, mascot::WIDTH - 1, 20)).is_none());
+    }
 
     #[test]
     fn layout_slims_sidebar_when_narrow() {

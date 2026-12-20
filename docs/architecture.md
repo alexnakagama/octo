@@ -48,7 +48,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0080](decisions/0080-phone-agent-controls.md) (phone agent controls),
 [0081](decisions/0081-phone-context-gauge.md) (phone context gauge and `/compact` chip),
 [0082](decisions/0082-welcome-launchpad.md) (welcome launchpad),
-[0083](decisions/0083-catch-me-up.md) (catch me up).
+[0083](decisions/0083-catch-me-up.md) (catch me up),
+[0084](decisions/0084-sidebar-mascot.md) (sidebar mascot).
 
 ## Processes
 

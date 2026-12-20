@@ -1,3 +1,5 @@
+Status: done 2026-12-20
+
 # Sidebar mascot
 **Goal:** a small octopus at the bottom of the wide sidebar, one arm per agent, each arm posed and colored by its agent's state.   **ADR:** none yet (0084 at the end); extends [0035](../../decisions/0035-status-line-and-logo.md), [0082](../../decisions/0082-welcome-launchpad.md)
 

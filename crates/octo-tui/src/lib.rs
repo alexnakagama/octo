@@ -16,6 +16,7 @@ pub mod icons;
 mod issues;
 mod keys;
 mod logo;
+mod mascot;
 mod mirror;
 mod notify;
 mod palette;
