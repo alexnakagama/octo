@@ -1,6 +1,6 @@
 # ADR 0084: Sidebar mascot
 
-Status: Accepted
+Status: Superseded by [ADR 0085](0085-sidebar-summary.md)
 Date: 2026-12-20
 
 Extends [ADR 0035](0035-status-line-and-logo.md) (the living logo) and

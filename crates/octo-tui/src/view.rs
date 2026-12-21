@@ -29,7 +29,6 @@ use crate::diff;
 use crate::files;
 use crate::help;
 use crate::logo;
-use crate::mascot;
 use crate::palette::{PaletteLine, PaletteRow};
 use crate::phone;
 use crate::review::{self, Comment};
@@ -37,6 +36,7 @@ use crate::spawn::{Field, SpawnForm, suggest_name};
 use crate::split::{Dir, Divider, MIN_TILE};
 use crate::status;
 use crate::subagents;
+use crate::summary;
 use crate::theme::Theme;
 use crate::toast::{Toast, ToastKind};
 use crate::todo;
@@ -1035,8 +1035,8 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     let total = usize::from(inner.width);
     let focused = app.focused();
     let rows = sidebar_rows(app, inner);
-    if let Some(area) = mascot_area(&rows, inner) {
-        draw_mascot(f, app, &order, area);
+    if let Some(area) = summary_area(&rows, inner) {
+        draw_summary(f, app, &order, area);
     }
     // Every parent has its tree, or none does.
     let tree = rows
@@ -1075,25 +1075,16 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-/// The octopus under the list: one arm per agent, in list order.
-fn draw_mascot(f: &mut Frame, app: &App, order: &[PaneId], area: Rect) {
-    let arms: Vec<mascot::Arm> = order
+/// The summary under the list: how many agents are in each state.
+fn draw_summary(f: &mut Frame, app: &App, order: &[PaneId], area: Rect) {
+    let kinds: Vec<summary::Kind> = order
         .iter()
         .filter_map(|id| app.panes.iter().find(|p| p.info.id == *id))
-        .map(|p| mascot::arm(p.info.state, p.info.needs_attention()))
+        .map(|p| summary::kind(p.info.state, p.info.needs_attention()))
         .collect();
-    if arms.is_empty() {
-        return;
+    if let Some(line) = summary::line(&kinds, usize::from(area.width), &app.theme()) {
+        f.render_widget(Paragraph::new(line), area);
     }
-    let shown = arms.len().min(mascot::MAX_ARMS);
-    let lines = mascot::lines(
-        &arms[..shown],
-        arms.len() - shown,
-        app.frame,
-        app.animations,
-        &app.theme(),
-    );
-    f.render_widget(Paragraph::new(lines), area);
 }
 
 fn draw_rail(f: &mut Frame, app: &App, area: Rect) {
@@ -1250,20 +1241,20 @@ fn with_trees(app: &App, rows: Vec<(SidebarRow, Rect)>, inner: Rect) -> Vec<(Sid
     out
 }
 
-/// Where the mascot goes: the bottom of `inner`, centered, if the rows left
-/// below `rows` hold all of it plus a blank row above. Trees were added to
-/// `rows` first, so they win.
-fn mascot_area(rows: &[(SidebarRow, Rect)], inner: Rect) -> Option<Rect> {
+/// Where the summary goes: the bottom row of `inner`, if the rows left below
+/// `rows` hold it plus a blank row above. Trees were added to `rows` first, so
+/// they win.
+fn summary_area(rows: &[(SidebarRow, Rect)], inner: Rect) -> Option<Rect> {
     let used = rows.last().map_or(inner.y, |(_, r)| r.bottom());
     let free = inner.bottom().saturating_sub(used);
-    if free < mascot::HEIGHT + 1 || inner.width < mascot::WIDTH {
+    if free < summary::HEIGHT + 1 {
         return None;
     }
     Some(Rect::new(
-        inner.x + (inner.width - mascot::WIDTH) / 2,
-        inner.bottom() - mascot::HEIGHT,
-        mascot::WIDTH,
-        mascot::HEIGHT,
+        inner.x,
+        inner.bottom() - summary::HEIGHT,
+        inner.width,
+        summary::HEIGHT,
     ))
 }
 
@@ -4039,74 +4030,67 @@ mod tests {
     use octo_protocol::CatchUp;
     use octo_protocol::{RepoInfo, WebStatus};
 
-    fn mascot_rows(app: &App, height: u16) -> Vec<String> {
+    fn sidebar_rows_of(app: &App, height: u16) -> Vec<String> {
         let mut term = Terminal::new(TestBackend::new(110, height)).unwrap();
         term.draw(|f| draw(f, app)).unwrap();
         (0..height).map(|y| sidebar_line(&term, y)).collect()
     }
 
-    fn has_head(rows: &[String]) -> bool {
+    fn summary_of(rows: &[String]) -> Option<&String> {
         rows.iter()
-            .any(|r| r.contains("(  o  o  )") || r.contains("(    o    o    )"))
+            .find(|r| r.contains(" idle") || r.contains(" working"))
     }
 
     #[test]
-    fn sidebar_mascot_shows_with_room_and_hides_without() {
-        assert!(has_head(&mascot_rows(&many(2), 40)));
-        assert!(!has_head(&mascot_rows(&many(2), 12)));
-        assert!(!has_head(&mascot_rows(&many(0), 40)));
+    fn sidebar_summary_counts_the_states() {
+        let mut app = many(2);
+        app.panes[0].info.state = AgentState::Working;
+        app.panes[1].info.state = AgentState::Waiting;
+        let rows = sidebar_rows_of(&app, 40);
+        // On the last row of the sidebar (the status bar is below), under a blank one.
+        assert!(rows[38].contains("● 1 waiting"), "{rows:?}");
+        assert!(rows[38].contains("● 1 working"), "{rows:?}");
+        assert!(rows[37].trim().is_empty(), "{rows:?}");
+    }
+
+    #[test]
+    fn sidebar_summary_shows_with_room_and_hides_without() {
+        assert!(summary_of(&sidebar_rows_of(&many(2), 40)).is_some());
+        assert!(summary_of(&sidebar_rows_of(&many(2), 6)).is_none());
+        assert!(summary_of(&sidebar_rows_of(&many(0), 40)).is_none());
         // The rail has no room for it.
         let mut term = Terminal::new(TestBackend::new(50, 40)).unwrap();
         let app = many(2);
         term.draw(|f| draw(f, &app)).unwrap();
-        assert!(!(0..40).any(|y| row_text(&term, y).contains("(  o  o  )")));
+        assert!(!(0..40).any(|y| row_text(&term, y).contains("● 2 idle")));
     }
 
     #[test]
-    fn sidebar_mascot_raises_an_arm_for_a_waiting_agent() {
+    fn sidebar_summary_colors_the_waiting_dot() {
         let mut app = many(2);
         app.panes[1].info.state = AgentState::Waiting;
         let mut term = Terminal::new(TestBackend::new(110, 40)).unwrap();
         term.draw(|f| draw(f, &app)).unwrap();
         let buf = term.backend().buffer();
-        let y = (0..40)
-            .find(|&y| sidebar_line(&term, y).contains("(  o  o  )"))
-            .unwrap();
         let waiting = app.theme().waiting;
-        let found = (0..29).any(|x| {
-            (y + 1..y + 4).any(|y| buf[(x, y)].symbol() == "|" && buf[(x, y)].fg == waiting)
-        });
+        let found = (0..29).any(|x| buf[(x, 38)].symbol() == "●" && buf[(x, 38)].fg == waiting);
         assert!(found);
     }
 
     #[test]
-    fn sidebar_mascot_counts_agents_past_eight() {
-        let rows = mascot_rows(&many(10), 60);
-        assert!(has_head(&rows));
-        assert!(rows.iter().any(|r| r.trim_end().ends_with("+2")));
-    }
-
-    #[test]
-    fn mascot_area_needs_the_free_rows_and_width() {
+    fn summary_area_needs_the_free_rows() {
         let inner = Rect::new(2, 3, 29, 20);
         let row = |bottom: u16| (SidebarRow::Pane(PaneId(1)), Rect::new(2, 3, 29, bottom - 3));
-        // Bottom-aligned and centered.
-        let area = mascot_area(&[], inner).unwrap();
+        // The bottom row, as wide as the sidebar.
+        let area = summary_area(&[], inner).unwrap();
         assert_eq!(
             area,
-            Rect::new(
-                2 + (29 - mascot::WIDTH) / 2,
-                23 - mascot::HEIGHT,
-                mascot::WIDTH,
-                mascot::HEIGHT
-            )
+            Rect::new(2, 23 - summary::HEIGHT, 29, summary::HEIGHT)
         );
         // Exactly the height plus a blank row is enough; one less is not.
-        let fits = 23 - mascot::HEIGHT - 1;
-        assert!(mascot_area(&[row(fits)], inner).is_some());
-        assert!(mascot_area(&[row(fits + 1)], inner).is_none());
-        // Too narrow.
-        assert!(mascot_area(&[], Rect::new(0, 0, mascot::WIDTH - 1, 20)).is_none());
+        let fits = 23 - summary::HEIGHT - 1;
+        assert!(summary_area(&[row(fits)], inner).is_some());
+        assert!(summary_area(&[row(fits + 1)], inner).is_none());
     }
 
     #[test]
