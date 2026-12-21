@@ -4046,7 +4046,8 @@ mod tests {
     }
 
     fn has_head(rows: &[String]) -> bool {
-        rows.iter().any(|r| r.contains("(  o o  )"))
+        rows.iter()
+            .any(|r| r.contains("(  o  o  )") || r.contains("(    o    o    )"))
     }
 
     #[test]
@@ -4058,7 +4059,7 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(50, 40)).unwrap();
         let app = many(2);
         term.draw(|f| draw(f, &app)).unwrap();
-        assert!(!(0..40).any(|y| row_text(&term, y).contains("(  o o  )")));
+        assert!(!(0..40).any(|y| row_text(&term, y).contains("(  o  o  )")));
     }
 
     #[test]
@@ -4069,7 +4070,7 @@ mod tests {
         term.draw(|f| draw(f, &app)).unwrap();
         let buf = term.backend().buffer();
         let y = (0..40)
-            .find(|&y| sidebar_line(&term, y).contains("(  o o  )"))
+            .find(|&y| sidebar_line(&term, y).contains("(  o  o  )"))
             .unwrap();
         let waiting = app.theme().waiting;
         let found = (0..29).any(|x| {

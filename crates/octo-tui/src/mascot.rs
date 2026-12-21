@@ -8,23 +8,19 @@ use ratatui::text::{Line, Span};
 use crate::theme::Theme;
 
 pub const WIDTH: u16 = 20;
-pub const HEIGHT: u16 = 5;
+pub const HEIGHT: u16 = 6;
 /// The most arms drawn; more agents are counted as `+N`.
 pub const MAX_ARMS: usize = 8;
 
 /// Columns each arm takes, and the columns all the arms together may take.
 const ARM_WIDTH: usize = 2;
 const ARMS_WIDTH: usize = MAX_ARMS * ARM_WIDTH;
-/// Where the head starts, so it sits over the middle of the arms.
-const HEAD_COL: usize = (ARMS_WIDTH - 9) / 2;
 /// The rows the head and the arms take.
-const HEAD_ROWS: usize = 2;
+const HEAD_ROWS: usize = 3;
 const ARM_ROWS: usize = 3;
-
-const HEAD: [&str; HEAD_ROWS] = [r".-'''''-.", r"(  o o  )"];
-/// The row of the head with the eyes, and how it looks during a blink.
-const EYES: usize = 1;
-const SHUT: &str = r"(  - -  )";
+/// Narrowest and widest head; it grows with the arms so they hang from it.
+const HEAD_MIN: usize = 10;
+const HEAD_MAX: usize = ARMS_WIDTH;
 /// Same timing as the logo's blink.
 const BLINK_EVERY: usize = 40;
 const BLINK_AT: usize = 30;
@@ -84,6 +80,25 @@ fn arm_color(arm: Arm, theme: &Theme) -> ratatui::style::Color {
     }
 }
 
+/// The rounded head for `arms` arms, `w` columns wide (even).
+fn head(arms: usize, blink: bool) -> [String; HEAD_ROWS] {
+    let w = (arms * ARM_WIDTH + 2).clamp(HEAD_MIN, HEAD_MAX);
+    let inner = w - 2;
+    let gap = if inner >= 10 { 4 } else { 2 };
+    let pad = (inner - 2 - gap) / 2;
+    let eye = if blink { '-' } else { 'o' };
+    [
+        format!(" .{}. ", "-".repeat(w - 4)),
+        format!(
+            "({}{eye}{}{eye}{})",
+            " ".repeat(pad),
+            " ".repeat(gap),
+            " ".repeat(pad)
+        ),
+        format!(" \\{}/ ", "_".repeat(w - 4)),
+    ]
+}
+
 /// The octopus with one arm per entry of `arms` (the first [`MAX_ARMS`]), and
 /// `+extra` after them when `extra > 0`, at animation frame `frame`. Without
 /// `animate` the arms hold their first pose and the eyes stay open.
@@ -104,13 +119,11 @@ pub fn lines(
 
     // The head, with the logo's diagonal gradient.
     let span = f32::from(WIDTH - 1 + 2 * (HEIGHT - 1));
-    let mut head = HEAD;
-    if blink {
-        head[EYES] = SHUT;
-    }
+    let head = head(arms.len(), blink);
+    let head_col = (ARMS_WIDTH - head[0].len()) / 2;
     for (row, text) in head.iter().enumerate() {
         for (i, c) in text.chars().enumerate() {
-            let col = HEAD_COL + i;
+            let col = head_col + i;
             let t = (col + 2 * row) as f32 / span;
             grid[row][col] = (c, Style::default().fg(theme.logo_color(t)));
         }
@@ -154,6 +167,8 @@ pub fn lines(
 mod tests {
     use super::*;
 
+    /// The row of the head with the eyes.
+    const EYES: usize = 1;
     const ALL: [Arm; 5] = [Arm::Idle, Arm::Working, Arm::Waiting, Arm::Ok, Arm::Failed];
 
     fn text(arms: &[Arm], extra: usize, frame: usize, animate: bool) -> Vec<String> {
@@ -165,8 +180,12 @@ mod tests {
 
     #[test]
     fn every_pose_fits() {
-        for row in HEAD.iter().chain([&SHUT]) {
-            assert!(row.is_ascii() && row.len() <= usize::from(WIDTH), "{row}");
+        for n in 0..=MAX_ARMS {
+            for blink in [false, true] {
+                for row in head(n, blink) {
+                    assert!(row.is_ascii() && row.len() <= ARMS_WIDTH, "{row}");
+                }
+            }
         }
         for a in ALL {
             for step in 0..2 {
@@ -192,7 +211,7 @@ mod tests {
     fn each_arm_has_its_own_shape() {
         let shapes: Vec<_> = ALL
             .iter()
-            .map(|&a| text(&[a], 0, 0, true)[2..].to_vec())
+            .map(|&a| text(&[a], 0, 0, true)[HEAD_ROWS..].to_vec())
             .collect();
         for (i, a) in shapes.iter().enumerate() {
             for b in &shapes[i + 1..] {
