@@ -48,6 +48,7 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 use octo_client::{Connection, Welcome};
+use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -115,7 +116,12 @@ impl Drop for TerminalGuard {
         if self.keyboard_enhanced {
             let _ = execute!(out, PopKeyboardEnhancementFlags);
         }
-        let _ = execute!(out, DisableMouseCapture, DisableBracketedPaste);
+        let _ = execute!(
+            out,
+            SetCursorStyle::DefaultUserShape,
+            DisableMouseCapture,
+            DisableBracketedPaste
+        );
         ratatui::restore();
     }
 }
@@ -168,6 +174,8 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
     app.animations = opts.animations;
     app.icons = opts.icons;
     app.open_away_at_startup(opts.away_digest_min);
+    // The shape the real terminal's cursor has now.
+    let mut cursor_style = vt100::CursorStyle::Default;
     let mut tick = tokio::time::interval(TICK);
     let exit = 'main: loop {
         let size = terminal.size()?;
@@ -191,6 +199,11 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
             .set_sizes(areas.term_size(), sizes)
             .into_iter()
             .collect();
+        let wanted = app.cursor_style();
+        if wanted != cursor_style {
+            execute!(io::stdout(), widget::set_cursor_style(wanted))?;
+            cursor_style = wanted;
+        }
         terminal.draw(|f| view::draw(f, &app))?;
 
         tokio::select! {

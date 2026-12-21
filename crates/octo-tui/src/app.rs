@@ -935,6 +935,13 @@ impl App {
         self.focused
     }
 
+    /// The cursor shape the focused pane's program asked for.
+    pub fn cursor_style(&self) -> vt100::CursorStyle {
+        self.focused_entry()
+            .map(|p| p.mirror.screen().cursor_style())
+            .unwrap_or_default()
+    }
+
     pub fn focused_entry(&self) -> Option<&PaneEntry> {
         let id = self.focused?;
         self.panes.iter().find(|p| p.info.id == id)
@@ -7570,6 +7577,24 @@ mod tests {
         let mut a = selecting();
         assert!(!a.on_paste("x".into()).is_empty());
         assert!(a.selection.is_none());
+    }
+
+    #[test]
+    fn cursor_style_follows_the_focused_pane() {
+        use vt100::CursorStyle;
+        let mut a = app(vec![info(1, AgentState::Idle), info(2, AgentState::Idle)]);
+        a.focused = Some(PaneId(1));
+        assert_eq!(a.cursor_style(), CursorStyle::Default);
+        a.on_server(ServerMsg::Output {
+            pane: PaneId(1),
+            seq: 1,
+            data: b"\x1b[2 q".to_vec(),
+        });
+        assert_eq!(a.cursor_style(), CursorStyle::SteadyBlock);
+        a.focused = Some(PaneId(2));
+        assert_eq!(a.cursor_style(), CursorStyle::Default);
+        a.focused = None;
+        assert_eq!(a.cursor_style(), CursorStyle::Default);
     }
 
     #[test]

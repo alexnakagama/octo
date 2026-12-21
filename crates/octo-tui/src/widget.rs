@@ -2,6 +2,7 @@
 //! adapter instead of `tui-term`, which pins an older `vt100`).
 
 use ratatui::buffer::Buffer;
+use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Widget;
@@ -61,6 +62,20 @@ impl<'a> TermView<'a> {
             rows: Some(rows),
             ..self
         }
+    }
+}
+
+/// The command that gives the real terminal's cursor this shape.
+pub fn set_cursor_style(style: vt100::CursorStyle) -> SetCursorStyle {
+    use vt100::CursorStyle as S;
+    match style {
+        S::Default => SetCursorStyle::DefaultUserShape,
+        S::BlinkBlock => SetCursorStyle::BlinkingBlock,
+        S::SteadyBlock => SetCursorStyle::SteadyBlock,
+        S::BlinkUnderline => SetCursorStyle::BlinkingUnderScore,
+        S::SteadyUnderline => SetCursorStyle::SteadyUnderScore,
+        S::BlinkVerticalBar => SetCursorStyle::BlinkingBar,
+        S::SteadyVerticalBar => SetCursorStyle::SteadyBar,
     }
 }
 

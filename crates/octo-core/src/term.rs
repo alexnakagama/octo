@@ -363,6 +363,18 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_keeps_the_cursor_style() {
+        let mut e = Emulator::new(Size { rows: 3, cols: 10 });
+        e.process(b"\x1b[2 q");
+        let mut copy = vt100::Parser::new(nz(3), nz(10), 0);
+        copy.process(&e.snapshot());
+        assert_eq!(
+            copy.screen().cursor_style(),
+            vt100::CursorStyle::SteadyBlock
+        );
+    }
+
+    #[test]
     fn snapshot_keeps_the_alternate_screen() {
         let mut e = Emulator::new(Size { rows: 3, cols: 10 });
         e.process(b"main\x1b[?1049h\x1b[Hfull");
