@@ -14,6 +14,15 @@ Events octo understands (case and separators don't matter):
 | waiting    | `waiting`, `Notification`, `PermissionRequest`, `Stop`, `Interrupt`, `agent-turn-complete` |
 | idle       | `idle`, `SessionStart`                                       |
 
+A `Notification` of type `idle_prompt` (Claude Code's reminder that it has been idle)
+only ends a turn octo still takes for running, such as one you interrupted. It never
+makes an idle agent wait again.
+
+An agent stops waiting when you type, paste or click in its pane. If it only finished
+its turn, moving the focus to its pane, or away from it, is enough; one that asks
+something keeps waiting. Moving the mouse or turning the wheel over it changes nothing
+([ADR 0088](decisions/0088-what-ends-a-wait.md)).
+
 `SubagentStart` (Codex) and `SubagentStop` are also accepted. They only update the
 [sub-agent list](#sub-agents) and leave the state as it is.
 
@@ -35,6 +44,7 @@ from the payload Claude Code or Codex pipes to the hook:
 |----------------------------------------------------|---------------------------------------------|
 | `PreToolUse`                                       | `Edit\|Write\|Read <file>`, `Bash: <cmd>`, `Agent: <description>`, else the tool name |
 | `Notification` (`permission_prompt`, or a message mentioning "permission") | the message, as a permission prompt |
+| `Notification` (`elicitation_dialog`)              | the message, as a question                  |
 | other `Notification`                               | the message                                 |
 | `PermissionRequest` (Codex)                        | the command (else the description or tool name), as a permission prompt |
 | `Interrupt` (Codex)                                | `Turn interrupted`                          |

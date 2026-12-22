@@ -86,6 +86,9 @@ pub enum HookEvent {
     Working,
     Waiting,
     Idle,
+    /// The agent has been idle for a while. Ends a turn whose end wasn't
+    /// reported, and says nothing new otherwise.
+    Reminder,
 }
 
 /// What kind of thing an agent is doing or waiting for.
@@ -97,6 +100,8 @@ pub enum ActivityKind {
     Permission,
     /// The agent finished its turn.
     TurnDone,
+    /// The agent asks something in a dialog.
+    Question,
 }
 
 /// One line describing what an agent is doing, taken from its hook payload.
@@ -759,6 +764,17 @@ pub enum ClientMsg {
     MoveWorkspace {
         workspace: WorkspaceId,
         to: WorkspaceId,
+    },
+    /// Mouse input that answers nothing (movement, drags, the wheel,
+    /// releases): it reaches the program but leaves the pane's state alone.
+    Pointer {
+        pane: PaneId,
+        data: Vec<u8>,
+    },
+    /// The user looked at the pane. One that only finished its turn stops
+    /// waiting; one that asks something keeps waiting.
+    Seen {
+        pane: PaneId,
     },
 }
 

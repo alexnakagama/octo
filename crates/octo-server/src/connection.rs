@@ -194,6 +194,8 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
             };
         }
         ClientMsg::Input { pane, data } => engine.write(pane, data).map_err(|e| e.to_string()),
+        ClientMsg::Pointer { pane, data } => engine.pointer(pane, data).map_err(|e| e.to_string()),
+        ClientMsg::Seen { pane } => engine.seen(pane).map_err(|e| e.to_string()),
         ClientMsg::Resize { default, panes } => {
             engine.resize(default, &panes);
             Ok(())

@@ -866,6 +866,15 @@ pub struct App {
     pub saved_theme: Theme,
 }
 
+/// The message for a mouse event passed on to a program. Only a press can
+/// answer an agent: the release may belong to the click that focused it.
+fn mouse_input(kind: MouseEventKind, pane: PaneId, data: Vec<u8>) -> ClientMsg {
+    match kind {
+        MouseEventKind::Down(_) => ClientMsg::Input { pane, data },
+        _ => ClientMsg::Pointer { pane, data },
+    }
+}
+
 impl App {
     pub fn new(welcome: Welcome, cwd: Option<String>, prefix: Prefix, mouse: bool) -> Self {
         let panes: Vec<PaneEntry> = welcome
@@ -3105,6 +3114,30 @@ impl App {
         }
     }
 
+    /// Tells the daemon which finished turns the user has seen, after input
+    /// that may have moved the focus from `before`: that of the pane they went
+    /// to, and of the one they were looking at.
+    pub fn seen_since(&self, before: Option<PaneId>) -> Vec<Action> {
+        if self.focused == before {
+            return Vec::new();
+        }
+        [before, self.focused]
+            .into_iter()
+            .flatten()
+            .filter(|&id| {
+                self.panes.iter().any(|p| {
+                    p.info.id == id
+                        && p.info.state == AgentState::Waiting
+                        && p.info
+                            .activity
+                            .as_ref()
+                            .is_some_and(|a| a.kind == ActivityKind::TurnDone)
+                })
+            })
+            .map(|pane| Action::Send(ClientMsg::Seen { pane }))
+            .collect()
+    }
+
     /// Handles a mouse event already resolved to a [`Target`] by `view::hit`.
     /// Left presses focus tiles, toggle zoom and pick overview rows; right
     /// presses open the menu of a workspace or agent, whose selection follows the pointer.
@@ -3550,7 +3583,7 @@ impl App {
             if mode != vt100::MouseProtocolMode::None {
                 let data = keys::encode_mouse(ev, col, row, mode, screen.mouse_protocol_encoding());
                 return Some(data.map_or_else(Vec::new, |data| {
-                    vec![Action::Send(ClientMsg::Input { pane, data })]
+                    vec![Action::Send(mouse_input(ev.kind, pane, data))]
                 }));
             }
         }
@@ -3572,7 +3605,7 @@ impl App {
             && let Some(Target::Term { col, row, .. }) = target
             && let Some(data) = self.wheel_input(ev, dir, col, row)
         {
-            actions.push(Action::Send(ClientMsg::Input { pane, data }));
+            actions.push(Action::Send(mouse_input(ev.kind, pane, data)));
             return Some(actions);
         }
         if dir > 0 {
@@ -7666,6 +7699,50 @@ mod tests {
     }
 
     #[test]
+    fn only_a_press_counts_as_input() {
+        let mut a = two_showing(b"\x1b[?1003h\x1b[?1006h");
+        let mut send = |kind| match a.on_mouse(wheel(kind), term(1)).pop() {
+            Some(Action::Send(msg)) => msg,
+            other => panic!("{other:?}"),
+        };
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::ScrollUp,
+        ] {
+            assert!(matches!(send(kind), ClientMsg::Pointer { .. }), "{kind:?}");
+        }
+        let press = send(MouseEventKind::Down(MouseButton::Left));
+        assert!(matches!(press, ClientMsg::Input { .. }));
+    }
+
+    #[test]
+    fn moving_the_focus_marks_finished_turns_seen() {
+        let waiting = |id, kind| PaneInfo {
+            activity: Some(Activity {
+                kind,
+                text: "x".into(),
+            }),
+            ..info(id, AgentState::Waiting)
+        };
+        let seen = |id| Action::Send(ClientMsg::Seen { pane: PaneId(id) });
+        let mut a = app(vec![
+            waiting(1, ActivityKind::TurnDone),
+            waiting(2, ActivityKind::TurnDone),
+            waiting(3, ActivityKind::Permission),
+            info(4, AgentState::Waiting),
+        ]);
+        a.show(PaneId(1));
+        let before = a.focused();
+        assert!(a.seen_since(before).is_empty());
+        a.show(PaneId(2));
+        assert_eq!(a.seen_since(before), vec![seen(1), seen(2)]);
+        // One that asks something, or might, keeps waiting.
+        a.show(PaneId(3));
+        assert!(a.seen_since(Some(PaneId(4))).is_empty());
+    }
+
+    #[test]
     fn mouse_wheel_without_history_stays_live() {
         let mut a = two_showing(b"hi");
         a.mouse = true;
@@ -7681,7 +7758,7 @@ mod tests {
         let up = wheel(MouseEventKind::ScrollUp);
         assert_eq!(
             a.on_mouse(up, term(1)),
-            vec![Action::Send(ClientMsg::Input {
+            vec![Action::Send(ClientMsg::Pointer {
                 pane: PaneId(1),
                 data: b"\x1b[<64;3;2M".to_vec(),
             })]
@@ -7701,7 +7778,7 @@ mod tests {
             let up = wheel(MouseEventKind::ScrollUp);
             assert_eq!(
                 a.on_mouse(up, term(1)),
-                vec![Action::Send(ClientMsg::Input {
+                vec![Action::Send(ClientMsg::Pointer {
                     pane: PaneId(1),
                     data: arrow.repeat(3),
                 })]

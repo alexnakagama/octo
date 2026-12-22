@@ -206,8 +206,9 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
         }
         terminal.draw(|f| view::draw(f, &app))?;
 
+        let focused = app.focused();
         tokio::select! {
-            ev = input_rx.recv() => match ev {
+            ev = input_rx.recv() => { match ev {
                 Some(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                     actions.extend(app.on_key(key));
                 }
@@ -219,7 +220,9 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
                 }
                 Some(_) => {}
                 None => break 'main Exit::Detached,
-            },
+            }
+            actions.extend(app.seen_since(focused));
+            }
             msg = server_rx.recv() => {
                 let Some(msg) = msg else { break 'main Exit::ServerClosed };
                 app.on_server(msg);

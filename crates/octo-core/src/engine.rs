@@ -1055,6 +1055,33 @@ impl Engine {
         Ok(())
     }
 
+    /// Sends mouse input that answers nothing, so the pane's state stays.
+    pub fn pointer(&self, pane: PaneId, data: Vec<u8>) -> Result<(), CoreError> {
+        let pane = self.pane(pane)?;
+        lock(&pane.state).tracker.on_pointer(Instant::now());
+        pane.send_input(data);
+        Ok(())
+    }
+
+    /// The user looked at the pane: an agent that only finished its turn no
+    /// longer waits. One that asks something still does.
+    pub fn seen(&self, pane: PaneId) -> Result<(), CoreError> {
+        let pane = self.pane(pane)?;
+        let st = lock(&pane.state);
+        let turn_done = st
+            .info
+            .activity
+            .as_ref()
+            .is_some_and(|a| a.kind == ActivityKind::TurnDone);
+        if st.info.state == AgentState::Waiting
+            && turn_done
+            && prompt::menu(&st.emulator.text(false)).is_none()
+        {
+            self.after_input(st);
+        }
+        Ok(())
+    }
+
     /// Presses `key` (`1`, `2`, `3` or Esc) at the permission prompt that
     /// appeared at `since`, and sends nothing if the pane has moved on.
     pub fn answer_prompt(&self, pane: PaneId, since: u64, key: u8) -> Result<(), CoreError> {
@@ -1629,7 +1656,7 @@ impl Engine {
     ) -> Result<(), CoreError> {
         let pane = self.pane(pane)?;
         let mut st = lock(&pane.state);
-        st.tracker.on_hook(event);
+        let news = st.tracker.on_hook(event);
         let mut changed = st.refresh(Instant::now());
         let new_session = session.is_some() && st.agent_session != session;
         if new_session {
@@ -1648,7 +1675,7 @@ impl Engine {
                 ..a
             })
             .or_else(|| st.screen_prompt.clone());
-        if st.info.activity != activity {
+        if news && st.info.activity != activity {
             st.info.activity = activity;
             changed = Some(st.info.clone());
         }
@@ -3098,6 +3125,33 @@ mod tests {
         engine.hook(id, HookEvent::Waiting, None, None).unwrap();
         assert!(queued(&engine).is_empty());
         submit(&engine, id, &mut rx, "two");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn only_a_finished_turn_is_settled_by_looking_at_it() {
+        let engine = Engine::new(EngineConfig::default());
+        let (id, _rx) = prompt_reader(&engine);
+        let info = || engine.panes().into_iter().find(|p| p.id == id).unwrap();
+        let hook = |event, activity| engine.hook(id, event, None, activity).unwrap();
+        for kind in [ActivityKind::Permission, ActivityKind::Question] {
+            hook(HookEvent::Waiting, act(kind, "?"));
+            engine.pointer(id, b"\x1b[<35;1;1M".to_vec()).unwrap();
+            engine.seen(id).unwrap();
+            // Nor does the reminder hide what it asks.
+            hook(HookEvent::Reminder, act(ActivityKind::TurnDone, "idle"));
+            assert_eq!(info().state, AgentState::Waiting);
+            assert_eq!(info().activity, act(kind, "?"));
+        }
+
+        hook(HookEvent::Waiting, act(ActivityKind::TurnDone, "done"));
+        engine.pointer(id, b"\x1b[<35;1;1M".to_vec()).unwrap();
+        assert_eq!(info().state, AgentState::Waiting);
+        engine.seen(id).unwrap();
+        assert_eq!(info().state, AgentState::Idle);
+        hook(HookEvent::Reminder, act(ActivityKind::TurnDone, "idle"));
+        assert_eq!(info().state, AgentState::Idle);
+        assert_eq!(info().activity, None);
         engine.shutdown();
     }
 

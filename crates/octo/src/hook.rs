@@ -183,14 +183,11 @@ fn activity(event: &str, payload: Option<&str>) -> Option<Activity> {
         }
         "notification" => {
             let message = str_field("message").unwrap_or("Needs your attention");
-            let permission = match str_field("notification_type") {
-                Some(kind) => kind == "permission_prompt",
-                None => message.to_lowercase().contains("permission"),
-            };
-            let kind = if permission {
-                ActivityKind::Permission
-            } else {
-                ActivityKind::TurnDone
+            let kind = match str_field("notification_type") {
+                Some("permission_prompt") => ActivityKind::Permission,
+                Some("elicitation_dialog") => ActivityKind::Question,
+                None if message.to_lowercase().contains("permission") => ActivityKind::Permission,
+                _ => ActivityKind::TurnDone,
             };
             Some(make(kind, message))
         }
@@ -389,6 +386,19 @@ fn todo_status(status: &str) -> TodoStatus {
     }
 }
 
+/// The state a hook call reports. Claude Code's reminder that it has been idle
+/// for a while isn't a new reason to wait.
+fn hook_event(event: &str, payload: Option<&str>) -> Option<HookEvent> {
+    if normalize(event) == "notification"
+        && let Some(payload) = payload
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(payload)
+        && value.get("notification_type").and_then(|t| t.as_str()) == Some("idle_prompt")
+    {
+        return Some(HookEvent::Reminder);
+    }
+    parse_event(event)
+}
+
 /// The report for one hook call. A Codex sub-agent's hooks say nothing about
 /// its parent's state, except that its approval dialog opens in the parent's
 /// TUI.
@@ -397,7 +407,7 @@ fn message(pane: PaneId, raw_event: &str, payload: Option<&str>) -> ClientMsg {
     let own = !child || normalize(raw_event) == "permissionrequest";
     ClientMsg::Hook {
         pane,
-        event: parse_event(raw_event).filter(|_| own),
+        event: hook_event(raw_event, payload).filter(|_| own),
         session: payload.filter(|_| !child).and_then(session_id),
         activity: activity(raw_event, payload).filter(|_| own),
         todo: todo_op(raw_event, payload).filter(|_| !child),
@@ -701,6 +711,19 @@ mod tests {
             activity("Notification", Some(idle)),
             turn_done("Claude is waiting for your input")
         );
+        let dialog = r#"{"notification_type":"elicitation_dialog","message":"Which account?"}"#;
+        assert_eq!(
+            activity("Notification", Some(dialog)).map(|a| a.kind),
+            Some(ActivityKind::Question)
+        );
+        for (payload, want) in [
+            (Some(idle), HookEvent::Reminder),
+            (Some(perm), HookEvent::Waiting),
+            (Some(dialog), HookEvent::Waiting),
+            (None, HookEvent::Waiting),
+        ] {
+            assert_eq!(hook_event("Notification", payload), Some(want));
+        }
     }
 
     #[test]

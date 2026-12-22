@@ -35,6 +35,7 @@ pub struct AgentTracker {
     hook: Option<HookEvent>,
     last_output: Option<Instant>,
     last_input: Option<Instant>,
+    last_pointer: Option<Instant>,
     worked_since_input: bool,
     bell: bool,
     /// The pane runs a shell, not an agent: quiet output isn't a question.
@@ -52,6 +53,7 @@ impl AgentTracker {
             hook: None,
             last_output: None,
             last_input: None,
+            last_pointer: None,
             worked_since_input: false,
             bell: false,
             shell: false,
@@ -101,10 +103,23 @@ impl AgentTracker {
         }
     }
 
+    /// The mouse moved over the program. That answers nothing, but what the
+    /// program redraws for it isn't work either.
+    pub fn on_pointer(&mut self, now: Instant) {
+        self.last_pointer = Some(now);
+    }
+
     /// The program produced output.
     pub fn on_output(&mut self, now: Instant) {
         if let Some(input) = self.last_input
             && now.saturating_duration_since(input) < self.heuristics.echo_window
+        {
+            return;
+        }
+        // An agent already at work keeps working under a moving mouse.
+        if !self.recently_active(now)
+            && let Some(pointer) = self.last_pointer
+            && now.saturating_duration_since(pointer) < self.heuristics.echo_window
         {
             return;
         }
@@ -117,8 +132,15 @@ impl AgentTracker {
         self.bell = true;
     }
 
-    pub fn on_hook(&mut self, event: HookEvent) {
-        self.hook = Some(event);
+    /// Returns whether the event says anything new: a reminder doesn't once
+    /// the turn is known to be over.
+    pub fn on_hook(&mut self, event: HookEvent) -> bool {
+        self.hook = Some(match (event, self.hook) {
+            (HookEvent::Reminder, Some(HookEvent::Waiting | HookEvent::Idle)) => return false,
+            (HookEvent::Reminder, _) => HookEvent::Waiting,
+            (event, _) => event,
+        });
+        true
     }
 
     pub fn on_exit(&mut self, code: Option<u32>) {
@@ -136,6 +158,11 @@ impl AgentTracker {
         }
     }
 
+    fn recently_active(&self, now: Instant) -> bool {
+        self.last_output
+            .is_some_and(|t| now.saturating_duration_since(t) < self.heuristics.active_window)
+    }
+
     fn compute(&self, now: Instant) -> AgentState {
         if let Some(code) = self.exited {
             return AgentState::Exited { code };
@@ -143,17 +170,14 @@ impl AgentTracker {
         if let Some(hook) = self.hook {
             return match hook {
                 HookEvent::Working => AgentState::Working,
-                HookEvent::Waiting => AgentState::Waiting,
+                HookEvent::Waiting | HookEvent::Reminder => AgentState::Waiting,
                 HookEvent::Idle => AgentState::Idle,
             };
         }
         if self.bell {
             return AgentState::Waiting;
         }
-        let recently_active = self
-            .last_output
-            .is_some_and(|t| now.saturating_duration_since(t) < self.heuristics.active_window);
-        if recently_active {
+        if self.recently_active(now) {
             AgentState::Working
         } else if self.worked_since_input && !self.shell {
             AgentState::Waiting
@@ -220,6 +244,55 @@ mod tests {
         assert_eq!(t.evaluate(now), Some(AgentState::Waiting));
         t.on_input(now);
         assert_eq!(t.evaluate(now), Some(AgentState::Idle));
+    }
+
+    #[test]
+    fn a_reminder_only_ends_a_turn_still_thought_to_run() {
+        let (mut t, now) = tracker();
+        t.on_hook(HookEvent::Waiting);
+        t.on_input(now);
+        assert!(!t.on_hook(HookEvent::Reminder));
+        assert_eq!(t.evaluate(now), Some(AgentState::Idle));
+
+        // Interrupting Claude Code sends no `Stop`.
+        t.on_hook(HookEvent::Working);
+        t.on_input(now);
+        assert_eq!(t.evaluate(now), Some(AgentState::Working));
+        assert!(t.on_hook(HookEvent::Reminder));
+        assert_eq!(t.evaluate(now), Some(AgentState::Waiting));
+    }
+
+    #[test]
+    fn the_pointer_answers_nothing() {
+        let (mut t, now) = tracker();
+        t.on_hook(HookEvent::Waiting);
+        t.evaluate(now);
+        t.on_pointer(now);
+        assert_eq!(t.evaluate(now), None);
+        assert_eq!(t.state(), AgentState::Waiting);
+    }
+
+    #[test]
+    fn redrawing_under_the_pointer_is_not_work() {
+        let (mut t, now) = tracker();
+        t.on_input(now);
+        t.evaluate(now);
+        let moved = now + 5000 * MS;
+        t.on_pointer(moved);
+        t.on_output(moved + 5 * MS);
+        assert_eq!(t.evaluate(moved + 10 * MS), None);
+        assert_eq!(t.state(), AgentState::Idle);
+
+        // Real work isn't hidden by a mouse that keeps moving.
+        let work = moved + 1000 * MS;
+        t.on_output(work);
+        for n in 1..=20 {
+            let at = work + n * 200 * MS;
+            t.on_pointer(at);
+            t.on_output(at + 5 * MS);
+            t.evaluate(at + 10 * MS);
+            assert_eq!(t.state(), AgentState::Working);
+        }
     }
 
     #[test]

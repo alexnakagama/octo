@@ -903,6 +903,7 @@ fn pane_json(pane: &PaneInfo, now_ms: u64) -> Value {
         ActivityKind::Tool => "tool",
         ActivityKind::Permission => "permission",
         ActivityKind::TurnDone => "turn_done",
+        ActivityKind::Question => "question",
     });
     json!({
         "id": pane.id.0,
