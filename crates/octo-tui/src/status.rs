@@ -627,6 +627,7 @@ mod tests {
             id: WorkspaceId(id),
             name: name.into(),
             cwd: None,
+            order: id,
         }
     }
 

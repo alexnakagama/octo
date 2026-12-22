@@ -1008,6 +1008,7 @@ mod tests {
             id: WorkspaceId(id),
             name: name.to_owned(),
             cwd: None,
+            order: id,
         };
         let all = [ws(1, "main"), ws(2, "api"), ws(3, "api")];
         assert_eq!(find_workspace(&all, "1").unwrap(), WorkspaceId(1));

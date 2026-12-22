@@ -277,6 +277,7 @@ impl Engine {
             id: WorkspaceId(1),
             name: "main".to_string(),
             cwd: None,
+            order: 1,
         };
         Engine {
             inner: Arc::new(Inner {
@@ -305,8 +306,15 @@ impl Engine {
         profiles.iter().map(|p| p.name.clone()).collect()
     }
 
+    /// The workspaces, in the user's order.
     pub fn workspaces(&self) -> Vec<WorkspaceInfo> {
-        lock(&self.inner.workspaces).values().cloned().collect()
+        Self::in_order(&lock(&self.inner.workspaces))
+    }
+
+    fn in_order(workspaces: &BTreeMap<WorkspaceId, WorkspaceInfo>) -> Vec<WorkspaceInfo> {
+        let mut list: Vec<WorkspaceInfo> = workspaces.values().cloned().collect();
+        list.sort_by_key(|w| (w.order, w.id));
+        list
     }
 
     /// Creates a workspace; the name defaults to its id, until a pane gives it
@@ -322,6 +330,7 @@ impl Engine {
             id,
             name: name.unwrap_or_else(|| id.to_string()),
             cwd,
+            order: id.0,
         };
         workspaces.insert(id, info.clone());
         let _ = self.inner.events.send(EngineEvent::WorkspaceAdded(info));
@@ -409,6 +418,39 @@ impl Engine {
         Ok(())
     }
 
+    /// Moves workspace `id` to the place of `to`; those in between shift by
+    /// one.
+    pub fn move_workspace(&self, id: WorkspaceId, to: WorkspaceId) -> Result<(), CoreError> {
+        // Held throughout, so that the order changes as one.
+        let mut workspaces = lock(&self.inner.workspaces);
+        let mut list = Self::in_order(&workspaces);
+        let position = |id| {
+            list.iter()
+                .position(|w| w.id == id)
+                .ok_or(CoreError::NoSuchWorkspace(id))
+        };
+        let (from, target) = (position(id)?, position(to)?);
+        if from == target {
+            return Ok(());
+        }
+        // The values are handed out again, so none passes a new workspace's id.
+        let orders: Vec<u32> = list.iter().map(|w| w.order).collect();
+        let moved = list.remove(from);
+        list.insert(target, moved);
+        for (info, order) in list.into_iter().zip(orders) {
+            if let Some(ws) = workspaces.get_mut(&info.id)
+                && ws.order != order
+            {
+                ws.order = order;
+                let _ = self
+                    .inner
+                    .events
+                    .send(EngineEvent::WorkspaceUpdated(ws.clone()));
+            }
+        }
+        Ok(())
+    }
+
     /// Closes the workspace and every pane in it. The last workspace stays.
     pub fn close_workspace(&self, id: WorkspaceId) -> Result<(), CoreError> {
         let mut workspaces = lock(&self.inner.workspaces);
@@ -480,7 +522,7 @@ impl Engine {
             Some(id) => workspaces.get(&id).ok_or(CoreError::NoSuchWorkspace(id))?,
             None => workspaces
                 .values()
-                .next()
+                .min_by_key(|w| (w.order, w.id))
                 .ok_or(CoreError::NoSuchWorkspace(WorkspaceId(1)))?,
         };
         Ok((ws.id, req.cwd.clone().or_else(|| ws.cwd.clone())))
@@ -630,7 +672,8 @@ impl Engine {
     pub fn saved(&self) -> (Vec<SavedWorkspace>, Vec<SavedPane>) {
         let (infos, auto_named) = {
             let workspaces = lock(&self.inner.workspaces);
-            let infos: Vec<WorkspaceInfo> = workspaces.values().cloned().collect();
+            // In the user's order, which a restore keeps by numbering them anew.
+            let infos = Self::in_order(&workspaces);
             (infos, lock(&self.inner.auto_named).clone())
         };
         let index: BTreeMap<WorkspaceId, usize> =
@@ -715,6 +758,7 @@ impl Engine {
                 id,
                 name: ws.name.clone(),
                 cwd: ws.cwd.clone(),
+                order: i,
             };
             workspaces.insert(id, info);
             if ws.auto_named {
@@ -2835,6 +2879,75 @@ mod tests {
         engine.move_pane(c, a).unwrap();
         let d = engine.spawn(sh("sleep 5")).unwrap();
         assert_eq!(ordered(&engine), [c, a, b, d]);
+        engine.shutdown();
+    }
+
+    /// The workspace ids, in the user's order.
+    fn workspace_order(engine: &Engine) -> Vec<WorkspaceId> {
+        engine.workspaces().into_iter().map(|w| w.id).collect()
+    }
+
+    fn three_workspaces(engine: &Engine) -> [WorkspaceId; 3] {
+        let b = engine.create_workspace(Some("b".into()), None);
+        let c = engine.create_workspace(Some("c".into()), None);
+        [WorkspaceId(1), b, c]
+    }
+
+    #[test]
+    fn move_workspace_left_and_right() {
+        let engine = Engine::new(EngineConfig::default());
+        let [a, b, c] = three_workspaces(&engine);
+        engine.move_workspace(a, c).unwrap();
+        assert_eq!(workspace_order(&engine), [b, c, a]);
+        engine.move_workspace(a, b).unwrap();
+        assert_eq!(workspace_order(&engine), [a, b, c]);
+        engine.move_workspace(b, b).unwrap();
+        assert_eq!(workspace_order(&engine), [a, b, c]);
+        let unknown = WorkspaceId(999);
+        for (from, to) in [(a, unknown), (unknown, a), (unknown, unknown)] {
+            assert!(matches!(
+                engine.move_workspace(from, to),
+                Err(CoreError::NoSuchWorkspace(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn move_workspace_order_is_saved() {
+        let engine = Engine::new(EngineConfig::default());
+        let [a, _, c] = three_workspaces(&engine);
+        let pane = engine
+            .spawn(SpawnRequest {
+                workspace: Some(c),
+                ..sh("sleep 5")
+            })
+            .unwrap();
+        engine.rename_pane(pane, "in c".into()).unwrap();
+        engine.move_workspace(c, a).unwrap();
+        let (workspaces, panes) = engine.saved();
+        let names: Vec<&str> = workspaces.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["c", "main", "b"]);
+        assert_eq!(workspaces[panes[0].workspace].name, "c");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn move_workspace_keeps_new_ones_last() {
+        let engine = Engine::new(EngineConfig::default());
+        let [a, b, c] = three_workspaces(&engine);
+        engine.move_workspace(c, a).unwrap();
+        let d = engine.create_workspace(None, None);
+        assert_eq!(workspace_order(&engine), [c, a, b, d]);
+    }
+
+    #[test]
+    fn move_workspace_sets_the_default() {
+        let engine = Engine::new(EngineConfig::default());
+        let [a, _, c] = three_workspaces(&engine);
+        engine.move_workspace(c, a).unwrap();
+        let pane = engine.spawn(sh("sleep 5")).unwrap();
+        let info = engine.panes().into_iter().find(|p| p.id == pane).unwrap();
+        assert_eq!(info.workspace, c);
         engine.shutdown();
     }
 

@@ -237,8 +237,9 @@ running until the state matches or the pane goes away
   ([ADR 0018](decisions/0018-manual-splits.md)); scroll and diff apply to the focused
   tile only. Mouse: click/wheel/passthrough/divider drag
   ([ADR 0014](decisions/0014-mouse-support.md)), drag to sort the sidebar
-  ([ADR 0086](decisions/0086-sidebar-drag-sort.md)), and drag to copy a pane's text, done
-  in the client from a frozen copy of its screen
+  ([ADR 0086](decisions/0086-sidebar-drag-sort.md)) or the workspace bar
+  ([ADR 0087](decisions/0087-workspace-drag-sort.md)), and drag to copy a pane's text,
+  done in the client from a frozen copy of its screen
   ([ADR 0022](decisions/0022-copy-selection.md)).
 - A restored pane starts with an empty screen, and only Claude resumes its
   conversation ([ADR 0008](decisions/0008-session-restore.md)).

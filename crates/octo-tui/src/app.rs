@@ -604,6 +604,18 @@ pub struct SidebarDrag {
     pub over: Option<PaneId>,
 }
 
+/// A drag in the workspace bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceDrag {
+    /// The workspace being dragged.
+    pub workspace: WorkspaceId,
+    /// The workspace whose place it would take if released now.
+    pub over: Option<WorkspaceId>,
+    /// Whether releasing opens its menu: it was already current when pressed
+    /// and the pointer has not left its entry.
+    menu: bool,
+}
+
 /// How the sidebar (and `n`/`p`) order the panes of a workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidebarOrder {
@@ -839,6 +851,8 @@ pub struct App {
     drag: Option<(usize, Rect)>,
     /// An agent being dragged in the sidebar to a new place.
     pub sidebar_drag: Option<SidebarDrag>,
+    /// A workspace being dragged in the bar to a new place.
+    pub workspace_drag: Option<WorkspaceDrag>,
     /// Text being selected with the mouse.
     pub selection: Option<Selection>,
     /// Mouse capture is on for the whole session.
@@ -860,7 +874,7 @@ impl App {
             .map(|info| PaneEntry::new(info, Size::DEFAULT))
             .collect();
         let mut workspaces = welcome.workspaces;
-        workspaces.sort_by_key(|w| w.id);
+        workspaces.sort_by_key(|w| (w.order, w.id));
         let current = workspaces.first().map_or(WorkspaceId(1), |w| w.id);
         let first = panes
             .iter()
@@ -918,6 +932,7 @@ impl App {
             home: std::env::var("HOME").ok().filter(|h| !h.is_empty()),
             drag: None,
             sidebar_drag: None,
+            workspace_drag: None,
             selection: None,
             search: None,
             mouse,
@@ -1517,11 +1532,10 @@ impl App {
                 let id = info.id;
                 match self.workspaces.iter_mut().find(|w| w.id == id) {
                     Some(w) => *w = info,
-                    None => {
-                        self.workspaces.push(info);
-                        self.workspaces.sort_by_key(|w| w.id);
-                    }
+                    None => self.workspaces.push(info),
                 }
+                // A move changes the order of workspaces already listed.
+                self.workspaces.sort_by_key(|w| (w.order, w.id));
                 if self.pending_workspace == Some(id) {
                     self.pending_workspace = None;
                     self.open_new_workspace(id);
@@ -3196,6 +3210,30 @@ impl App {
                 _ => {}
             }
         }
+        if let Some(drag) = self.workspace_drag {
+            match ev.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    let (over, left) = match target {
+                        Some(Target::Workspace(id)) if id == drag.workspace => (None, false),
+                        Some(Target::Workspace(id)) => (Some(id), true),
+                        _ => (None, true),
+                    };
+                    self.workspace_drag = Some(WorkspaceDrag {
+                        over,
+                        menu: drag.menu && !left,
+                        ..drag
+                    });
+                    return Vec::new();
+                }
+                MouseEventKind::Up(_) => {
+                    self.workspace_drag = None;
+                    return self.drop_workspace(drag, target);
+                }
+                // The release was lost; this press starts over.
+                MouseEventKind::Down(_) => self.workspace_drag = None,
+                _ => {}
+            }
+        }
         if ev.kind == MouseEventKind::Down(MouseButton::Left)
             && let Some(Target::Divider { index, area }) = target
             && matches!(self.mode, Mode::Normal | Mode::Scroll | Mode::Diff)
@@ -3284,11 +3322,17 @@ impl App {
         if !matches!(self.mode, Mode::Normal | Mode::Scroll | Mode::Diff) {
             return Vec::new();
         }
+        // The current workspace's menu waits for the release: see
+        // `drop_workspace`.
+        if let Some(Target::Workspace(id)) = target {
+            self.workspace_drag = Some(WorkspaceDrag {
+                workspace: id,
+                over: None,
+                menu: id == self.current,
+            });
+        }
         let actions = match target {
-            Some(Target::Workspace(id)) if id == self.current => {
-                self.open_menu(MenuFor::Workspace(id))
-            }
-            Some(Target::Workspace(id)) => {
+            Some(Target::Workspace(id)) if id != self.current => {
                 // Leaving scroll mode is queued by `switch_workspace`.
                 self.switch_workspace(id);
                 self.take_actions()
@@ -3317,6 +3361,28 @@ impl App {
             self.sidebar_drag = Some(SidebarDrag { pane, over: None });
         }
         actions
+    }
+
+    /// Ends a drag in the workspace bar, released over `target`.
+    fn drop_workspace(&mut self, drag: WorkspaceDrag, target: Option<Target>) -> Vec<Action> {
+        let listed = |id| self.workspaces.iter().any(|w| w.id == id);
+        if let Some(to) = drag.over {
+            return if listed(drag.workspace) && listed(to) {
+                vec![Action::Send(ClientMsg::MoveWorkspace {
+                    workspace: drag.workspace,
+                    to,
+                })]
+            } else {
+                Vec::new()
+            };
+        }
+        if drag.menu
+            && target == Some(Target::Workspace(drag.workspace))
+            && matches!(self.mode, Mode::Normal | Mode::Scroll | Mode::Diff)
+        {
+            return self.open_menu(MenuFor::Workspace(drag.workspace));
+        }
+        Vec::new()
     }
 
     /// Whether `pane` can take part in a sidebar drag: an agent of the current
@@ -4400,6 +4466,7 @@ mod tests {
             id: WorkspaceId(id),
             name: name.into(),
             cwd: None,
+            order: id,
         }
     }
 
@@ -5526,6 +5593,31 @@ mod tests {
             mouse(&mut a, click, Some(Target::HelpOutside)),
             Mode::Normal
         );
+    }
+
+    #[test]
+    fn workspaces_follow_the_manual_order() {
+        let mut a = two_workspaces();
+        a.on_server(ServerMsg::WorkspaceAdded(ws(3, "three")));
+        let listed = |a: &App| a.workspaces.iter().map(|w| w.id.0).collect::<Vec<_>>();
+        // Workspace 3 takes the first place; the others shift right.
+        for (id, order) in [(3, 1), (1, 2), (2, 3)] {
+            a.on_server(ServerMsg::WorkspaceUpdated(WorkspaceInfo {
+                order,
+                ..ws(id, "moved")
+            }));
+        }
+        assert_eq!(listed(&a), vec![3, 1, 2]);
+        assert_eq!(a.current, WorkspaceId(1), "a move switches nothing");
+
+        command(&mut a, '1');
+        assert_eq!(a.current, WorkspaceId(3));
+        command(&mut a, '3');
+        assert_eq!(a.current, WorkspaceId(2));
+        command(&mut a, ')');
+        assert_eq!(a.current, WorkspaceId(3));
+        command(&mut a, '(');
+        assert_eq!(a.current, WorkspaceId(2));
     }
 
     #[test]
@@ -7232,6 +7324,80 @@ mod tests {
         assert_eq!(a.focused(), Some(PaneId(2)));
     }
 
+    fn release() -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            ..click()
+        }
+    }
+
+    /// Presses and releases on the bar entry of workspace `id`.
+    fn click_workspace(a: &mut App, id: u32) {
+        let target = Some(Target::Workspace(WorkspaceId(id)));
+        a.on_mouse(click(), target);
+        a.on_mouse(release(), target);
+    }
+
+    /// Presses on workspace `from`, drags through `path` and releases on its
+    /// last step.
+    fn drag_workspace(a: &mut App, from: u32, path: &[Option<u32>]) -> Vec<Action> {
+        let entry = |id: u32| Target::Workspace(WorkspaceId(id));
+        let drag = MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            ..click()
+        };
+        let mut actions = a.on_mouse(click(), Some(entry(from)));
+        for step in path {
+            actions.extend(a.on_mouse(drag, step.map(entry)));
+        }
+        let last = path.last().copied().flatten();
+        actions.extend(a.on_mouse(release(), last.map(entry)));
+        actions
+    }
+
+    #[test]
+    fn workspace_drag_moves_it() {
+        let moved = |workspace, to| {
+            vec![Action::Send(ClientMsg::MoveWorkspace {
+                workspace: WorkspaceId(workspace),
+                to: WorkspaceId(to),
+            })]
+        };
+        let mut a = two_workspaces();
+        assert_eq!(drag_workspace(&mut a, 1, &[Some(2)]), moved(1, 2));
+        assert_eq!(a.mode, Mode::Normal);
+        assert!(a.workspace_drag.is_none());
+        // Dragging another one switches to it at the press.
+        assert_eq!(drag_workspace(&mut a, 2, &[Some(1)]), moved(2, 1));
+        assert_eq!(a.current, WorkspaceId(2));
+    }
+
+    #[test]
+    fn workspace_drag_outside_cancels() {
+        let mut a = two_workspaces();
+        assert!(drag_workspace(&mut a, 1, &[Some(2), None]).is_empty());
+        assert_eq!(a.mode, Mode::Normal);
+        assert!(a.workspace_drag.is_none());
+    }
+
+    #[test]
+    fn workspace_drag_and_back_opens_no_menu() {
+        let mut a = two_workspaces();
+        assert!(drag_workspace(&mut a, 1, &[None, Some(1)]).is_empty());
+        assert_eq!(a.mode, Mode::Normal);
+        // Moving within the entry is still a click.
+        drag_workspace(&mut a, 1, &[Some(1)]);
+        assert!(matches!(a.mode, Mode::Menu { .. }));
+    }
+
+    #[test]
+    fn click_other_workspace_opens_no_menu() {
+        let mut a = two_workspaces();
+        click_workspace(&mut a, 2);
+        assert_eq!(a.current, WorkspaceId(2));
+        assert_eq!(a.mode, Mode::Normal);
+    }
+
     #[test]
     fn click_current_workspace_opens_menu() {
         let mut a = two_workspaces();
@@ -7239,8 +7405,10 @@ mod tests {
         a.on_mouse(click(), Some(Target::Workspace(WorkspaceId(2))));
         assert_eq!(a.current, WorkspaceId(2));
         assert_eq!(a.mode, Mode::Normal);
+        a.on_mouse(release(), Some(Target::Workspace(WorkspaceId(2))));
+        assert_eq!(a.mode, Mode::Normal);
         // The current one opens the menu.
-        a.on_mouse(click(), Some(Target::Workspace(WorkspaceId(2))));
+        click_workspace(&mut a, 2);
         assert_eq!(
             a.mode,
             Mode::Menu {
@@ -7347,7 +7515,7 @@ mod tests {
             selected,
         };
         let mut a = two_workspaces();
-        a.on_mouse(click(), Some(Target::Workspace(WorkspaceId(1))));
+        click_workspace(&mut a, 1);
         a.on_mouse(moved, Some(Target::MenuItem(1)));
         assert_eq!(a.mode, at(1));
         // Leaving the menu keeps the last selection.
@@ -7360,7 +7528,7 @@ mod tests {
     #[test]
     fn workspace_menu_rename_starts_from_the_name() {
         let mut a = two_workspaces();
-        a.on_mouse(click(), Some(Target::Workspace(WorkspaceId(1))));
+        click_workspace(&mut a, 1);
         a.on_mouse(click(), Some(Target::MenuItem(0)));
         assert_eq!(a.mode, Mode::Prompt(PromptFor::Rename(WorkspaceId(1))));
         assert_eq!(a.input, "main");
@@ -7377,7 +7545,7 @@ mod tests {
     #[test]
     fn workspace_menu_close_asks_first() {
         let mut a = two_workspaces();
-        a.on_mouse(click(), Some(Target::Workspace(WorkspaceId(1))));
+        click_workspace(&mut a, 1);
         a.on_mouse(click(), Some(Target::MenuItem(1)));
         assert_eq!(
             a.mode,
@@ -7394,7 +7562,7 @@ mod tests {
     #[test]
     fn workspace_menu_keys() {
         let mut a = two_workspaces();
-        a.on_mouse(click(), Some(Target::Workspace(WorkspaceId(1))));
+        click_workspace(&mut a, 1);
         a.on_key(press(KeyCode::Down));
         a.on_key(press(KeyCode::Down));
         assert_eq!(
@@ -7410,11 +7578,11 @@ mod tests {
             Mode::Confirm(Pending::CloseWorkspace(WorkspaceId(1)))
         );
         a.on_key(press(KeyCode::Esc));
-        a.on_mouse(click(), Some(Target::Workspace(WorkspaceId(1))));
+        click_workspace(&mut a, 1);
         a.on_key(press(KeyCode::Char('r')));
         assert_eq!(a.mode, Mode::Prompt(PromptFor::Rename(WorkspaceId(1))));
         a.on_key(press(KeyCode::Esc));
-        a.on_mouse(click(), Some(Target::Workspace(WorkspaceId(1))));
+        click_workspace(&mut a, 1);
         a.on_key(press(KeyCode::Esc));
         assert_eq!(a.mode, Mode::Normal);
     }
@@ -7422,7 +7590,7 @@ mod tests {
     #[test]
     fn workspace_menu_closes_when_its_workspace_goes() {
         let mut a = two_workspaces();
-        a.on_mouse(click(), Some(Target::Workspace(WorkspaceId(1))));
+        click_workspace(&mut a, 1);
         a.on_server(ServerMsg::WorkspaceRemoved {
             workspace: WorkspaceId(2),
         });

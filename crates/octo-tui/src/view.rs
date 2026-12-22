@@ -993,6 +993,30 @@ fn draw_bar(f: &mut Frame, app: &App, bar: Rect) {
             surface.fg(theme.tab)
         };
         f.render_widget(Paragraph::new(Span::styled(label, style)), rect);
+        draw_bar_drop_marker(f, app, id, rect);
+    }
+}
+
+/// While a workspace is dragged, marks the trailing space of the entry it
+/// would take the place of, pointing the way it would move.
+fn draw_bar_drop_marker(f: &mut Frame, app: &App, id: WorkspaceId, rect: Rect) {
+    let Some(drag) = app.workspace_drag else {
+        return;
+    };
+    if drag.over != Some(id) || rect.is_empty() {
+        return;
+    }
+    let at = |id| app.workspaces.iter().position(|w| w.id == id);
+    let (Some(from), Some(to)) = (at(drag.workspace), at(id)) else {
+        return;
+    };
+    let mark = if to < from { "◂" } else { "▸" };
+    // The current entry is filled with the accent: there the mark keeps the
+    // entry's own color, or it would not show.
+    let cell = &mut f.buffer_mut()[(rect.right() - 1, rect.y)];
+    cell.set_symbol(mark);
+    if id != app.current {
+        cell.set_fg(app.theme().accent);
     }
 }
 
@@ -4170,6 +4194,7 @@ mod tests {
                     id: octo_protocol::WorkspaceId(1),
                     name: "main".into(),
                     cwd: None,
+                    order: 1,
                 }],
                 panes: vec![PaneInfo {
                     id: PaneId(1),
@@ -4328,6 +4353,7 @@ mod tests {
                     id: octo_protocol::WorkspaceId(1),
                     name: "main".into(),
                     cwd: None,
+                    order: 1,
                 }],
                 panes: vec![PaneInfo {
                     id: PaneId(1),
@@ -4434,6 +4460,7 @@ mod tests {
             id: octo_protocol::WorkspaceId(2),
             name: "other".into(),
             cwd: None,
+            order: 2,
         });
         assert!(app.show_bar());
         let shown = screen(&app, 100, 20);
@@ -4680,6 +4707,7 @@ mod tests {
             id: WorkspaceId(2),
             name: "two".into(),
             cwd: None,
+            order: 2,
         }));
         assert!(!screen(&app, 110, 20).contains(TAGLINE));
         app.switch_workspace(WorkspaceId(2));
@@ -5286,6 +5314,7 @@ mod tests {
             id: WorkspaceId(2),
             name: "elsewhere".into(),
             cwd: None,
+            order: 2,
         });
         touch(&mut app, 2, 1, "one.rs");
         command(&mut app, 'F');
@@ -5423,6 +5452,7 @@ mod tests {
 
         let mut second = app.workspaces[0].clone();
         second.id = octo_protocol::WorkspaceId(2);
+        second.order = 2;
         second.name = "other".into();
         app.workspaces.push(second);
         command(&mut app, ',');
@@ -6665,6 +6695,7 @@ mod tests {
                     id: octo_protocol::WorkspaceId(1),
                     name: "main".into(),
                     cwd: None,
+                    order: 1,
                 }],
                 panes,
                 profiles: vec![],
@@ -6684,6 +6715,7 @@ mod tests {
                 id: WorkspaceId(2),
                 name: "two".into(),
                 cwd: None,
+                order: 2,
             },
         ));
         app
@@ -6804,6 +6836,13 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         app.on_mouse(ev, target);
+        let release = ratatui::crossterm::event::MouseEvent {
+            kind: ratatui::crossterm::event::MouseEventKind::Up(
+                ratatui::crossterm::event::MouseButton::Left,
+            ),
+            ..ev
+        };
+        app.on_mouse(release, target);
         assert!(matches!(app.mode, Mode::Menu { .. }));
         // Border on row 1, entries on rows 2 and 3.
         assert_eq!(hit(&app, screen, 2, 2), Some(Target::MenuItem(0)));
@@ -6844,6 +6883,56 @@ mod tests {
         );
         // The status line is nothing.
         assert_eq!(hit(&app, screen, 50, 19), None);
+    }
+
+    #[test]
+    fn workspace_drag_marks_the_drop_entry() {
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let left = MouseButton::Left;
+        let screen = Rect::new(0, 0, 120, 20);
+        let send = |app: &mut App, kind, column| {
+            let ev = MouseEvent {
+                kind,
+                column,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            };
+            let target = hit(app, screen, column, 0);
+            app.on_mouse(ev, target)
+        };
+        let marks = |app: &App| {
+            let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
+            term.draw(|f| draw(f, app)).unwrap();
+            let buf = term.backend().buffer();
+            (0..buf.area.width)
+                .filter_map(|x| {
+                    let symbol = buf[(x, 0)].symbol();
+                    (symbol == "◂" || symbol == "▸").then(|| (symbol.to_owned(), x))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut app = with_bar();
+        app.on_server(octo_protocol::ServerMsg::WorkspaceAdded(
+            octo_protocol::WorkspaceInfo {
+                id: WorkspaceId(3),
+                name: "three".into(),
+                cwd: None,
+                order: 3,
+            },
+        ));
+        let entries = bar_entries(&app, layout(screen, true, true).bar.unwrap());
+        let (first, last) = (entries[0].1, entries[2].1);
+
+        for (from, to, mark) in [(first, last, "▸"), (last, first, "◂")] {
+            send(&mut app, MouseEventKind::Down(left), from.x);
+            assert_eq!(marks(&app), []);
+            send(&mut app, MouseEventKind::Drag(left), to.x);
+            assert_eq!(marks(&app), [(mark.to_owned(), to.right() - 1)]);
+            let actions = send(&mut app, MouseEventKind::Up(left), to.x);
+            assert_eq!(actions.len(), 1);
+            assert_eq!(marks(&app), []);
+        }
     }
 
     #[test]
@@ -7489,6 +7578,7 @@ mod tests {
             id: WorkspaceId(2),
             name: "website".into(),
             cwd: None,
+            order: 2,
         }));
         let mut third = app.panes[0].info.clone();
         third.id = PaneId(3);

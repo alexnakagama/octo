@@ -330,6 +330,8 @@ pub struct WorkspaceInfo {
     pub name: String,
     /// Default working directory for agents spawned in this workspace.
     pub cwd: Option<String>,
+    /// Its place among the workspaces; ties go by `id`.
+    pub order: u32,
 }
 
 /// Where one item of an agent's todo list stands.
@@ -751,6 +753,12 @@ pub enum ClientMsg {
     MovePane {
         pane: PaneId,
         to: PaneId,
+    },
+    /// Move `workspace` to the place of `to`; those in between shift by one.
+    /// Each workspace that moved gets a [`ServerMsg::WorkspaceUpdated`].
+    MoveWorkspace {
+        workspace: WorkspaceId,
+        to: WorkspaceId,
     },
 }
 

@@ -1762,3 +1762,34 @@ async fn move_pane_reaches_clients() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn move_workspace_reaches_clients() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let ServerMsg::WorkspaceCreated { workspace } = ctl
+        .request(&ClientMsg::CreateWorkspace {
+            name: Some("second".into()),
+            cwd: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected WorkspaceCreated")
+    };
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+
+    let msg = ClientMsg::MoveWorkspace {
+        workspace,
+        to: WorkspaceId(1),
+    };
+    assert_eq!(ctl.request(&msg).await.unwrap(), ServerMsg::Ok);
+    recv_until(
+        &mut attach,
+        |m| matches!(m, ServerMsg::WorkspaceUpdated(w) if w.id == workspace && w.order == 1),
+    )
+    .await;
+    let (_conn, welcome) = connect(&socket, ClientKind::Attach).await.unwrap();
+    let names: Vec<_> = welcome.workspaces.iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(names, ["second", "main"]);
+}

@@ -1,3 +1,5 @@
+Status: done 2026-12-22
+
 # Drag to sort workspaces
 **Goal:** Drag a name left or right in the workspace bar to set its place; the daemon keeps it.   **ADR:** new 0087 (task 6); amends 0014, 0015. Pattern: [ADR 0086](../../decisions/0086-sidebar-drag-sort.md)
 
