@@ -54,8 +54,8 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 - How full an agent's context window is, as a bar such as `▰▰▰▰▱ 62%` (Claude Code
   and Codex), in the sidebar, the overview and the phone view.
 - A brief glow when an agent starts waiting, finishes or fails.
-- A small octopus at the bottom of the sidebar, one arm per agent, posed and colored
-  by its state (shown when there is room).
+- A one-line count of agents by state at the bottom of the sidebar (shown when there
+  is room).
 - An **attention queue**: one key jumps to whoever has waited longest.
 - An **overview** with a card per agent. Reply or answer a permission prompt from there.
 - A **file view** (prefix `F`) of the files being changed, which agents are on each
@@ -111,7 +111,7 @@ Each [release](https://github.com/alexnakagama/octo/releases/latest) has archive
 for x86_64 and aarch64, on Linux (static) and macOS.
 
 ```sh
-VERSION=v0.15.3
+VERSION=v0.16.0
 TARGET=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl,
                                    #    x86_64-apple-darwin, aarch64-apple-darwin
 curl -LO "https://github.com/alexnakagama/octo/releases/download/$VERSION/octo-$VERSION-$TARGET.tar.gz"
@@ -158,6 +158,10 @@ The panes come back at the next start.
 | waiting | It needs you: a question, a permission prompt or a finished turn |
 | idle    | Nothing going on                         |
 | exited  | The process ended                        |
+
+An agent stops waiting when you type, paste or click in its pane. If it only finished
+its turn, moving the focus to or away from it is enough. Moving the mouse or turning
+the wheel over it changes nothing.
 
 **Claude Code** and **Codex** need no setup: octo passes the hooks on the command
 line, and your settings files aren't touched. See [Codex](docs/agents.md#codex) for
@@ -281,7 +285,7 @@ away_digest_min = 5           # minutes away before the "While you were away"
                               # list opens on reattaching; 0 never opens it
 mouse = true
 nerd_font = false             # powerline status line; needs a Nerd Font
-animations = true             # state-change glow; the logo's wave and blink, the sidebar octopus's motion
+animations = true             # state-change glow; the logo's wave and blink
 update_check = true           # look for a newer release once an hour
 icons = "unicode"             # agent icons next to names, or "off"
 agent_hooks = true            # inject Claude Code hooks
