@@ -37,6 +37,7 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 - [Keys](#keys)
 - [Reviewing and shipping work](#reviewing-and-shipping-work)
 - [Command line](#command-line)
+- [Remote sessions](#remote-sessions)
 - [Configuration](#configuration)
 - [How it works](#how-it-works)
 - [Known limits](#known-limits)
@@ -90,6 +91,7 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 **Terminal comforts**
 
 - Mouse support, scrollback search and copy over SSH (OSC 52).
+- [Remote sessions](#remote-sessions): the UI here, the agents on another machine.
 - Command palette and six themes.
 - A scriptable CLI: `new`, `send`, `wait`, `capture`, `diff`, `ls --json`.
 
@@ -271,6 +273,43 @@ pane, 2 on timeout and 3 if the agent exited.
 
 Use `--session <name>` (or `OCTO_SESSION`) to keep separate sets of agents, each
 with its own daemon.
+
+## Remote sessions
+
+```sh
+octo --host devbox                    # the UI here, the agents on devbox
+octo --host devbox ls                 # other commands run there too
+octo --host devbox new claude --cwd code/api -p "fix the failing test"
+```
+
+octo reaches the other machine with `ssh`, so ports, users and jump hosts come from
+`~/.ssh/config`. It opens no network port of its own.
+
+**Set up the other machine.** Install octo there, in `~/.local/bin`, `~/.cargo/bin` or
+on your login shell's `PATH`, along with the agents you want to run. octo never
+installs or upgrades it for you. Use the same version on both machines.
+
+**Log in with a key or `ssh-agent`.** The first connection can ask for a password, but
+reconnecting can't.
+
+If the connection drops, the UI reconnects by itself and keeps your splits and unsent
+review comments. Until then only `Ctrl-B d` (detach) works, and other keys are
+discarded. The agents keep running on the other machine.
+
+- The prefix, theme and icons come from this machine's config. Profiles, `[web]` and
+  `[push]` come from the other one's.
+- Paths are the other machine's. New agents start in its home directory when no pane
+  or workspace folder applies. A relative `--cwd` is relative to that home; your local
+  shell expands an unquoted `~` to the wrong one.
+
+> [!NOTE]
+> Remote sessions have not yet been tried between two real machines
+> ([ADR 0089](docs/decisions/0089-remote-sessions.md)). If agents are gone after your
+> last SSH login to a Linux host ends, run `loginctl enable-linger` there.
+
+After a drop, the other machine can think you are still attached, which holds back its
+notifications and the "While you were away" list. Setting `ClientAliveInterval` in
+its `sshd_config` shortens that.
 
 ## Configuration
 
@@ -480,6 +519,10 @@ More in [Architecture](docs/architecture.md) and the
 - "Catch me up" has nothing to show for a restored or restarted agent until its first
   hook.
 - Inside tmux only the bell gets through, not desktop notifications.
+- A remote session shows one host per window, and a stalled link can freeze the UI
+  for about 15 seconds.
+- Ctrl-C on `octo --host <host> wait` can leave the `wait` running on the host until it
+  finishes.
 
 ## Development
 

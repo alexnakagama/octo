@@ -50,7 +50,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0082](decisions/0082-welcome-launchpad.md) (welcome launchpad),
 [0083](decisions/0083-catch-me-up.md) (catch me up),
 [0084](decisions/0084-sidebar-mascot.md) (sidebar mascot),
-[0085](decisions/0085-sidebar-summary.md) (sidebar summary line, replaces the mascot).
+[0085](decisions/0085-sidebar-summary.md) (sidebar summary line, replaces the mascot),
+[0089](decisions/0089-remote-sessions.md) (remote sessions).
 
 ## Processes
 
@@ -82,6 +83,11 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
   `[web] reply` is on ([ADR 0052](decisions/0052-phone-reply.md)).
 - A client and daemon with different `PROTOCOL_VERSION`s refuse each other.
   `octo kill-server` still works then: it sends the daemon SIGTERM.
+- With `--host`, the client runs `ssh`, which runs `octo proxy` on the other machine;
+  the proxy prints a one-line preamble and then copies bytes between stdio and the
+  daemon's socket. Commands other than attach are forwarded whole over `ssh`. A lost
+  link is retried, and the UI resyncs from the new `Welcome` and snapshots
+  ([ADR 0089](decisions/0089-remote-sessions.md)).
 
 ## Crates
 
@@ -90,9 +96,9 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 | `octo-protocol` | `ClientMsg`/`ServerMsg`, framing, `PROTOCOL_VERSION`, paths | `src/messages.rs`, `src/frame.rs` |
 | `octo-core`     | `Engine`: panes, PTYs, vt100 per pane, agent state, git worktrees (diff, merge, update, discard, pull requests), what the welcome screen says about a folder, the saved-panes file, workspaces | `src/engine.rs`, `src/pane.rs`, `src/worktree.rs`, `src/pr.rs`, `src/launch.rs`, `src/manifest.rs` |
 | `octo-server`   | Socket listener, one task per connection, resync, periodic tasks, phone view | `src/lib.rs` (`run`), `src/connection.rs`, `src/web.rs` |
-| `octo-client`   | Connect + handshake, autostart, typed send/recv             | `src/lib.rs` |
+| `octo-client`   | Connect + handshake (local socket or `ssh`), autostart, typed send/recv | `src/lib.rs`, `src/remote.rs` |
 | `octo-tui`      | `App` state (pure), layout/drawing, diff view, key encoding, mirrors | `src/app.rs`, `src/view.rs`, `src/diff.rs`, `src/lib.rs` (`run`) |
-| `octo`          | CLI: attach, server, new, ls, send, wait, capture, diff, hook, statusline, kill-server | `src/main.rs`, `src/hook.rs`, `src/statusline.rs` |
+| `octo`          | CLI: attach, server, new, ls, send, wait, capture, diff, hook, statusline, kill-server, proxy | `src/main.rs`, `src/hook.rs`, `src/statusline.rs`, `src/proxy.rs` |
 
 ## Data flow
 

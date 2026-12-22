@@ -1,3 +1,6 @@
+Status: done 2026-12-22
+Task 9 closed at the user's request: tried over a localhost sshd only. A real network drop and agents surviving the last logout are unverified (ADR 0089).
+
 # Remote sessions
 **Goal:** `octo --host devbox` opens the UI on another machine's daemon over SSH and reconnects after a drop; every client command also takes `--host`.   **ADR:** builds on 0001, 0002 (snapshots), 0004; new 0089 at the end
 

@@ -1,8 +1,9 @@
 //! The `octo` command: attach (default), server, new, ls, hook, statusline,
-//! kill-server.
+//! kill-server, and the hidden proxy.
 
 mod config;
 mod hook;
+mod proxy;
 mod statusline;
 
 use std::ffi::OsString;
@@ -14,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
-use octo_client::{ClientError, connect, connect_or_start, server_pid};
+use octo_client::{ClientError, Remote, connect, connect_or_start, server_pid};
 use octo_protocol::{
     ClientKind, ClientMsg, ENV_PANE_ID, PaneId, PaneInfo, ServerMsg, SpawnRequest, WaitFor,
     WorkspaceId, WorkspaceInfo, paths,
@@ -41,6 +42,10 @@ struct Cli {
     /// How the UI notifies you that a pane is waiting: off, bell, osc9 or osc777.
     #[arg(long, global = true, env = "OCTO_NOTIFY", default_value = "osc777")]
     notify: NotifyStyle,
+
+    /// Use the session on another machine, reached with `ssh`.
+    #[arg(long, global = true)]
+    host: Option<String>,
 
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -77,6 +82,9 @@ enum Cmd {
         /// Workspace id or name to start the pane in (default: the first).
         #[arg(long)]
         workspace: Option<String>,
+        /// Directory to start in (default: the current one).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
         /// Command to run instead of the profile's.
         #[arg(last = true)]
         command: Vec<String>,
@@ -173,6 +181,13 @@ enum Cmd {
         #[arg(long)]
         forget: bool,
     },
+    /// Carry a remote client's connection over stdio (run by ssh).
+    #[command(hide = true)]
+    Proxy {
+        /// Start the daemon if none is running.
+        #[arg(long)]
+        start: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -221,22 +236,49 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(cli)) {
+    let is_proxy = matches!(cli.command, Some(Cmd::Proxy { .. }));
+    let code = match runtime.block_on(run(cli)) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("octo: {e:#}");
             ExitCode::FAILURE
         }
+    };
+    // The proxy can end with a thread still blocked reading stdin, which
+    // dropping the runtime would wait for.
+    if is_proxy {
+        runtime.shutdown_background();
     }
+    code
 }
 
 async fn run(cli: Cli) -> Result<ExitCode> {
     let socket = paths::socket_path(&cli.session);
     let command = cli.command.unwrap_or(Cmd::Attach);
+    let remote = match cli.host {
+        Some(host) => {
+            if !allows_host(&command) {
+                bail!("--host does not work with this command");
+            }
+            Some(Remote {
+                program: "ssh".into(),
+                host,
+                session: cli.session.clone(),
+            })
+        }
+        None => None,
+    };
+    // Everything but the UI runs whole on the other machine.
+    if let Some(remote) = &remote
+        && !matches!(command, Cmd::Attach)
+    {
+        return forward(remote).await;
+    }
     // A broken config stops everything but the commands that must keep
-    // working without it: agent hooks and stopping the daemon.
+    // working without it: agent hooks, stopping the daemon, and the proxy,
+    // which has no use for it.
     let config = match command {
-        Cmd::Hook { .. } | Cmd::Statusline { .. } | Cmd::KillServer { .. } => {
+        Cmd::Hook { .. } | Cmd::Statusline { .. } | Cmd::KillServer { .. } | Cmd::Proxy { .. } => {
             config::Config::default()
         }
         _ => config::load(&paths::config_path())?,
@@ -259,7 +301,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         } => capture(&socket, &pane, lines, scrollback).await,
         Cmd::Diff { pane } => diff(&socket, &pane).await,
         Cmd::Restart { pane, fresh } => restart(&socket, &pane, fresh).await,
-        Cmd::Attach => attach(&cli.session, &socket, cli.notify, config).await,
+        Cmd::Attach => attach(&cli.session, &socket, cli.notify, config, remote).await,
         Cmd::Server { daemon } => server(&cli.session, socket, daemon, config).await,
         Cmd::New {
             profile,
@@ -268,13 +310,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             prompt,
             issue,
             workspace,
+            cwd,
             command,
         } => {
             let req = new_request(
                 SpawnRequest {
                     command,
                     name,
-                    cwd: current_dir(),
+                    cwd: spawn_dir(cwd),
                     worktree,
                     prompt,
                     ..SpawnRequest::profile(profile)
@@ -305,6 +348,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             Ok(())
         }
+        Cmd::Proxy { start: true } => proxy::run(&socket, || start_daemon(&cli.session)).await,
+        Cmd::Proxy { start: false } => proxy::run(&socket, proxy::no_start).await,
     };
     result.map(|()| ExitCode::SUCCESS)
 }
@@ -457,6 +502,97 @@ fn current_dir() -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+/// Where `octo new` starts its agent: `--cwd`, else the current directory.
+fn spawn_dir(cwd: Option<PathBuf>) -> Option<String> {
+    match cwd {
+        // The daemon has its own current directory, so send a full path.
+        Some(dir) => Some(
+            std::path::absolute(&dir)
+                .unwrap_or(dir)
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        None => current_dir(),
+    }
+}
+
+/// Whether `--host` makes sense for `command`.
+fn allows_host(command: &Cmd) -> bool {
+    !matches!(
+        command,
+        Cmd::Server { .. } | Cmd::Hook { .. } | Cmd::Statusline { .. } | Cmd::Proxy { .. }
+    )
+}
+
+/// The arguments to run on the other machine: `args` without `--host`.
+fn forwarded_args(mut args: impl Iterator<Item = String>) -> Vec<String> {
+    let mut kept = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            kept.push(arg);
+            kept.extend(args);
+            break;
+        }
+        if arg == "--host" {
+            args.next();
+        } else if !arg.starts_with("--host=") {
+            kept.push(arg);
+        }
+    }
+    kept
+}
+
+/// Runs this same command line on the other machine. Returns its exit code.
+async fn forward(remote: &Remote) -> Result<ExitCode> {
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|arg| anyhow::anyhow!("argument {arg:?} is not valid UTF-8"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let status = remote
+        .command(&forwarded_args(args.into_iter()), false)
+        .stdin(Stdio::null())
+        .status()
+        .await
+        .context("could not run ssh")?;
+    let code = status.code().and_then(|code| u8::try_from(code).ok());
+    // The remote shell's "command not found".
+    if code == Some(127) {
+        eprintln!(
+            "octo: {:#}",
+            remote_error(&remote.host, ClientError::RemoteMissing)
+        );
+    }
+    Ok(code.map_or(ExitCode::FAILURE, ExitCode::from))
+}
+
+/// Installs octo where the remote command looks for it.
+const INSTALL: &str = "cargo install --git https://github.com/alexnakagama/octo --locked octo";
+
+/// Why the UI could not reach `host`, and what to do about it.
+fn remote_error(host: &str, error: ClientError) -> anyhow::Error {
+    match error {
+        ClientError::RemoteMissing => {
+            anyhow::anyhow!("octo is not installed on {host}. Install it there with: {INSTALL}")
+        }
+        ClientError::RemoteTooOld => anyhow::anyhow!(
+            "octo on {host} is too old for remote sessions. Update it there with: {INSTALL}"
+        ),
+        ClientError::Rejected(m) if m.starts_with("protocol mismatch") => {
+            // The server's own advice doesn't name the host.
+            let versions = m.split(". ").next().unwrap_or(&m);
+            anyhow::anyhow!(
+                "{host}: {versions} (this machine has octo {}). Run `octo --host {host} \
+                 kill-server`; if they still differ, install the same version on both.",
+                env!("CARGO_PKG_VERSION")
+            )
+        }
+        other => anyhow::anyhow!("{host}: {other}"),
+    }
+}
+
 /// Starts `octo server --daemon` for this session in the background.
 fn start_daemon(session: &str) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
@@ -469,19 +605,58 @@ fn start_daemon(session: &str) -> std::io::Result<()> {
         .map(drop)
 }
 
+/// How the UI gets back to `remote`. It never starts a daemon, so one stopped
+/// on purpose stays stopped, and never prompts, as that would draw over the UI.
+fn reconnect(remote: Remote) -> octo_tui::Reconnect {
+    Box::new(move || {
+        let remote = remote.clone();
+        Box::pin(async move {
+            remote
+                .connect(ClientKind::Attach, false, true)
+                .await
+                .map(|(conn, welcome, _)| (conn, welcome))
+        })
+    })
+}
+
 async fn attach(
     session: &str,
     socket: &Path,
     notify: NotifyStyle,
     config: config::Config,
+    remote: Option<Remote>,
 ) -> Result<()> {
     if std::env::var_os(ENV_PANE_ID).is_some() {
         bail!("already inside an octo pane; refusing to nest (unset {ENV_PANE_ID} to override)");
     }
-    let (conn, welcome) =
-        connect_or_start(socket, ClientKind::Attach, || start_daemon(session)).await?;
+    let (conn, welcome, cwd, remote) = match remote {
+        Some(remote) => {
+            let (conn, welcome, info) = remote
+                .connect(ClientKind::Attach, true, false)
+                .await
+                .map_err(|e| remote_error(&remote.host, e))?;
+            // A path from this machine would mean nothing there.
+            let cwd = Some(info.home.clone()).filter(|home| !home.is_empty());
+            let options = octo_tui::RemoteOptions {
+                host: remote.host.clone(),
+                home: info.home,
+                reconnect: reconnect(remote),
+            };
+            (conn, welcome, cwd, Some(options))
+        }
+        None => {
+            let (conn, welcome) =
+                connect_or_start(socket, ClientKind::Attach, || start_daemon(session)).await?;
+            (conn, welcome, current_dir(), None)
+        }
+    };
+    let host = remote.as_ref().map(|r| r.host.clone()).unwrap_or_default();
+    let on_host = match &remote {
+        Some(_) => format!(" on {host}"),
+        None => String::new(),
+    };
     let opts = octo_tui::TuiOptions {
-        cwd: current_dir(),
+        cwd,
         notify,
         prefix: config.prefix,
         mouse: config.mouse,
@@ -496,11 +671,15 @@ async fn attach(
         save_theme: Box::new(|name| {
             config::save_theme(&paths::config_path(), name).map_err(|e| format!("{e:#}"))
         }),
+        remote,
     };
     let exit = octo_tui::run(conn, welcome, opts).await?;
     match exit {
-        octo_tui::Exit::Detached => println!("[detached from session `{session}`]"),
-        octo_tui::Exit::ServerClosed => println!("[server for session `{session}` exited]"),
+        octo_tui::Exit::Detached => println!("[detached from session `{session}`{on_host}]"),
+        octo_tui::Exit::ServerClosed => {
+            println!("[server for session `{session}`{on_host} exited]")
+        }
+        octo_tui::Exit::Refused(error) => return Err(remote_error(&host, error)),
     }
     Ok(())
 }
@@ -932,6 +1111,59 @@ mod tests {
         assert_eq!((req.issue, req.worktree), (Some(142), true));
         let req = new_request(SpawnRequest::profile("claude"), None);
         assert_eq!((req.issue, req.worktree), (None, false));
+    }
+
+    #[test]
+    fn host_is_dropped_from_the_forwarded_arguments() {
+        let forwarded = |line: &str| forwarded_args(line.split(' ').map(str::to_owned)).join(" ");
+        assert_eq!(forwarded("--host box ls --json"), "ls --json");
+        assert_eq!(forwarded("ls --host=box -s work"), "ls -s work");
+        assert_eq!(
+            forwarded("new --host box -- ssh --host other"),
+            "new -- ssh --host other"
+        );
+    }
+
+    #[test]
+    fn host_is_refused_for_commands_that_only_run_here() {
+        let allowed = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(cli.host.as_deref(), Some("box"));
+            allows_host(&cli.command.unwrap_or(Cmd::Attach))
+        };
+        assert!(allowed(&["octo", "--host", "box"]));
+        assert!(allowed(&["octo", "kill-server", "--host=box"]));
+        for command in ["server", "statusline", "proxy"] {
+            assert!(!allowed(&["octo", command, "--host", "box"]), "{command}");
+        }
+        assert!(!allowed(&["octo", "--host", "box", "hook", "idle"]));
+    }
+
+    #[test]
+    fn host_errors_name_the_host_and_the_fix() {
+        let text = |e| remote_error("box", e).to_string();
+        assert!(text(ClientError::RemoteMissing).contains("on box. Install it there with: cargo"));
+        let mismatch = text(ClientError::Rejected(
+            "protocol mismatch: client v9, server v8. Restart the server with `octo kill-server`."
+                .to_owned(),
+        ));
+        assert!(mismatch.contains("client v9, server v8"), "{mismatch}");
+        assert!(
+            mismatch.contains("`octo --host box kill-server`"),
+            "{mismatch}"
+        );
+        assert_eq!(
+            text(ClientError::Ssh("Permission denied".to_owned())),
+            "box: ssh failed: Permission denied"
+        );
+    }
+
+    #[test]
+    fn new_starts_in_the_given_directory_or_the_current_one() {
+        assert_eq!(spawn_dir(None), current_dir());
+        assert_eq!(spawn_dir(Some("/srv/app".into())), Some("/srv/app".into()));
+        let relative = spawn_dir(Some("app".into())).unwrap();
+        assert!(Path::new(&relative).is_absolute(), "{relative}");
     }
 
     #[test]

@@ -44,10 +44,13 @@ pub use theme::Theme;
 pub use todo::count as todo_count;
 pub use view::pr_label;
 
+use std::future::Future;
 use std::io::{self, Write};
+use std::pin::Pin;
 use std::time::Duration;
 
-use octo_client::{Connection, Welcome};
+use octo_client::{ClientError, Connection, MsgReader, Welcome};
+use octo_protocol::ServerMsg;
 use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -58,6 +61,7 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 use ratatui::layout::Rect;
 use tokio::sync::mpsc;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::app::{Action, App};
 
@@ -65,6 +69,24 @@ use crate::app::{Action, App};
 const TICK: Duration = Duration::from_millis(100);
 /// Max server messages applied before redrawing, so floods don't starve input.
 const MAX_BATCH: usize = 512;
+/// How long one attempt to reconnect may take.
+const RETRY_TIMEOUT: Duration = Duration::from_secs(15);
+/// The longest wait between two attempts, in seconds.
+const MAX_BACKOFF: u64 = 10;
+
+/// One attempt to reach the daemon again.
+pub type Reconnect = Box<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<(Connection, Welcome), ClientError>> + Send>>
+        + Send,
+>;
+
+/// What the UI needs to know when the daemon is on another machine.
+pub struct RemoteOptions {
+    pub host: String,
+    /// The home directory there.
+    pub home: String,
+    pub reconnect: Reconnect,
+}
 
 /// See [`TuiOptions::save_theme`].
 type SaveTheme = Box<dyn Fn(&str) -> Result<(), String> + Send>;
@@ -96,13 +118,68 @@ pub struct TuiOptions {
     /// Keeps the theme of this name for future sessions; the error is shown to
     /// the user. The client itself never touches files.
     pub save_theme: SaveTheme,
+    /// Set for a daemon on another machine: a lost connection is then
+    /// retried instead of ending the UI.
+    pub remote: Option<RemoteOptions>,
 }
 
 /// Why the TUI stopped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Exit {
     Detached,
     ServerClosed,
+    /// Reconnecting can't work until the user fixes something.
+    Refused(ClientError),
+}
+
+/// What a failed attempt to reconnect means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    Retry,
+    /// The daemon was stopped: the session is over.
+    ServerClosed,
+    Refused,
+}
+
+fn sort_failure(error: &ClientError) -> Failure {
+    match error {
+        ClientError::NotRunning => Failure::ServerClosed,
+        ClientError::Rejected(_) | ClientError::RemoteMissing | ClientError::RemoteTooOld => {
+            Failure::Refused
+        }
+        _ => Failure::Retry,
+    }
+}
+
+/// The wait before attempt `attempt`, counted from 0.
+fn backoff(attempt: u32) -> Duration {
+    let secs = 1u64.checked_shl(attempt).unwrap_or(MAX_BACKOFF);
+    Duration::from_secs(secs.min(MAX_BACKOFF))
+}
+
+type Attempts = JoinSet<Result<(Connection, Welcome), ClientError>>;
+
+fn retry(attempts: &mut Attempts, reconnect: &Reconnect, attempt: u32) {
+    let connect = reconnect();
+    attempts.spawn(async move {
+        tokio::time::sleep(backoff(attempt)).await;
+        tokio::time::timeout(RETRY_TIMEOUT, connect)
+            .await
+            .unwrap_or_else(|_| Err(ClientError::Ssh("timed out".to_owned())))
+    });
+}
+
+/// Server reads aren't cancel-safe; give them their own task.
+fn read_server(mut reader: MsgReader) -> (JoinHandle<()>, mpsc::Receiver<ServerMsg>) {
+    let (tx, rx) = mpsc::channel(1024);
+    let task = tokio::spawn(async move {
+        while let Ok(Some(msg)) = reader.recv().await {
+            if tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+    (task, rx)
 }
 
 /// Restores the terminal however the TUI exits.
@@ -127,7 +204,7 @@ impl Drop for TerminalGuard {
 }
 
 pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Result<Exit> {
-    let (mut reader, mut writer) = conn.into_split();
+    let (reader, writer) = conn.into_split();
     let mut terminal = ratatui::try_init()?;
     let keyboard_enhanced = supports_keyboard_enhancement().unwrap_or(false);
     let _guard = TerminalGuard { keyboard_enhanced };
@@ -155,15 +232,11 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
             }
         })?;
 
-    // Server reads aren't cancel-safe; give them their own task.
-    let (server_tx, mut server_rx) = mpsc::channel(1024);
-    let server_task = tokio::spawn(async move {
-        while let Ok(Some(msg)) = reader.recv().await {
-            if server_tx.send(msg).await.is_err() {
-                break;
-            }
-        }
-    });
+    let (mut server_task, mut server_rx) = read_server(reader);
+    // `None` while the connection is down.
+    let mut writer = Some(writer);
+    let mut attempts = Attempts::new();
+    let mut attempt = 0;
 
     let mut app = App::new(welcome, opts.cwd, opts.prefix, opts.mouse);
     app.sidebar_order = opts.sidebar_order;
@@ -173,6 +246,11 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
     app.diff_split = opts.diff_split;
     app.animations = opts.animations;
     app.icons = opts.icons;
+    let reconnect = opts.remote.map(|remote| {
+        app.host = Some(remote.host);
+        app.home = Some(remote.home).filter(|home| !home.is_empty());
+        remote.reconnect
+    });
     app.open_away_at_startup(opts.away_digest_min);
     // The shape the real terminal's cursor has now.
     let mut cursor_style = vt100::CursorStyle::Default;
@@ -207,6 +285,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
         terminal.draw(|f| view::draw(f, &app))?;
 
         let focused = app.focused();
+        let mut lost = false;
         tokio::select! {
             ev = input_rx.recv() => { match ev {
                 Some(Event::Key(key)) if key.kind != KeyEventKind::Release => {
@@ -223,14 +302,37 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
             }
             actions.extend(app.seen_since(focused));
             }
-            msg = server_rx.recv() => {
-                let Some(msg) = msg else { break 'main Exit::ServerClosed };
-                app.on_server(msg);
-                for _ in 0..MAX_BATCH {
-                    match server_rx.try_recv() {
-                        Ok(msg) => app.on_server(msg),
-                        Err(_) => break,
+            msg = server_rx.recv(), if writer.is_some() => {
+                if let Some(msg) = msg {
+                    app.on_server(msg);
+                    for _ in 0..MAX_BATCH {
+                        match server_rx.try_recv() {
+                            Ok(msg) => app.on_server(msg),
+                            Err(_) => break,
+                        }
                     }
+                } else {
+                    lost = true;
+                }
+            }
+            Some(outcome) = attempts.join_next() => {
+                let outcome = outcome.unwrap_or_else(|e| Err(io::Error::other(e).into()));
+                match outcome {
+                    Ok((conn, welcome)) => {
+                        let (reader, new_writer) = conn.into_split();
+                        (server_task, server_rx) = read_server(reader);
+                        writer = Some(new_writer);
+                        app.resync(welcome);
+                    }
+                    Err(error) => match (sort_failure(&error), &reconnect) {
+                        (Failure::Retry, Some(reconnect)) => {
+                            app.go_offline(error.to_string());
+                            attempt += 1;
+                            retry(&mut attempts, reconnect, attempt);
+                        }
+                        (Failure::Refused, _) => break 'main Exit::Refused(error),
+                        _ => break 'main Exit::ServerClosed,
+                    },
                 }
             }
             _ = tick.tick() => app.tick(),
@@ -239,9 +341,10 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
         actions.extend(app.take_actions());
         for action in actions {
             match action {
+                // Dropped while offline: sent late, it could do harm.
                 Action::Send(msg) => {
-                    if writer.send(&msg).await.is_err() {
-                        break 'main Exit::ServerClosed;
+                    if !lost && let Some(writer) = writer.as_mut() {
+                        lost = writer.send(&msg).await.is_err();
                     }
                 }
                 Action::SetMouseCapture(true) => execute!(io::stdout(), EnableMouseCapture)?,
@@ -262,8 +365,45 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
                 Action::Detach => break 'main Exit::Detached,
             }
         }
+        if lost {
+            let Some(reconnect) = &reconnect else {
+                break 'main Exit::ServerClosed;
+            };
+            server_task.abort();
+            writer = None;
+            app.go_offline("connection lost".to_owned());
+            attempt = 0;
+            retry(&mut attempts, reconnect, attempt);
+        }
     };
 
     server_task.abort();
     Ok(exit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_backs_off_up_to_ten_seconds() {
+        let waits: Vec<u64> = (0..6).map(|n| backoff(n).as_secs()).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 10, 10]);
+        assert_eq!(backoff(u32::MAX).as_secs(), 10);
+    }
+
+    #[test]
+    fn reconnect_errors_are_sorted() {
+        let cases = [
+            (ClientError::NotRunning, Failure::ServerClosed),
+            (ClientError::Rejected("no".into()), Failure::Refused),
+            (ClientError::RemoteMissing, Failure::Refused),
+            (ClientError::RemoteTooOld, Failure::Refused),
+            (ClientError::Ssh("unreachable".into()), Failure::Retry),
+            (ClientError::Closed, Failure::Retry),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(sort_failure(&error), expected, "{error}");
+        }
+    }
 }

@@ -755,6 +755,14 @@ pub struct Launch {
 }
 
 pub struct App {
+    /// The machine the daemon runs on; `None` when it is this one.
+    pub host: Option<String>,
+    /// Why the daemon can't be reached; set from [`App::go_offline`] until
+    /// [`App::resync`].
+    pub offline: Option<String>,
+    /// The prefix was the last key pressed while offline. Kept apart from
+    /// `mode`, which has to survive the outage.
+    offline_prefix: bool,
     /// Only while the workspace is empty.
     pub launch: Option<Launch>,
     /// What happened while no client was attached, kept for the session.
@@ -891,6 +899,9 @@ impl App {
             .map(|p| p.info.id);
         let empty = panes.is_empty() && !welcome.profiles.is_empty();
         let mut app = App {
+            host: None,
+            offline: None,
+            offline_prefix: false,
             launch: None,
             away: welcome.away,
             focused: first,
@@ -1422,6 +1433,64 @@ impl App {
             title: "octo".into(),
             body,
         });
+    }
+
+    /// The link to the daemon is down: nothing but detaching works until
+    /// [`App::resync`].
+    pub fn go_offline(&mut self, why: String) {
+        // Called again for each failed retry, which must not forget a prefix.
+        if self.offline.is_none() {
+            self.offline_prefix = self.mode == Mode::Prefix;
+            if self.offline_prefix {
+                self.mode = Mode::Normal;
+            }
+        }
+        self.offline = Some(why);
+        // The mouse events that would end these are ignored from now on.
+        self.selection = None;
+        self.drag = None;
+        self.sidebar_drag = None;
+        self.workspace_drag = None;
+    }
+
+    /// Catches up with the daemon after reconnecting, keeping what is only
+    /// known here. The screens follow as snapshots.
+    pub fn resync(&mut self, welcome: Welcome) {
+        self.offline = None;
+        self.offline_prefix = false;
+        // Answers to what was asked before the drop will never come.
+        self.sent_sizes.clear();
+        self.sent_default = None;
+        self.pending_workspace = None;
+        self.awaiting_workspace = false;
+        self.pending_focus = None;
+        self.pending_split = None;
+        // The paste may not have arrived, so its Enter must not follow.
+        self.pending_enter.clear();
+        self.sent_spawns.clear();
+        self.launch = None;
+        if self.issues.as_ref().is_some_and(IssuePicker::loading) {
+            self.close_issues();
+        }
+
+        self.server_version = welcome.server_version;
+        self.profiles = welcome.profiles;
+        if welcome.away.is_some() {
+            self.away = welcome.away;
+        }
+        let gone: Vec<WorkspaceId> = self
+            .workspaces
+            .iter()
+            .map(|w| w.id)
+            .filter(|&id| welcome.workspaces.iter().all(|w| w.id != id))
+            .collect();
+        for info in welcome.workspaces {
+            self.on_server(ServerMsg::WorkspaceUpdated(info));
+        }
+        self.on_server(ServerMsg::Panes(welcome.panes));
+        for workspace in gone {
+            self.on_server(ServerMsg::WorkspaceRemoved { workspace });
+        }
     }
 
     pub fn on_server(&mut self, msg: ServerMsg) {
@@ -2762,6 +2831,9 @@ impl App {
     }
 
     pub fn on_paste(&mut self, text: String) -> Vec<Action> {
+        if self.offline.is_some() {
+            return Vec::new();
+        }
         self.selection = None;
         if let Some(form) = self.spawn.as_mut() {
             form.paste(&text);
@@ -2811,7 +2883,20 @@ impl App {
         })]
     }
 
+    /// Keys are dropped, not queued: replaying old ones into an agent is
+    /// dangerous.
+    fn on_key_offline(&mut self, key: KeyEvent) -> Vec<Action> {
+        let after_prefix = std::mem::replace(&mut self.offline_prefix, self.prefix.matches(&key));
+        if after_prefix && key.code == KeyCode::Char('d') {
+            return vec![Action::Detach];
+        }
+        Vec::new()
+    }
+
     pub fn on_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        if self.offline.is_some() {
+            return self.on_key_offline(key);
+        }
         // Any key cancels a selection; Esc does only that.
         if self.selection.take().is_some() && key.code == KeyCode::Esc {
             return Vec::new();
@@ -3142,6 +3227,9 @@ impl App {
     /// Left presses focus tiles, toggle zoom and pick overview rows; right
     /// presses open the menu of a workspace or agent, whose selection follows the pointer.
     pub fn on_mouse(&mut self, ev: MouseEvent, target: Option<Target>) -> Vec<Action> {
+        if self.offline.is_some() {
+            return Vec::new();
+        }
         // A drag in progress is ours: the program under the pointer must not
         // see it.
         if let Some(actions) = self.on_selecting(&ev) {
@@ -5161,6 +5249,128 @@ mod tests {
 
     fn prefix() -> KeyEvent {
         KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)
+    }
+
+    fn welcome(panes: Vec<PaneInfo>, workspaces: Vec<WorkspaceInfo>) -> Welcome {
+        Welcome {
+            server_version: "new".into(),
+            panes,
+            workspaces,
+            profiles: vec!["shell".into()],
+            away: None,
+        }
+    }
+
+    #[test]
+    fn offline_keys_only_detach() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.go_offline("link down".into());
+        for code in [KeyCode::Char('d'), KeyCode::Char('x'), KeyCode::Enter] {
+            assert!(a.on_key(press(code)).is_empty());
+        }
+        // Another key between the prefix and `d` cancels the prefix.
+        assert!(a.on_key(prefix()).is_empty());
+        assert!(a.on_key(press(KeyCode::Char('x'))).is_empty());
+        assert!(a.on_key(press(KeyCode::Char('d'))).is_empty());
+        assert!(a.on_key(prefix()).is_empty());
+        a.go_offline("still down".into());
+        assert_eq!(a.on_key(press(KeyCode::Char('d'))), vec![Action::Detach]);
+        assert_eq!(a.offline.as_deref(), Some("still down"));
+    }
+
+    #[test]
+    fn offline_detaches_from_any_mode_and_drops_input() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.mode = Mode::Prompt(PromptFor::RenamePane(PaneId(1)));
+        a.input = "half".into();
+        a.go_offline("link down".into());
+        assert!(a.on_paste("text".into()).is_empty());
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(a.on_mouse(click, None).is_empty());
+        assert!(a.on_key(press(KeyCode::Enter)).is_empty());
+        assert_eq!(a.input, "half");
+        assert_eq!(a.mode, Mode::Prompt(PromptFor::RenamePane(PaneId(1))));
+        a.on_key(prefix());
+        assert_eq!(a.on_key(press(KeyCode::Char('d'))), vec![Action::Detach]);
+    }
+
+    #[test]
+    fn offline_keeps_a_prefix_already_pressed() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.on_key(prefix());
+        a.go_offline("link down".into());
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.on_key(press(KeyCode::Char('d'))), vec![Action::Detach]);
+    }
+
+    #[test]
+    fn resync_follows_the_daemon_and_keeps_local_state() {
+        let mut a = two_workspaces();
+        a.show_split(PaneId(2), PaneId(1), Dir::Right);
+        a.drafts.insert(PaneId(1), Vec::new());
+        a.viewed.insert(PaneId(1), HashMap::new());
+        let size = Size { rows: 20, cols: 80 };
+        let sizes = vec![PaneSize {
+            pane: PaneId(1),
+            size,
+        }];
+        a.set_sizes(size, sizes.clone());
+        a.pending_focus = Some(PaneId(9));
+        a.go_offline("link down".into());
+
+        let panes = vec![
+            info(1, AgentState::Working),
+            info(2, AgentState::Idle),
+            in_ws(5, 3, AgentState::Idle),
+        ];
+        a.resync(welcome(panes, vec![ws(1, "main"), ws(3, "three")]));
+
+        assert_eq!(a.offline, None);
+        assert_eq!(a.server_version, "new");
+        let ids: Vec<u32> = a.panes.iter().map(|p| p.info.id.0).collect();
+        assert_eq!(ids, [1, 2, 5]);
+        assert_eq!(a.panes[0].info.state, AgentState::Working);
+        let spaces: Vec<u32> = a.workspaces.iter().map(|w| w.id.0).collect();
+        assert_eq!(spaces, [1, 3]);
+        assert_eq!(a.focused(), Some(PaneId(2)));
+        let splits = a.splits.as_ref().unwrap();
+        assert!(splits.contains(PaneId(1)) && splits.contains(PaneId(2)));
+        assert!(a.drafts.contains_key(&PaneId(1)));
+        assert!(a.viewed.contains_key(&PaneId(1)));
+        assert_eq!(a.pending_focus, None);
+        // The sizes are asked for again, as the daemon may have lost them.
+        assert!(a.set_sizes(size, sizes).is_some());
+    }
+
+    #[test]
+    fn resync_leaves_a_workspace_that_is_gone() {
+        let mut a = two_workspaces();
+        a.switch_workspace(WorkspaceId(2));
+        a.go_offline("link down".into());
+        a.resync(welcome(
+            vec![info(1, AgentState::Idle)],
+            vec![ws(1, "main")],
+        ));
+        assert_eq!(a.current, WorkspaceId(1));
+        assert_eq!(a.focused(), Some(PaneId(1)));
+    }
+
+    #[test]
+    fn resync_closes_a_loading_issue_picker() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        a.open_issues();
+        a.go_offline("link down".into());
+        a.resync(welcome(
+            vec![info(1, AgentState::Idle)],
+            vec![ws(1, "main")],
+        ));
+        assert_eq!(a.mode, Mode::Normal);
+        assert!(a.issues.is_none());
     }
 
     #[test]

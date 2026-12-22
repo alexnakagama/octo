@@ -219,12 +219,40 @@ fn web_badge(app: &App) -> Option<(Vec<Span<'static>>, Color)> {
     Some((vec![Span::styled("web", style)], color))
 }
 
+/// Which machine the daemon is on, when it is not this one.
+fn host_badge(app: &App) -> Option<(Vec<Span<'static>>, Color)> {
+    let host = app.host.as_ref()?;
+    let theme = app.theme();
+    let color = theme.accent;
+    let style = Style::default().bg(color).fg(theme.on_accent).bold();
+    let text = printable(&format!("@{host}"));
+    Some((vec![Span::styled(text, style)], color))
+}
+
+/// Takes the whole right side while the daemon can't be reached: the counts
+/// are stale by then. Empty if even the short form doesn't fit `room`.
+fn offline_notice(app: &App, room: usize) -> Line<'static> {
+    let theme = app.theme();
+    let style = Style::default().bg(theme.warn).fg(theme.on_accent).bold();
+    let host = app.host.as_deref().unwrap_or("the daemon");
+    let long = format!("reconnecting to {host}… · {} d detaches", app.prefix);
+    [long, "reconnecting…".to_owned()]
+        .into_iter()
+        .map(|text| Line::from(Span::styled(printable(&format!(" {text} ")), style)))
+        .find(|line| line.width() <= room)
+        .unwrap_or_default()
+}
+
 /// What the status line says about versions, and its color. A daemon of
 /// another version comes before a newer release.
 fn version_notice(app: &App) -> Option<(Vec<Span<'static>>, Color)> {
     let theme = app.theme();
     let (text, color) = if app.server_version != env!("CARGO_PKG_VERSION") {
-        let text = format!("daemon {} · kill-server to upgrade", app.server_version);
+        let command = match &app.host {
+            Some(host) => format!("octo --host {host} kill-server"),
+            None => "kill-server".to_owned(),
+        };
+        let text = format!("daemon {} · {command} to upgrade", app.server_version);
         (printable(&text), theme.warn)
     } else {
         let latest = app.latest_version.as_ref()?;
@@ -238,6 +266,9 @@ fn version_notice(app: &App) -> Option<(Vec<Span<'static>>, Color)> {
 /// that fits `room` columns: the notice goes first, then words, then glyphs,
 /// then only those waiting, then nothing.
 fn right_side(app: &App, room: usize) -> Line<'static> {
+    if app.offline.is_some() {
+        return offline_notice(app, room);
+    }
     let theme = app.theme();
     let counts = app.state_counts();
     let waiting = (counts.waiting > 0).then(|| {
@@ -286,8 +317,9 @@ fn right_side(app: &App, room: usize) -> Line<'static> {
             Span::raw(" menu").fg(theme.muted),
         ]
     };
-    let notices: Vec<_> = web_badge(app)
+    let notices: Vec<_> = host_badge(app)
         .into_iter()
+        .chain(web_badge(app))
         .chain(version_notice(app))
         .collect();
     // `words` is `None` in the form that lists only those waiting.
@@ -490,6 +522,13 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
             context(app, room.saturating_sub(around))
         }
     };
+    // Offline, the mode's keys do nothing: say why instead, in what the notice
+    // leaves free.
+    if let Some(why) = &app.offline {
+        let taken = offline_notice(app, room).width() + 4;
+        let why = truncate_start(&printable(why), room.saturating_sub(taken));
+        rest = vec![Span::raw(why).fg(theme.muted)];
+    }
     let mut spans = if app.nerd_font {
         let bg = badge_style.bg.unwrap_or(theme.surface);
         let label = Span::styled(badge.trim().to_owned(), badge_style);
@@ -1065,6 +1104,47 @@ mod tests {
         assert!(full.to_string().starts_with(" ⬆ 999.0.0 "), "{full}");
         // One column short: the notice goes and everything else stays.
         assert_eq!(right_side(&a, full.width() - 1).to_string(), plain);
+    }
+
+    #[test]
+    fn status_names_the_remote_host() {
+        for nerd_font in [false, true] {
+            let mut a = busy_app();
+            a.nerd_font = nerd_font;
+            assert!(!status(&a, 160).contains('@'));
+            a.host = Some("devbox".into());
+            let line = status(&a, 160);
+            assert!(line.contains("@devbox"), "{line}");
+            a.server_version = "0.0.1".into();
+            let line = status(&a, 160);
+            assert!(
+                line.contains("daemon 0.0.1 · octo --host devbox kill-server to upgrade"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_says_it_is_reconnecting() {
+        for nerd_font in [false, true] {
+            let mut a = busy_app();
+            a.nerd_font = nerd_font;
+            a.host = Some("devbox".into());
+            a.prefix = Prefix::parse("C-a").unwrap();
+            a.go_offline("No route to host".into());
+            let line = status(&a, 120);
+            let notice = "reconnecting to devbox… · Ctrl-A d detaches";
+            assert!(line.contains(notice), "{line}");
+            assert!(line.contains("No route to host"), "{line}");
+            assert!(
+                !line.contains("@devbox") && !line.contains("waiting"),
+                "{line}"
+            );
+            let color = offline_notice(&a, 80).spans[0].style.bg;
+            assert_eq!(color, Some(a.theme().warn));
+            let line = status(&a, 40);
+            assert!(line.contains("reconnecting…"), "{line}");
+        }
     }
 
     #[test]

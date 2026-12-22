@@ -1,5 +1,7 @@
 //! Client side of the octo protocol: connect, handshake, typed messages.
 
+mod remote;
+
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -7,8 +9,10 @@ use octo_protocol::{
     AwayDigest, ClientKind, ClientMsg, FrameError, PROTOCOL_VERSION, PaneInfo, ServerMsg,
     WorkspaceInfo, read_msg, write_msg,
 };
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+
+pub use remote::{Remote, RemoteInfo};
 
 /// How long to wait for a freshly started daemon to accept connections.
 const START_TIMEOUT: Duration = Duration::from_secs(3);
@@ -25,6 +29,12 @@ pub enum ClientError {
     Protocol(String),
     #[error("connection closed by server")]
     Closed,
+    #[error("ssh failed: {0}")]
+    Ssh(String),
+    #[error("octo is not installed on the remote machine")]
+    RemoteMissing,
+    #[error("octo on the remote machine is too old for remote sessions")]
+    RemoteTooOld,
     #[error(transparent)]
     Frame(#[from] FrameError),
     #[error("i/o error: {0}")]
@@ -53,10 +63,20 @@ pub async fn connect(
     kind: ClientKind,
 ) -> Result<(Connection, Welcome), ClientError> {
     let (rd, wr) = open(socket).await?.into_split();
-    let mut conn = Connection {
-        reader: MsgReader(rd),
-        writer: MsgWriter(wr),
+    let reader = MsgReader {
+        io: Box::new(rd),
+        child: None,
     };
+    handshake(reader, MsgWriter(Box::new(wr)), kind).await
+}
+
+/// Says hello over an open transport, whatever carries it.
+async fn handshake(
+    reader: MsgReader,
+    writer: MsgWriter,
+    kind: ClientKind,
+) -> Result<(Connection, Welcome), ClientError> {
+    let mut conn = Connection { reader, writer };
     conn.send(&ClientMsg::Hello {
         protocol_version: PROTOCOL_VERSION,
         kind,
@@ -152,17 +172,22 @@ impl Connection {
     }
 }
 
-pub struct MsgReader(OwnedReadHalf);
+pub struct MsgReader {
+    io: Box<dyn AsyncRead + Send + Unpin>,
+    /// The process carrying the connection, if there is one.
+    #[expect(dead_code, reason = "held so it lives as long as the reader")]
+    child: Option<tokio::process::Child>,
+}
 
 impl MsgReader {
     /// Returns `Ok(None)` when the server closed the connection.
     /// Not cancel-safe: don't use it as a `select!` branch.
     pub async fn recv(&mut self) -> Result<Option<ServerMsg>, ClientError> {
-        Ok(read_msg(&mut self.0).await?)
+        Ok(read_msg(&mut self.io).await?)
     }
 }
 
-pub struct MsgWriter(OwnedWriteHalf);
+pub struct MsgWriter(Box<dyn AsyncWrite + Send + Unpin>);
 
 impl MsgWriter {
     pub async fn send(&mut self, msg: &ClientMsg) -> Result<(), ClientError> {
