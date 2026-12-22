@@ -486,6 +486,9 @@ pub struct PaneInfo {
     pub changed_files: Vec<String>,
     /// Number of the GitHub issue the pane was started from, if any.
     pub issue: Option<u64>,
+    /// Where the user put the pane among those of its workspace, lowest
+    /// first; its id until it is moved.
+    pub order: u32,
 }
 
 impl PaneInfo {
@@ -741,6 +744,13 @@ pub enum ClientMsg {
     /// network doesn't hold back the local answer.
     GithubInfo {
         cwd: String,
+    },
+    /// Move `pane` to the place of `to`, a pane of the same workspace; those
+    /// in between shift by one. Each pane that moved gets a
+    /// [`ServerMsg::PaneUpdated`].
+    MovePane {
+        pane: PaneId,
+        to: PaneId,
     },
 }
 
@@ -1017,6 +1027,7 @@ mod tests {
             touched: Vec::new(),
             changed_files: Vec::new(),
             issue: None,
+            order: 0,
         };
         assert!(!pane.needs_attention());
         pane.pr_status = Some(status(PrChecks::Failing, false));

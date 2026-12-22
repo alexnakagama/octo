@@ -55,6 +55,8 @@ struct Reuse {
     seq: u64,
     /// Clients send a size only when a tile changes, so it carries over.
     size: Size,
+    /// The pane keeps its place in the list.
+    order: u32,
 }
 
 /// Environment variables to set for a pane, as name and value.
@@ -202,6 +204,8 @@ pub enum CoreError {
     NotExited(PaneId),
     #[error("no such workspace: {0}")]
     NoSuchWorkspace(WorkspaceId),
+    #[error("the panes are in different workspaces")]
+    OtherWorkspace,
     #[error("no such folder: {0}")]
     NoSuchFolder(String),
     #[error("a pane name cannot be empty")]
@@ -355,6 +359,53 @@ impl Engine {
         let info = st.info.clone();
         drop(st);
         let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
+        Ok(())
+    }
+
+    /// Moves `pane` to the place of `to`, a pane of the same workspace; those
+    /// in between shift by one.
+    pub fn move_pane(&self, pane: PaneId, to: PaneId) -> Result<(), CoreError> {
+        // Held throughout, so that the order changes as one.
+        let panes = lock(&self.inner.panes);
+        let workspace_of = |id| {
+            let found: &Arc<Pane> = panes.get(&id).ok_or(CoreError::NoSuchPane(id))?;
+            Ok::<_, CoreError>(lock(&found.state).info.workspace)
+        };
+        let workspace = workspace_of(pane)?;
+        if workspace_of(to)? != workspace {
+            return Err(CoreError::OtherWorkspace);
+        }
+        if pane == to {
+            return Ok(());
+        }
+        let mut list: Vec<(u32, PaneId, &Arc<Pane>)> = panes
+            .iter()
+            .filter_map(|(&id, found)| {
+                let st = lock(&found.state);
+                (st.info.workspace == workspace).then_some((st.info.order, id, found))
+            })
+            .collect();
+        list.sort_by_key(|&(order, id, _)| (order, id));
+        // The values are handed out again, so none passes a new pane's id.
+        let orders: Vec<u32> = list.iter().map(|&(order, ..)| order).collect();
+        let position = |id| {
+            list.iter()
+                .position(|&(_, other, _)| other == id)
+                .ok_or(CoreError::NoSuchPane(id))
+        };
+        let (from, target) = (position(pane)?, position(to)?);
+        let moved = list.remove(from);
+        list.insert(target, moved);
+        for ((.., found), order) in list.into_iter().zip(orders) {
+            let mut st = lock(&found.state);
+            if st.info.order != order {
+                st.info.order = order;
+                let _ = self
+                    .inner
+                    .events
+                    .send(EngineEvent::PaneUpdated(st.info.clone()));
+            }
+        }
         Ok(())
     }
 
@@ -592,8 +643,10 @@ impl Engine {
                 cwd: w.cwd,
             })
             .collect();
-        let panes = self
-            .pane_list()
+        // In the user's order, which a restore keeps by numbering them anew.
+        let mut list = self.pane_list();
+        list.sort_by_cached_key(|pane| (lock(&pane.state).info.order, pane.id));
+        let panes = list
             .iter()
             .map(|pane| {
                 let st = lock(&pane.state);
@@ -627,6 +680,7 @@ impl Engine {
                 id: pane,
                 seq: st.seq,
                 size: st.emulator.size(),
+                order: st.info.order,
             };
             (saved_pane(&old, &st, 0), st.info.workspace, reuse)
         };
@@ -808,11 +862,11 @@ impl Engine {
             None => req.cwd.clone(),
         };
 
-        let (id, seq, size) = match reuse {
-            Some(reuse) => (reuse.id, reuse.seq + 1, reuse.size),
+        let (id, seq, size, order) = match reuse {
+            Some(reuse) => (reuse.id, reuse.seq + 1, reuse.size, reuse.order),
             None => {
                 let id = PaneId(self.inner.next_id.fetch_add(1, Ordering::SeqCst));
-                (id, 0, *lock(&self.inner.size))
+                (id, 0, *lock(&self.inner.size), id.0)
             }
         };
 
@@ -893,6 +947,7 @@ impl Engine {
             issue: req
                 .issue
                 .or_else(|| restoring.and_then(|saved| saved.issue)),
+            order,
         };
         let state = PaneState {
             emulator: Emulator::new(size),
@@ -2694,6 +2749,92 @@ mod tests {
             Err(CoreError::EmptyName)
         ));
         assert_eq!(engine.panes()[0].name, before);
+        engine.shutdown();
+    }
+
+    /// The pane ids, in the user's order.
+    fn ordered(engine: &Engine) -> Vec<PaneId> {
+        let mut panes = engine.panes();
+        panes.sort_by_key(|p| (p.order, p.id));
+        panes.into_iter().map(|p| p.id).collect()
+    }
+
+    fn three_panes(engine: &Engine) -> [PaneId; 3] {
+        [(); 3].map(|()| engine.spawn(sh("sleep 5")).unwrap())
+    }
+
+    #[test]
+    fn move_pane_down_and_up() {
+        let engine = Engine::new(EngineConfig::default());
+        let [a, b, c] = three_panes(&engine);
+        engine.move_pane(a, c).unwrap();
+        assert_eq!(ordered(&engine), [b, c, a]);
+        engine.move_pane(a, b).unwrap();
+        assert_eq!(ordered(&engine), [a, b, c]);
+        engine.move_pane(b, b).unwrap();
+        assert_eq!(ordered(&engine), [a, b, c]);
+        assert!(matches!(
+            engine.move_pane(a, PaneId(999)),
+            Err(CoreError::NoSuchPane(_))
+        ));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn move_pane_rejects_other_workspace() {
+        let engine = Engine::new(EngineConfig::default());
+        let a = engine.spawn(sh("sleep 5")).unwrap();
+        let other = engine.create_workspace(None, None);
+        let b = engine
+            .spawn(SpawnRequest {
+                workspace: Some(other),
+                ..sh("sleep 5")
+            })
+            .unwrap();
+        assert!(matches!(
+            engine.move_pane(a, b),
+            Err(CoreError::OtherWorkspace)
+        ));
+        assert_eq!(ordered(&engine), [a, b]);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn move_pane_order_is_saved() {
+        let engine = Engine::new(EngineConfig::default());
+        let [a, b, c] = three_panes(&engine);
+        for (id, name) in [(a, "a"), (b, "b"), (c, "c")] {
+            engine.rename_pane(id, name.into()).unwrap();
+        }
+        engine.move_pane(c, a).unwrap();
+        let names: Vec<String> = engine.saved().1.into_iter().map(|p| p.name).collect();
+        assert_eq!(names, ["c", "a", "b"]);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn move_pane_order_survives_restart() {
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let a = engine.spawn(sh("true")).unwrap();
+        let b = engine.spawn(sh("sleep 5")).unwrap();
+        engine.move_pane(b, a).unwrap();
+        wait_for(
+            &mut rx,
+            |ev| matches!(ev, EngineEvent::PaneUpdated(info) if info.id == a && info.state.is_exited()),
+        );
+        engine.restart(a, false).unwrap();
+        assert_eq!(ordered(&engine), [b, a]);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn move_pane_keeps_new_panes_last() {
+        let engine = Engine::new(EngineConfig::default());
+        let [a, b, c] = three_panes(&engine);
+        engine.move_pane(c, a).unwrap();
+        let d = engine.spawn(sh("sleep 5")).unwrap();
+        assert_eq!(ordered(&engine), [c, a, b, d]);
         engine.shutdown();
     }
 

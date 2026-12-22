@@ -914,6 +914,7 @@ mod tests {
             touched: Vec::new(),
             changed_files: Vec::new(),
             issue: None,
+            order: 0,
         }
     }
 

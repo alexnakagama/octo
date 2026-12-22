@@ -1742,3 +1742,23 @@ async fn restart_brings_an_exited_pane_back_under_its_id() {
             .any(|m| matches!(m, ServerMsg::PaneRemoved { .. } | ServerMsg::Error { .. }))
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn move_pane_reaches_clients() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let first = spawn_pane(&mut ctl, "sleep 5").await;
+    let second = spawn_pane(&mut ctl, "sleep 5").await;
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+
+    let msg = ClientMsg::MovePane {
+        pane: second,
+        to: first,
+    };
+    assert_eq!(ctl.request(&msg).await.unwrap(), ServerMsg::Ok);
+    recv_until(
+        &mut attach,
+        |m| matches!(m, ServerMsg::PaneUpdated(i) if i.id == second && i.order == first.0),
+    )
+    .await;
+}

@@ -1,3 +1,4 @@
+Status: done 2026-12-22
 # Drag to sort the sidebar
 **Goal:** Drag an agent up or down in the flat sidebar to set its order; the daemon keeps it.   **ADR:** new 0086 (task 7); amends 0014, 0017, 0033
 

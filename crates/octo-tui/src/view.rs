@@ -1072,7 +1072,30 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
             style.bg = pulse_style(app, &app.panes[i]).bg.or(style.bg);
         }
         f.render_widget(Paragraph::new(lines).style(style), rect);
+        if matches!(row, SidebarRow::Pane(_)) {
+            draw_drop_marker(f, app, id, rect);
+        }
     }
+}
+
+/// While an agent is dragged, marks the last column of the first line of the
+/// entry it would take the place of, pointing the way it would move.
+fn draw_drop_marker(f: &mut Frame, app: &App, pane: PaneId, rect: Rect) {
+    let Some(drag) = app.sidebar_drag else {
+        return;
+    };
+    if drag.over != Some(pane) || app.sidebar_order != SidebarOrder::Created || rect.is_empty() {
+        return;
+    }
+    let order = app.sidebar_order();
+    let at = |id| order.iter().position(|&o| o == id);
+    let (Some(from), Some(to)) = (at(drag.pane), at(pane)) else {
+        return;
+    };
+    let mark = if to < from { "▲" } else { "▼" };
+    f.buffer_mut()[(rect.right() - 1, rect.y)]
+        .set_symbol(mark)
+        .set_fg(app.theme().accent);
 }
 
 /// The summary under the list: how many agents are in each state.
@@ -1134,6 +1157,9 @@ fn draw_rail(f: &mut Frame, app: &App, area: Rect) {
             );
         }
         f.render_widget(para, rect);
+        if let RailRow::Pane(id) = row {
+            draw_drop_marker(f, app, id, rect);
+        }
     }
 }
 
@@ -4171,6 +4197,7 @@ mod tests {
                     touched: Vec::new(),
                     changed_files: Vec::new(),
                     issue: None,
+                    order: 0,
                 }],
                 profiles: vec!["claude".into()],
                 away: None,
@@ -4332,6 +4359,7 @@ mod tests {
                     touched: Vec::new(),
                     changed_files: Vec::new(),
                     issue: None,
+                    order: 0,
                 }],
                 profiles: vec!["claude".into()],
                 away: None,
@@ -6627,6 +6655,7 @@ mod tests {
                 touched: Vec::new(),
                 changed_files: Vec::new(),
                 issue: None,
+                order: 0,
             })
             .collect();
         App::new(
@@ -6815,6 +6844,68 @@ mod tests {
         );
         // The status line is nothing.
         assert_eq!(hit(&app, screen, 50, 19), None);
+    }
+
+    #[test]
+    fn sidebar_drag_marks_the_drop_row() {
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let left = MouseButton::Left;
+        let screen = Rect::new(0, 0, 120, 20);
+        let send = |app: &mut App, kind, column, row| {
+            let ev = MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            let target = hit(app, screen, column, row);
+            app.on_mouse(ev, target)
+        };
+        let marks = |app: &App| {
+            let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
+            term.draw(|f| draw(f, app)).unwrap();
+            let buf = term.backend().buffer();
+            let mut found = Vec::new();
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    let symbol = buf[(x, y)].symbol();
+                    if symbol == "▲" || symbol == "▼" {
+                        found.push((symbol.to_owned(), x, y));
+                    }
+                }
+            }
+            found
+        };
+
+        for wide in [true, false] {
+            let mut app = many(3);
+            app.wide_sidebar = wide;
+            let areas = layout(screen, wide, app.show_bar());
+            let area = areas.sidebar.or(areas.rail).unwrap();
+            let inner = sidebar_block().inner(area);
+            let rows: Vec<u16> = (inner.y..inner.bottom())
+                .filter(|&y| hit(&app, screen, inner.x, y).is_some())
+                .collect();
+            let row_of = |app: &App, id| {
+                *rows
+                    .iter()
+                    .find(|&&y| hit(app, screen, inner.x, y) == Some(Target::Sidebar(PaneId(id))))
+                    .unwrap()
+            };
+            let (first, last) = (row_of(&app, 1), row_of(&app, 3));
+            let x = inner.right() - 1;
+
+            for (from, to, mark) in [(first, last, "▼"), (last, first, "▲")] {
+                send(&mut app, MouseEventKind::Down(left), inner.x, from);
+                assert_eq!(marks(&app), []);
+                send(&mut app, MouseEventKind::Drag(left), inner.x, to);
+                assert_eq!(marks(&app), [(mark.to_owned(), x, to)]);
+                let actions = send(&mut app, MouseEventKind::Up(left), inner.x, to);
+                assert_eq!(actions.len(), 1);
+                assert_eq!(marks(&app), []);
+            }
+        }
     }
 
     #[test]

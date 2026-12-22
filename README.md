@@ -76,7 +76,8 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 - Start agents **from GitHub issues**, one per issue, each in its own worktree.
 - A warning when two agents' worktrees change the same files.
 - Restart or resume an exited agent in place, with the same name and worktree.
-- Workspaces, manual splits, zoom and a grouped sidebar.
+- Workspaces, manual splits, zoom and a grouped sidebar. Drag an agent in the
+  sidebar to set its order (in the "created" sort).
 - `cd` to a project in a shell and new agents start there (Linux).
 - Sessions survive a daemon restart, and Claude resumes its conversation.
 

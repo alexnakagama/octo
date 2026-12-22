@@ -595,6 +595,15 @@ fn show_match(mirror: &mut PaneMirror, search: &mut Search, hits: &[Hit], found:
     search.current = u16::try_from(row).ok().map(|row| (row, hit.col));
 }
 
+/// A sidebar drag in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidebarDrag {
+    /// The agent being dragged.
+    pub pane: PaneId,
+    /// The agent whose place it would take if released now.
+    pub over: Option<PaneId>,
+}
+
 /// How the sidebar (and `n`/`p`) order the panes of a workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidebarOrder {
@@ -828,6 +837,8 @@ pub struct App {
     pub home: Option<String>,
     /// A divider being dragged: its split index and the split's area.
     drag: Option<(usize, Rect)>,
+    /// An agent being dragged in the sidebar to a new place.
+    pub sidebar_drag: Option<SidebarDrag>,
     /// Text being selected with the mouse.
     pub selection: Option<Selection>,
     /// Mouse capture is on for the whole session.
@@ -906,6 +917,7 @@ impl App {
             cwd,
             home: std::env::var("HOME").ok().filter(|h| !h.is_empty()),
             drag: None,
+            sidebar_drag: None,
             selection: None,
             search: None,
             mouse,
@@ -947,11 +959,15 @@ impl App {
         self.panes.iter().find(|p| p.info.id == id)
     }
 
-    /// The panes of the current workspace, in id order.
+    /// The panes of the current workspace, in the order set by hand.
     pub fn current_panes(&self) -> impl Iterator<Item = &PaneEntry> {
-        self.panes
+        let mut panes: Vec<&PaneEntry> = self
+            .panes
             .iter()
             .filter(|p| p.info.workspace == self.current)
+            .collect();
+        panes.sort_by_key(|p| (p.info.order, p.info.id));
+        panes.into_iter()
     }
 
     /// Whether the current workspace has no panes.
@@ -3151,6 +3167,35 @@ impl App {
             }
             return Vec::new();
         }
+        if let Some(drag) = self.sidebar_drag {
+            match ev.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    let over = match target {
+                        Some(Target::Sidebar(id)) if id != drag.pane => Some(id),
+                        _ => None,
+                    };
+                    self.sidebar_drag = Some(SidebarDrag { over, ..drag });
+                    return Vec::new();
+                }
+                MouseEventKind::Up(_) => {
+                    self.sidebar_drag = None;
+                    return match drag.over {
+                        Some(to)
+                            if self.can_sidebar_drag(drag.pane) && self.can_sidebar_drag(to) =>
+                        {
+                            vec![Action::Send(ClientMsg::MovePane {
+                                pane: drag.pane,
+                                to,
+                            })]
+                        }
+                        _ => Vec::new(),
+                    };
+                }
+                // The release was lost; this press starts over.
+                MouseEventKind::Down(_) => self.sidebar_drag = None,
+                _ => {}
+            }
+        }
         if ev.kind == MouseEventKind::Down(MouseButton::Left)
             && let Some(Target::Divider { index, area }) = target
             && matches!(self.mode, Mode::Normal | Mode::Scroll | Mode::Diff)
@@ -3266,7 +3311,18 @@ impl App {
             _ => Vec::new(),
         };
         self.start_selection(&ev, target);
+        if let Some(Target::Sidebar(pane)) = target
+            && self.can_sidebar_drag(pane)
+        {
+            self.sidebar_drag = Some(SidebarDrag { pane, over: None });
+        }
         actions
+    }
+
+    /// Whether `pane` can take part in a sidebar drag: an agent of the current
+    /// workspace, in a sidebar ordered by hand.
+    fn can_sidebar_drag(&self, pane: PaneId) -> bool {
+        self.sidebar_order == SidebarOrder::Created && self.workspace_of(pane) == Some(self.current)
     }
 
     /// Starts selecting at a left press in the focused pane's terminal area,
@@ -4335,6 +4391,7 @@ mod tests {
             touched: Vec::new(),
             changed_files: Vec::new(),
             issue: None,
+            order: 0,
         }
     }
 
@@ -5673,6 +5730,27 @@ mod tests {
         a.on_key(prefix());
         a.on_key(press(KeyCode::Char('S')));
         assert_eq!(a.sidebar_order, SidebarOrder::Created);
+    }
+
+    #[test]
+    fn sidebar_follows_the_manual_order() {
+        let ordered = |id, order| PaneInfo {
+            order,
+            ..info(id, AgentState::Idle)
+        };
+        let mut a = app(vec![ordered(1, 1), ordered(2, 2), ordered(3, 3)]);
+        for (id, order) in [(3, 1), (1, 2), (2, 3)] {
+            a.on_server(ServerMsg::PaneUpdated(ordered(id, order)));
+        }
+        assert_eq!(ids(&a), [3, 1, 2]);
+
+        a.show(PaneId(3));
+        assert_eq!(a.focused_index(), Some(0));
+        for (c, id) in [('n', 1), ('n', 2), ('n', 3), ('p', 2)] {
+            a.on_key(prefix());
+            a.on_key(press(KeyCode::Char(c)));
+            assert_eq!(a.focused(), Some(PaneId(id)));
+        }
     }
 
     #[test]
@@ -7519,6 +7597,74 @@ mod tests {
         assert!(actions.is_empty());
         assert_eq!(a.flash(), None);
         assert!(a.selection.is_none());
+    }
+
+    /// Presses on agent `pane`, drags over `over` and releases there.
+    fn drag_row(a: &mut App, pane: u32, over: Option<Target>) -> Vec<Action> {
+        let left = MouseButton::Left;
+        a.on_mouse(click(), Some(Target::Sidebar(PaneId(pane))));
+        a.on_mouse(mouse_at(MouseEventKind::Drag(left), 0, 0), over);
+        a.on_mouse(mouse_at(MouseEventKind::Up(left), 0, 0), over)
+    }
+
+    fn three() -> App {
+        app(vec![
+            info(1, AgentState::Idle),
+            info(2, AgentState::Idle),
+            info(3, AgentState::Idle),
+        ])
+    }
+
+    #[test]
+    fn sidebar_drag_moves_an_agent() {
+        let mut a = three();
+        let actions = drag_row(&mut a, 3, Some(Target::Sidebar(PaneId(1))));
+        assert_eq!(
+            actions,
+            vec![Action::Send(ClientMsg::MovePane {
+                pane: PaneId(3),
+                to: PaneId(1)
+            })]
+        );
+        assert_eq!(a.sidebar_drag, None);
+        assert_eq!(a.focused(), Some(PaneId(3)));
+    }
+
+    #[test]
+    fn sidebar_drag_plain_click_only_focuses() {
+        let mut a = three();
+        a.on_mouse(click(), Some(Target::Sidebar(PaneId(2))));
+        assert_eq!(a.focused(), Some(PaneId(2)));
+        let up = mouse_at(MouseEventKind::Up(MouseButton::Left), 0, 0);
+        let actions = a.on_mouse(up, Some(Target::Sidebar(PaneId(2))));
+        assert!(actions.is_empty());
+        assert_eq!(a.sidebar_drag, None);
+    }
+
+    #[test]
+    fn sidebar_drag_outside_cancels() {
+        let mut a = three();
+        assert!(drag_row(&mut a, 2, None).is_empty());
+        assert!(drag_row(&mut a, 2, Some(Target::Sidebar(PaneId(2)))).is_empty());
+        assert_eq!(a.sidebar_drag, None);
+
+        // The target closes before the release.
+        let left = MouseButton::Left;
+        let over = Some(Target::Sidebar(PaneId(3)));
+        a.on_mouse(click(), Some(Target::Sidebar(PaneId(2))));
+        a.on_mouse(mouse_at(MouseEventKind::Drag(left), 0, 0), over);
+        a.on_server(ServerMsg::PaneRemoved { pane: PaneId(3) });
+        let up = mouse_at(MouseEventKind::Up(left), 0, 0);
+        assert!(a.on_mouse(up, over).is_empty());
+        assert_eq!(a.sidebar_drag, None);
+    }
+
+    #[test]
+    fn sidebar_drag_is_off_in_attention_order() {
+        let mut a = three();
+        a.sidebar_order = SidebarOrder::Attention;
+        assert!(drag_row(&mut a, 3, Some(Target::Sidebar(PaneId(1)))).is_empty());
+        assert_eq!(a.sidebar_drag, None);
     }
 
     #[test]
