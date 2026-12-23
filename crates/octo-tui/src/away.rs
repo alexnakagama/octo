@@ -179,6 +179,7 @@ mod tests {
             changed_files: Vec::new(),
             issue: None,
             order: 0,
+            pinned: false,
         }
     }
 

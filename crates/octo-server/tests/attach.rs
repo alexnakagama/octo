@@ -1770,6 +1770,22 @@ async fn move_pane_reaches_clients() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pin_pane_reaches_clients() {
+    let (_dir, socket) = start_server().await;
+    let mut ctl = control(&socket).await;
+    let pane = spawn_pane(&mut ctl, "sleep 5").await;
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+
+    let msg = ClientMsg::PinPane { pane, pinned: true };
+    assert_eq!(ctl.request(&msg).await.unwrap(), ServerMsg::Ok);
+    recv_until(
+        &mut attach,
+        |m| matches!(m, ServerMsg::PaneUpdated(i) if i.id == pane && i.pinned),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn move_workspace_reaches_clients() {
     let (_dir, socket) = start_server().await;
     let mut ctl = control(&socket).await;

@@ -19,7 +19,7 @@ use ratatui::widgets::{
 
 use crate::age::age_label;
 use crate::app::{
-    App, DiffView, FLASH_FOR, MENU, MenuFor, Mode, NavRow, PaneEntry, Pending, Prefix, PromptFor,
+    App, DiffView, FLASH_FOR, MenuFor, Mode, NavRow, PaneEntry, Pending, Prefix, PromptFor,
     ReplyKind, SIDEBAR_MAX, SIDEBAR_WIDTH, SidebarGroup, SidebarOrder, SplitChoice,
 };
 use crate::board::{self, Column};
@@ -197,7 +197,7 @@ pub enum Target {
     NavigatorRow(NavRow),
     /// Outside the navigator, while it is open.
     NavigatorOutside,
-    /// An entry of the open menu, indexing [`MENU`].
+    /// An entry of the open menu, indexing [`App::menu_items`].
     MenuItem(usize),
     /// Outside the menu, while it is open.
     MenuOutside,
@@ -933,8 +933,9 @@ fn menu_area(app: &App, screen: Rect, on: MenuFor) -> Option<Rect> {
         }
         MenuFor::Pane { col, row, .. } => (col, row.saturating_add(1)),
     };
-    let width = MENU.iter().map(|s| s.chars().count()).max().unwrap_or(0) as u16 + 4;
-    let height = MENU.len() as u16 + 2;
+    let items = app.menu_items(on);
+    let width = items.iter().map(|s| s.chars().count()).max().unwrap_or(0) as u16 + 4;
+    let height = items.len() as u16 + 2;
     let x = x.min(screen.right().saturating_sub(width));
     let y = y.min(screen.bottom().saturating_sub(height));
     Some(Rect::new(x, y, width, height).intersection(screen))
@@ -957,7 +958,8 @@ fn draw_menu(f: &mut Frame, app: &App, on: MenuFor, selected: usize) {
     let Some(area) = menu_area(app, f.area(), on) else {
         return;
     };
-    let items: Vec<ListItem> = MENU
+    let items: Vec<ListItem> = app
+        .menu_items(on)
         .iter()
         .map(|s| ListItem::new(format!(" {s}")))
         .collect();
@@ -1210,7 +1212,8 @@ fn draw_rail(f: &mut Frame, app: &App, area: Rect) {
                 let state = match group {
                     SidebarGroup::NeedsYou => AgentState::Waiting,
                     SidebarGroup::Working => AgentState::Working,
-                    SidebarGroup::Quiet => AgentState::Idle,
+                    // Pins are counted by state, so no summary is `Pinned`.
+                    SidebarGroup::Pinned | SidebarGroup::Quiet => AgentState::Idle,
                 };
                 let (glyph, _) = state_glyph(state, app.frame, theme);
                 let (_, color) = group_label(theme, group);
@@ -1244,6 +1247,7 @@ fn draw_rail(f: &mut Frame, app: &App, area: Rect) {
 /// A group's heading text and color.
 fn group_label(theme: &Theme, group: SidebarGroup) -> (&'static str, Color) {
     match group {
+        SidebarGroup::Pinned => (" PINNED", theme.accent),
         SidebarGroup::NeedsYou => (" NEEDS YOU", theme.waiting),
         SidebarGroup::Working => (" WORKING", theme.working),
         SidebarGroup::Quiet => (" QUIET", theme.muted),
@@ -1410,7 +1414,7 @@ fn list_rows(
     rows
 }
 
-/// The height of a pane's entry under the heading of `group`. It never depends
+/// The height of an entry of a pane whose state puts it in `group`. It never depends
 /// on what the agent says, so rows hold still. With `expand`, the focused agent
 /// keeps its lines when it goes quiet, as it does while the user types to it.
 fn grouped_height(app: &App, group: SidebarGroup, pane: PaneId, expand: bool) -> u16 {
@@ -1422,7 +1426,10 @@ fn grouped_height(app: &App, group: SidebarGroup, pane: PaneId, expand: bool) ->
     match group {
         SidebarGroup::Quiet if !expand || app.focused() != Some(pane) => 1,
         SidebarGroup::NeedsYou | SidebarGroup::Quiet if worktree() => 3,
-        SidebarGroup::NeedsYou | SidebarGroup::Working | SidebarGroup::Quiet => 2,
+        SidebarGroup::Pinned
+        | SidebarGroup::NeedsYou
+        | SidebarGroup::Working
+        | SidebarGroup::Quiet => 2,
     }
 }
 
@@ -1453,7 +1460,9 @@ fn grouped_rows(app: &App, inner: Rect) -> Vec<(SidebarRow, Rect)> {
                 let height = if compact {
                     1
                 } else {
-                    grouped_height(app, *group, id, expand)
+                    // A pinned pane is as tall as its state's group.
+                    let state = app.panes.iter().find(|p| p.info.id == id);
+                    grouped_height(app, state.map_or(*group, |p| p.group), id, expand)
                 };
                 rows.push((SidebarRow::Pane(id), y, height));
                 y += height;
@@ -1694,17 +1703,25 @@ fn sidebar_entry(
     let glyph_style = Style::default().fg(color).patch(glyph_pulse(app, p));
     let (mark, bar) = sidebar_marks(app, p.info.id);
     let second = || sidebar_line2(app, &p.info, bar.clone(), 4, total);
+    // The pin takes the place of the space after the number.
+    let number = || {
+        let gap = if p.info.pinned {
+            Span::raw("⚑").fg(app.theme().accent)
+        } else {
+            Span::raw(" ")
+        };
+        [Span::raw(n.to_string()).fg(muted), gap]
+    };
     let icon = profile_icon(app, &p.info);
     let icon_width = icon.as_ref().map_or(0, Span::width);
     if app.mode == Mode::Prompt(PromptFor::RenamePane(p.info.id)) {
-        let number = format!("{n} ");
+        let number = number();
         // The mark, the number, the glyph and the cursor.
-        let room = total.saturating_sub(width(&number) + 4 + icon_width);
-        let mut spans = vec![
-            mark,
-            Span::raw(number).fg(muted),
-            Span::styled(format!("{glyph} "), glyph_style),
-        ];
+        let used: usize = number.iter().map(Span::width).sum();
+        let room = total.saturating_sub(used + 4 + icon_width);
+        let mut spans = vec![mark];
+        spans.extend(number);
+        spans.push(Span::styled(format!("{glyph} "), glyph_style));
         spans.extend(icon);
         spans.push(rename_field(app, room));
         let mut lines = vec![Line::from(spans)];
@@ -1717,11 +1734,9 @@ fn sidebar_entry(
     let name = truncate(&display_name(&p.info), name_width);
     let pad = name_width.saturating_sub(width(&name));
     let (badges, _) = sidebar_badges(app, &p.info, pad, tree);
-    let mut spans = vec![
-        mark,
-        Span::raw(format!("{n} ")).fg(muted),
-        Span::styled(format!("{glyph} "), glyph_style),
-    ];
+    let mut spans = vec![mark];
+    spans.extend(number());
+    spans.push(Span::styled(format!("{glyph} "), glyph_style));
     spans.extend(icon);
     spans.push(Span::raw(name));
     spans.extend(badges);
@@ -4580,6 +4595,7 @@ mod tests {
                     changed_files: Vec::new(),
                     issue: None,
                     order: 0,
+                    pinned: false,
                 }],
                 profiles: vec!["claude".into()],
                 away: None,
@@ -4743,6 +4759,7 @@ mod tests {
                     changed_files: Vec::new(),
                     issue: None,
                     order: 0,
+                    pinned: false,
                 }],
                 profiles: vec!["claude".into()],
                 away: None,
@@ -7432,6 +7449,7 @@ mod tests {
                 changed_files: Vec::new(),
                 issue: None,
                 order: 0,
+                pinned: false,
             })
             .collect();
         App::new(
@@ -7566,14 +7584,15 @@ mod tests {
         };
         let (term, target) = open(5, 2);
         assert!(row_text(&term, 4).contains("Rename"));
-        assert!(row_text(&term, 5).contains("Close"));
+        assert!(row_text(&term, 5).contains("Pin"));
+        assert!(row_text(&term, 6).contains("Close"));
         assert_eq!(target, None, "the left border");
-        // In the corner it moves up and left: rows 16 to 19, the last 10 columns.
+        // In the corner it moves up and left: rows 15 to 19, the last 10 columns.
         let (term, _) = open(119, 18);
-        assert!(row_text(&term, 17).contains("Rename"));
+        assert!(row_text(&term, 16).contains("Rename"));
         assert!(row_text(&term, 18).contains("Close"));
-        assert_eq!(hit(&app, screen, 112, 17), Some(Target::MenuItem(0)));
-        assert_eq!(hit(&app, screen, 112, 18), Some(Target::MenuItem(1)));
+        assert_eq!(hit(&app, screen, 112, 16), Some(Target::MenuItem(0)));
+        assert_eq!(hit(&app, screen, 112, 18), Some(Target::MenuItem(2)));
     }
 
     #[test]
@@ -8234,6 +8253,70 @@ mod tests {
                 Some(Target::Sidebar(PaneId(3)))
             );
         }
+    }
+
+    #[test]
+    fn pinned_panes_are_listed_under_their_own_heading() {
+        use SidebarRow::{Heading, Pane};
+        let mut app = grouped();
+        // The waiting agent.
+        app.panes[1].info.pinned = true;
+        let rows = sidebar_rows(&app, Rect::new(0, 0, 29, 20));
+        assert_eq!(rows[0].0, Heading(SidebarGroup::Pinned, 1));
+        assert_eq!(rows[1].0, Pane(PaneId(2)));
+        // As tall as among the agents that need the user.
+        assert_eq!(rows[1].1.height, 3);
+        assert!(
+            !rows
+                .iter()
+                .any(|(row, _)| matches!(row, Heading(SidebarGroup::NeedsYou, _)))
+        );
+        assert!(sidebar_line(&drawn(&app), 1).starts_with(" PINNED"));
+
+        let screen = Rect::new(0, 0, 110, 20);
+        let inner = sidebar_block().inner(
+            layout(screen, app.sidebar_cols(), app.show_bar())
+                .sidebar
+                .unwrap(),
+        );
+        let (_, row) = sidebar_rows(&app, inner)[1];
+        assert_eq!(
+            hit(&app, screen, row.x + 2, row.y),
+            Some(Target::Sidebar(PaneId(2)))
+        );
+    }
+
+    #[test]
+    fn pinned_panes_are_flagged_in_the_flat_list() {
+        let mut app = many(2);
+        app.sidebar_order = SidebarOrder::Created;
+        let line = |app: &App| sidebar_entry(app, 1, 2, 29, 1, false)[0].clone();
+        let before = line(&app);
+        app.panes[1].info.pinned = true;
+        let after = line(&app);
+        assert_eq!(after.width(), before.width());
+        assert!(after.to_string().starts_with(" 2⚑○"), "{after}");
+
+        app.mode = Mode::Prompt(PromptFor::RenamePane(PaneId(2)));
+        assert!(line(&app).to_string().starts_with(" 2⚑○"));
+    }
+
+    #[test]
+    fn pinned_panes_lead_the_rail() {
+        let mut app = grouped();
+        app.panes[1].info.pinned = true;
+        assert_eq!(
+            rail(&app, 8)[..2],
+            [
+                (RailRow::Heading(SidebarGroup::Pinned, 1), 0),
+                (RailRow::Pane(PaneId(2)), 1),
+            ]
+        );
+        // Too short for every agent: the counts go by state.
+        assert_eq!(
+            rail(&app, 3)[0],
+            (RailRow::Summary(SidebarGroup::NeedsYou, 1), 0)
+        );
     }
 
     #[test]

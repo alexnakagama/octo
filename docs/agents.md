@@ -615,7 +615,8 @@ spawn = false               # default; true (with reply) lets the page start age
 - `layout` and `max_tiles` are still accepted but ignored; split with prefix `|` or `-`
   ([ADR 0018](decisions/0018-manual-splits.md)).
 - Right-click an agent in the sidebar or on its title bar, or a workspace in the bar,
-  for a Rename/Close menu. Close asks for a `y` first (prefix `x` doesn't).
+  for a Rename/Close menu; an agent's also has Pin or Unpin (`p`). Close asks for a
+  `y` first (prefix `x` doesn't).
 - Rename an agent with prefix `r` (the prompt starts with its current name) or
   `octo rename <pane> <name>`. The name is saved with the pane and survives a restart.
   Agents are renamed in the sidebar and workspaces (prefix `,`) in the bar; a dialog
@@ -635,6 +636,12 @@ spawn = false               # default; true (with reply) lets the page start age
   toggles to a list grouped under NEEDS YOU, WORKING and QUIET
   ([ADR 0032](decisions/0032-grouped-sidebar.md)); `sidebar_order` sets the starting
   one.
+- Prefix `*` pins the focused agent or shell, and unpins it. Pinned ones come first in
+  their workspace whatever their state: marked `⚑` in the flat list, under a PINNED
+  heading in the grouped one. They can be dragged among themselves only. The pin is
+  saved with the pane and survives a restart. "Oldest waiting" (prefix `a`), the
+  overview, the board and the phone view ignore it
+  ([ADR 0094](decisions/0094-sidebar-pin.md)).
 - Prefix `s` shrinks the sidebar to a 5-column rail with each agent's state and the
   group counts, and back. Terminals under 70 columns always get the rail, and under
   45 neither is drawn. Agents in the rail can be clicked and right-clicked; if they

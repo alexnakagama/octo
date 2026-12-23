@@ -103,6 +103,7 @@ mod tests {
             changed_files: changed.iter().map(|&p| p.into()).collect(),
             issue: None,
             order: 0,
+            pinned: false,
         }
     }
 

@@ -371,6 +371,20 @@ impl Engine {
         Ok(())
     }
 
+    /// Pins a pane to the top of its workspace, or unpins it.
+    pub fn pin_pane(&self, id: PaneId, pinned: bool) -> Result<(), CoreError> {
+        let pane = self.pane(id)?;
+        let mut st = lock(&pane.state);
+        if st.info.pinned == pinned {
+            return Ok(());
+        }
+        st.info.pinned = pinned;
+        let info = st.info.clone();
+        drop(st);
+        let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
+        Ok(())
+    }
+
     /// Moves `pane` to the place of `to`, a pane of the same workspace; those
     /// in between shift by one.
     pub fn move_pane(&self, pane: PaneId, to: PaneId) -> Result<(), CoreError> {
@@ -992,6 +1006,7 @@ impl Engine {
                 .issue
                 .or_else(|| restoring.and_then(|saved| saved.issue)),
             order,
+            pinned: restoring.is_some_and(|saved| saved.pinned),
         };
         let state = PaneState {
             emulator: Emulator::new(size),
@@ -1968,6 +1983,7 @@ fn saved_pane(pane: &Pane, st: &PaneState, workspace: usize) -> SavedPane {
         workspace,
         pr: st.info.pr.clone(),
         issue: st.info.issue,
+        pinned: st.info.pinned,
     }
 }
 
@@ -2095,6 +2111,7 @@ fn orphan(wt: &Worktree) -> SavedPane {
         workspace: 0,
         pr: None,
         issue: None,
+        pinned: false,
     }
 }
 
@@ -2345,6 +2362,7 @@ mod tests {
                 workspace: 0,
                 pr: None,
                 issue: None,
+                pinned: false,
             };
             resume_command(&saved, &profile::builtin(), &command)
         };
@@ -2820,6 +2838,45 @@ mod tests {
             Err(CoreError::EmptyName)
         ));
         assert_eq!(engine.panes()[0].name, before);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn pin_pane_updates_info_and_saved() {
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let id = engine.spawn(sh("sleep 5")).unwrap();
+        assert!(!engine.panes()[0].pinned);
+        engine.pin_pane(id, true).unwrap();
+        assert!(engine.panes()[0].pinned);
+        assert!(engine.saved().1[0].pinned);
+        let events = wait_for(
+            &mut rx,
+            |ev| matches!(ev, EngineEvent::PaneUpdated(info) if info.pinned),
+        );
+        assert!(!events.is_empty());
+        engine.pin_pane(id, false).unwrap();
+        assert!(!engine.panes()[0].pinned);
+        assert!(!engine.saved().1[0].pinned);
+        assert!(matches!(
+            engine.pin_pane(PaneId(999), true),
+            Err(CoreError::NoSuchPane(_))
+        ));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn pin_pane_survives_restart() {
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let id = engine.spawn(sh("true")).unwrap();
+        engine.pin_pane(id, true).unwrap();
+        wait_for(
+            &mut rx,
+            |ev| matches!(ev, EngineEvent::PaneUpdated(info) if info.id == id && info.state.is_exited()),
+        );
+        engine.restart(id, false).unwrap();
+        assert!(engine.panes()[0].pinned);
         engine.shutdown();
     }
 
@@ -4706,6 +4763,7 @@ mod tests {
             workspace: 0,
             pr: None,
             issue: None,
+            pinned: false,
         })
     }
 

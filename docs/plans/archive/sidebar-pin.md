@@ -1,3 +1,4 @@
+Status: done 2026-12-23
 # Pin agents and shells in the sidebar
 **Goal:** Keep chosen panes at the top of their workspace's sidebar whatever their state; the daemon remembers them.
 **Builds on:** ADR [0032](../../decisions/0032-grouped-sidebar.md) (groups), [0086](../../decisions/0086-sidebar-drag-sort.md) (manual order). New: ADR 0094.

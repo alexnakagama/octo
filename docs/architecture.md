@@ -248,7 +248,8 @@ running until the state matches or the pane goes away
   tile only. Mouse: click/wheel/passthrough/divider drag
   ([ADR 0014](decisions/0014-mouse-support.md)), drag the sidebar's edge to resize it
   ([ADR 0092](decisions/0092-sidebar-resize.md)), drag to sort the sidebar
-  ([ADR 0086](decisions/0086-sidebar-drag-sort.md)) or the workspace bar
+  ([ADR 0086](decisions/0086-sidebar-drag-sort.md), not across the line between
+  pinned and unpinned, [ADR 0094](decisions/0094-sidebar-pin.md)) or the workspace bar
   ([ADR 0087](decisions/0087-workspace-drag-sort.md)), and drag to copy a pane's text,
   done in the client from a frozen copy of its screen
   ([ADR 0022](decisions/0022-copy-selection.md)).

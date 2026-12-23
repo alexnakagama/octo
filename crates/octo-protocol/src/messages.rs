@@ -496,6 +496,8 @@ pub struct PaneInfo {
     /// Where the user put the pane among those of its workspace, lowest
     /// first; its id until it is moved.
     pub order: u32,
+    /// Whether the user keeps the pane at the top of its workspace.
+    pub pinned: bool,
 }
 
 impl PaneInfo {
@@ -776,6 +778,12 @@ pub enum ClientMsg {
     Seen {
         pane: PaneId,
     },
+    /// Pin the pane to the top of its workspace, or unpin it. A change gets a
+    /// [`ServerMsg::PaneUpdated`].
+    PinPane {
+        pane: PaneId,
+        pinned: bool,
+    },
 }
 
 /// Whether the daemon is serving the phone view, and where.
@@ -1052,6 +1060,7 @@ mod tests {
             changed_files: Vec::new(),
             issue: None,
             order: 0,
+            pinned: false,
         };
         assert!(!pane.needs_attention());
         pane.pr_status = Some(status(PrChecks::Failing, false));

@@ -288,6 +288,9 @@ fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
         ClientMsg::RenamePane { pane, name } => {
             engine.rename_pane(pane, name).map_err(|e| e.to_string())
         }
+        ClientMsg::PinPane { pane, pinned } => {
+            engine.pin_pane(pane, pinned).map_err(|e| e.to_string())
+        }
         ClientMsg::MovePane { pane, to } => engine.move_pane(pane, to).map_err(|e| e.to_string()),
         ClientMsg::MoveWorkspace { workspace, to } => engine
             .move_workspace(workspace, to)

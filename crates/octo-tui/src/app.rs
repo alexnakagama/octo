@@ -193,7 +193,7 @@ pub enum Mode {
     /// Typing a line of text into [`App::input`].
     Prompt(PromptFor),
     /// The menu opened by right-clicking a workspace or an agent, or clicking the
-    /// current workspace; `selected` indexes [`MENU`].
+    /// current workspace; `selected` indexes [`App::menu_items`].
     Menu {
         on: MenuFor,
         selected: usize,
@@ -269,9 +269,6 @@ pub enum MenuFor {
     /// Opens below the pointer, which was at (`col`, `row`) of the screen.
     Pane { pane: PaneId, col: u16, row: u16 },
 }
-
-/// The entries of [`Mode::Menu`], in order.
-pub const MENU: [&str; 2] = ["Rename", "Close"];
 
 /// What the text typed in [`Mode::Prompt`] is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -653,6 +650,8 @@ pub enum SidebarOrder {
 /// A heading of the sidebar in [`SidebarOrder::Attention`], in the order shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SidebarGroup {
+    /// Pinned by the user, whatever the state.
+    Pinned,
     /// [`PaneInfo::needs_attention`].
     NeedsYou,
     /// Working or starting.
@@ -728,6 +727,15 @@ impl PaneEntry {
             info,
             pulse: None,
             mirror: PaneMirror::new(size),
+        }
+    }
+
+    /// The heading the grouped sidebar lists the pane under.
+    pub fn shown_group(&self) -> SidebarGroup {
+        if self.info.pinned {
+            SidebarGroup::Pinned
+        } else {
+            self.group
         }
     }
 
@@ -1034,14 +1042,15 @@ impl App {
         self.panes.iter().find(|p| p.info.id == id)
     }
 
-    /// The panes of the current workspace, in the order set by hand.
+    /// The panes of the current workspace: the pinned ones first, then the
+    /// others, each in the order set by hand.
     pub fn current_panes(&self) -> impl Iterator<Item = &PaneEntry> {
         let mut panes: Vec<&PaneEntry> = self
             .panes
             .iter()
             .filter(|p| p.info.workspace == self.current)
             .collect();
-        panes.sort_by_key(|p| (p.info.order, p.info.id));
+        panes.sort_by_key(|p| (!p.info.pinned, p.info.order, p.info.id));
         panes.into_iter()
     }
 
@@ -1055,10 +1064,21 @@ impl App {
         let mut ids: Vec<PaneId> = self.current_panes().map(|p| p.info.id).collect();
         if self.sidebar_order == SidebarOrder::Attention {
             let waiting = self.waiting_by_age();
+            let manual = ids.clone();
             let rank = |id: PaneId| {
-                let group = self.panes.iter().find(|p| p.info.id == id).map(|p| p.group);
-                // A pane only held in `NeedsYou` goes after the waiting ones.
-                let at = waiting.iter().position(|&w| w == id);
+                let group = self
+                    .panes
+                    .iter()
+                    .find(|p| p.info.id == id)
+                    .map(PaneEntry::shown_group);
+                // Pins keep the manual order. A pane only held in `NeedsYou`
+                // goes after the waiting ones.
+                let order = if group == Some(SidebarGroup::Pinned) {
+                    &manual
+                } else {
+                    &waiting
+                };
+                let at = order.iter().position(|&w| w == id);
                 (group, at.unwrap_or(usize::MAX), id)
             };
             ids.sort_by_key(|&id| rank(id));
@@ -1071,9 +1091,10 @@ impl App {
     pub fn sidebar_groups(&self) -> Vec<(SidebarGroup, Vec<PaneId>)> {
         let mut groups: Vec<(SidebarGroup, Vec<PaneId>)> = Vec::new();
         for id in self.sidebar_order() {
-            let Some(group) = self.panes.iter().find(|p| p.info.id == id).map(|p| p.group) else {
+            let Some(entry) = self.panes.iter().find(|p| p.info.id == id) else {
                 continue;
             };
+            let group = entry.shown_group();
             match groups.last_mut() {
                 Some((last, ids)) if *last == group => ids.push(id),
                 _ => groups.push((group, vec![id])),
@@ -3136,7 +3157,7 @@ impl App {
     }
 
     fn on_key_menu(&mut self, key: KeyEvent, on: MenuFor, selected: usize) -> Vec<Action> {
-        let last = MENU.len() - 1;
+        let last = self.menu_items(on).len() - 1;
         let pick = match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.mode = Mode::Menu {
@@ -3154,15 +3175,16 @@ impl App {
             }
             KeyCode::Enter => selected,
             KeyCode::Char('r') => 0,
-            KeyCode::Char('c') => 1,
+            KeyCode::Char('p') if matches!(on, MenuFor::Pane { .. }) => 1,
+            // Close is the last entry of both menus.
+            KeyCode::Char('c') => last,
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.mode = Mode::Normal;
                 return Vec::new();
             }
             _ => return Vec::new(),
         };
-        self.menu_pick(on, pick);
-        Vec::new()
+        self.menu_pick(on, pick)
     }
 
     /// Opens the menu for `on`, leaving scroll mode or the diff view first.
@@ -3179,12 +3201,34 @@ impl App {
         actions
     }
 
-    /// Runs entry `i` of [`MENU`] for `on`.
-    fn menu_pick(&mut self, on: MenuFor, i: usize) {
+    /// The entries of [`Mode::Menu`] for `on`, in order.
+    pub fn menu_items(&self, on: MenuFor) -> &'static [&'static str] {
+        match on {
+            MenuFor::Workspace(_) => &["Rename", "Close"],
+            MenuFor::Pane { pane, .. } if self.is_pinned(pane) => &["Rename", "Unpin", "Close"],
+            MenuFor::Pane { .. } => &["Rename", "Pin", "Close"],
+        }
+    }
+
+    fn is_pinned(&self, pane: PaneId) -> bool {
+        self.panes
+            .iter()
+            .any(|p| p.info.id == pane && p.info.pinned)
+    }
+
+    /// Asks the daemon to pin `pane`, or to unpin it if it is pinned.
+    fn toggle_pin(&self, pane: PaneId) -> Vec<Action> {
+        let pinned = !self.is_pinned(pane);
+        vec![Action::Send(ClientMsg::PinPane { pane, pinned })]
+    }
+
+    /// Runs entry `i` of [`App::menu_items`] for `on`.
+    fn menu_pick(&mut self, on: MenuFor, i: usize) -> Vec<Action> {
         self.mode = Mode::Normal;
         match (i, on) {
             (0, MenuFor::Pane { pane, .. }) => self.prompt_rename_pane(pane),
-            (1, MenuFor::Pane { pane, .. }) => self.mode = Mode::Confirm(Pending::ClosePane(pane)),
+            (1, MenuFor::Pane { pane, .. }) => return self.toggle_pin(pane),
+            (2, MenuFor::Pane { pane, .. }) => self.mode = Mode::Confirm(Pending::ClosePane(pane)),
             (0, MenuFor::Workspace(workspace)) => {
                 // Start from the current name, so a small fix is a small edit.
                 self.input = self
@@ -3204,6 +3248,7 @@ impl App {
             }
             _ => {}
         }
+        Vec::new()
     }
 
     /// Asks for a new name for `pane`, starting from the current one.
@@ -3544,7 +3589,11 @@ impl App {
             match ev.kind {
                 MouseEventKind::Drag(MouseButton::Left) => {
                     let over = match target {
-                        Some(Target::Sidebar(id)) if id != drag.pane => Some(id),
+                        Some(Target::Sidebar(id))
+                            if id != drag.pane && self.same_pin(drag.pane, id) =>
+                        {
+                            Some(id)
+                        }
                         _ => None,
                     };
                     self.sidebar_drag = Some(SidebarDrag { over, ..drag });
@@ -3554,7 +3603,9 @@ impl App {
                     self.sidebar_drag = None;
                     return match drag.over {
                         Some(to)
-                            if self.can_sidebar_drag(drag.pane) && self.can_sidebar_drag(to) =>
+                            if self.can_sidebar_drag(drag.pane)
+                                && self.can_sidebar_drag(to)
+                                && self.same_pin(drag.pane, to) =>
                         {
                             vec![Action::Send(ClientMsg::MovePane {
                                 pane: drag.pane,
@@ -3662,7 +3713,7 @@ impl App {
         }
         if let Mode::Menu { on, .. } = self.mode {
             match target {
-                Some(Target::MenuItem(i)) => self.menu_pick(on, i),
+                Some(Target::MenuItem(i)) => return self.menu_pick(on, i),
                 Some(Target::MenuOutside) => self.mode = Mode::Normal,
                 _ => {}
             }
@@ -3754,6 +3805,18 @@ impl App {
     /// workspace, in a sidebar ordered by hand.
     fn can_sidebar_drag(&self, pane: PaneId) -> bool {
         self.sidebar_order == SidebarOrder::Created && self.workspace_of(pane) == Some(self.current)
+    }
+
+    /// Whether both panes are pinned or both are not: a move across that line
+    /// would not show.
+    fn same_pin(&self, a: PaneId, b: PaneId) -> bool {
+        let pinned = |id| {
+            self.panes
+                .iter()
+                .find(|p| p.info.id == id)
+                .map(|p| p.info.pinned)
+        };
+        pinned(a) == pinned(b)
     }
 
     /// Starts selecting at a left press in the focused pane's terminal area,
@@ -4456,6 +4519,11 @@ impl App {
                     SidebarOrder::Attention => SidebarOrder::Created,
                 };
             }
+            Command::Pin => {
+                if let Some(pane) = self.focused {
+                    return self.toggle_pin(pane);
+                }
+            }
             Command::Rename => {
                 if let Some(pane) = self.focused {
                     self.prompt_rename_pane(pane);
@@ -4828,6 +4896,7 @@ mod tests {
             changed_files: Vec::new(),
             issue: None,
             order: 0,
+            pinned: false,
         }
     }
 
@@ -6292,6 +6361,61 @@ mod tests {
         assert_eq!(SidebarGroup::of(&pane), SidebarGroup::NeedsYou);
         pane.state = AgentState::Working;
         assert_eq!(SidebarGroup::of(&pane), SidebarGroup::Working);
+    }
+
+    fn pinned(id: u32, state: AgentState) -> PaneInfo {
+        PaneInfo {
+            pinned: true,
+            ..info(id, state)
+        }
+    }
+
+    #[test]
+    fn pinned_panes_come_first_in_both_orders() {
+        let mut a = app(vec![
+            info(1, AgentState::Waiting),
+            info(2, AgentState::Working),
+            pinned(3, AgentState::Idle),
+        ]);
+        assert_eq!(ids(&a), [3, 1, 2]);
+        a.sidebar_order = SidebarOrder::Attention;
+        assert_eq!(
+            a.sidebar_groups(),
+            [
+                (SidebarGroup::Pinned, vec![PaneId(3)]),
+                (SidebarGroup::NeedsYou, vec![PaneId(1)]),
+                (SidebarGroup::Working, vec![PaneId(2)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn pinned_waiting_pane_stays_under_pinned() {
+        let mut a = app(vec![
+            info(1, AgentState::Waiting),
+            pinned(2, AgentState::Waiting),
+        ]);
+        a.sidebar_order = SidebarOrder::Attention;
+        assert_eq!(
+            a.sidebar_groups(),
+            [
+                (SidebarGroup::Pinned, vec![PaneId(2)]),
+                (SidebarGroup::NeedsYou, vec![PaneId(1)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn pinned_panes_keep_the_manual_order() {
+        // Pane 1 has waited longer, but pane 2 was put above it by hand.
+        let waiting = |id, order, since| PaneInfo {
+            order,
+            state_since: since,
+            ..pinned(id, AgentState::Waiting)
+        };
+        let mut a = app(vec![waiting(1, 2, 1), waiting(2, 1, 2)]);
+        a.sidebar_order = SidebarOrder::Attention;
+        assert_eq!(ids(&a), [2, 1]);
     }
 
     #[test]
@@ -7969,17 +8093,60 @@ mod tests {
 
             // Closing asks first.
             a.on_mouse(right, Some(target));
-            a.on_mouse(click(), Some(Target::MenuItem(1)));
+            a.on_mouse(click(), Some(Target::MenuItem(2)));
             assert_eq!(a.mode, Mode::Confirm(Pending::ClosePane(PaneId(2))));
             assert_eq!(
                 a.on_key(press(KeyCode::Char('y'))),
                 vec![Action::Send(ClientMsg::Close { pane: PaneId(2) })]
             );
             a.on_mouse(right, Some(target));
-            a.on_mouse(click(), Some(Target::MenuItem(1)));
+            a.on_mouse(click(), Some(Target::MenuItem(2)));
             assert!(a.on_key(press(KeyCode::Char('n'))).is_empty());
             assert_eq!(a.mode, Mode::Normal);
         }
+    }
+
+    #[test]
+    fn pin_key_and_menu_send_the_opposite_of_the_pin() {
+        let on = MenuFor::Pane {
+            pane: PaneId(1),
+            col: 0,
+            row: 0,
+        };
+        let mut a = two();
+        assert_eq!(a.menu_items(on), ["Rename", "Pin", "Close"]);
+        for pinned in [true, false] {
+            let sent = [Action::Send(ClientMsg::PinPane {
+                pane: PaneId(1),
+                pinned,
+            })];
+            a.on_key(prefix());
+            assert_eq!(a.on_key(press(KeyCode::Char('*'))), sent);
+            a.open_menu(on);
+            assert_eq!(a.on_key(press(KeyCode::Char('p'))), sent);
+            assert_eq!(a.mode, Mode::Normal);
+            a.open_menu(on);
+            assert_eq!(a.on_mouse(click(), Some(Target::MenuItem(1))), sent);
+            a.panes[0].info.pinned = true;
+        }
+        assert_eq!(a.menu_items(on), ["Rename", "Unpin", "Close"]);
+    }
+
+    #[test]
+    fn pin_key_without_a_focused_pane_sends_nothing() {
+        let mut a = app(Vec::new());
+        a.on_key(prefix());
+        assert_eq!(a.on_key(press(KeyCode::Char('*'))), []);
+    }
+
+    #[test]
+    fn workspace_menu_has_no_pin() {
+        let mut a = two_workspaces();
+        let on = MenuFor::Workspace(WorkspaceId(2));
+        assert_eq!(a.menu_items(on), ["Rename", "Close"]);
+        a.open_menu(on);
+        assert!(a.on_key(press(KeyCode::Char('p'))).is_empty());
+        assert!(matches!(a.mode, Mode::Menu { .. }));
     }
 
     #[test]
@@ -8317,6 +8484,24 @@ mod tests {
             info(2, AgentState::Idle),
             info(3, AgentState::Idle),
         ])
+    }
+
+    #[test]
+    fn pinned_and_unpinned_panes_cannot_be_dragged_across() {
+        let mut a = three();
+        for i in [0, 1] {
+            a.panes[i].info.pinned = true;
+        }
+        let over = |id| Some(Target::Sidebar(PaneId(id)));
+        assert_eq!(drag_row(&mut a, 1, over(3)), []);
+        assert_eq!(drag_row(&mut a, 3, over(1)), []);
+        assert_eq!(
+            drag_row(&mut a, 1, over(2)),
+            [Action::Send(ClientMsg::MovePane {
+                pane: PaneId(1),
+                to: PaneId(2),
+            })]
+        );
     }
 
     #[test]

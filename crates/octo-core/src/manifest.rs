@@ -66,6 +66,9 @@ pub struct SavedPane {
     /// The GitHub issue it was started from.
     #[serde(default)]
     pub issue: Option<u64>,
+    /// Whether the user keeps it at the top of its workspace.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +176,7 @@ mod tests {
                     branch: "octo/claude".into(),
                 }),
                 issue: Some(3),
+                pinned: true,
             }],
             workspaces: vec![
                 SavedWorkspace {
@@ -227,6 +231,7 @@ mod tests {
             r#"{"version":2,"repos":[],"panes":[{"name":"a","profile":"shell","command":[],"cwd":null,"worktree":null,"agent_session":null,"workspace":0}]}"#,
         )?;
         assert_eq!(load(&path)?.panes[0].pr, None);
+        assert!(!load(&path)?.panes[0].pinned);
         Ok(())
     }
 

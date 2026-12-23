@@ -83,6 +83,8 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 - Workspaces, manual splits, zoom and a grouped sidebar. Drag an agent in the
   sidebar to set its order (in the "created" sort), or a workspace in the bar.
   Drag the sidebar's edge to resize it, double-click it to reset.
+- Pin an agent or shell (`Ctrl-B *`) to keep it at the top of its workspace's
+  sidebar, whatever its state.
 - `cd` to a project in a shell and new agents start there (Linux).
 - Sessions survive a daemon restart, and Claude resumes its conversation.
 - The computer doesn't go to sleep by itself while agents work.
@@ -207,6 +209,7 @@ collects it only while no client is attached, and loses it if it restarts.
 | New agents from issues       | `I` |                             |       |
 | Catch me up                  | `b` |                             |       |
 | Board                        | `B` |                             |       |
+| Pin / unpin agent            | `*` |                             |       |
 
 | Review (worktree agents)     |     | View and session            |       |
 |------------------------------|-----|-----------------------------|-------|
