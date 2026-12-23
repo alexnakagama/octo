@@ -1411,27 +1411,36 @@ fn list_rows(
 }
 
 /// The height of a pane's entry under the heading of `group`. It never depends
-/// on what the agent says, so rows hold still.
-fn grouped_height(app: &App, group: SidebarGroup, pane: PaneId) -> u16 {
+/// on what the agent says, so rows hold still. With `expand`, the focused agent
+/// keeps its lines when it goes quiet, as it does while the user types to it.
+fn grouped_height(app: &App, group: SidebarGroup, pane: PaneId, expand: bool) -> u16 {
     let worktree = || {
         app.panes
             .iter()
             .any(|p| p.info.id == pane && p.info.branch.is_some())
     };
     match group {
-        SidebarGroup::NeedsYou if worktree() => 3,
-        SidebarGroup::NeedsYou | SidebarGroup::Working => 2,
-        SidebarGroup::Quiet => 1,
+        SidebarGroup::Quiet if !expand || app.focused() != Some(pane) => 1,
+        SidebarGroup::NeedsYou | SidebarGroup::Quiet if worktree() => 3,
+        SidebarGroup::NeedsYou | SidebarGroup::Working | SidebarGroup::Quiet => 2,
     }
 }
 
 /// The grouped sidebar, in the roomiest layout that fits: full entries with a
-/// blank row between groups, then without, then one line each; with no room for
-/// the headings either, a plain list.
+/// blank row between groups, then without; the same two with a focused quiet
+/// agent on one line, so focusing it never shrinks the others; then one line
+/// each; with no room for the headings either, a plain list.
 fn grouped_rows(app: &App, inner: Rect) -> Vec<(SidebarRow, Rect)> {
     let groups = app.sidebar_groups();
-    // The blank rows between groups, and whether entries take one line.
-    for (gap, compact) in [(1, false), (0, false), (0, true)] {
+    // The blank rows between groups, whether a focused quiet agent is expanded,
+    // and whether entries take one line.
+    for (gap, expand, compact) in [
+        (1, true, false),
+        (0, true, false),
+        (1, false, false),
+        (0, false, false),
+        (0, false, true),
+    ] {
         let mut rows = Vec::new();
         let mut y = 0;
         for (i, (group, ids)) in groups.iter().enumerate() {
@@ -1444,7 +1453,7 @@ fn grouped_rows(app: &App, inner: Rect) -> Vec<(SidebarRow, Rect)> {
                 let height = if compact {
                     1
                 } else {
-                    grouped_height(app, *group, id)
+                    grouped_height(app, *group, id, expand)
                 };
                 rows.push((SidebarRow::Pane(id), y, height));
                 y += height;
@@ -1725,7 +1734,8 @@ fn sidebar_entry(
 
 /// An entry of the grouped sidebar. Its heading says the state, so there is no
 /// state word; nor a number. `height` picks the lines: the name, what
-/// the agent is doing, then its work against the base.
+/// the agent is doing, then its work against the base. The context gauge is on
+/// the second line; an entry without one ends with the percentage instead.
 fn grouped_entry(
     app: &App,
     p: &PaneEntry,
@@ -1748,8 +1758,12 @@ fn grouped_entry(
         spans.push(field);
         Line::from(spans)
     } else {
+        // Its room is taken from the name and the badges, so it always shows.
+        let context = p.info.usage.as_ref().filter(|_| height < 2);
+        let context = context.and_then(|u| usage::percent(u, &theme));
+        let context_width = context.as_ref().map_or(0, |c| c.width() + 1);
         // The mark, the glyph and the icon are before the name.
-        let name_width = total.saturating_sub(3 + icon_width);
+        let name_width = total.saturating_sub(3 + icon_width + context_width);
         let name = truncate(&display_name(&p.info), name_width);
         let pad = name_width.saturating_sub(width(&name));
         // With a line of their own, the badges stay off this one.
@@ -1767,6 +1781,10 @@ fn grouped_entry(
         spans.push(name);
         spans.extend(badges);
         spans.push(Span::raw(" ".repeat(pad - used)));
+        if let Some(context) = context {
+            spans.push(Span::raw(" "));
+            spans.push(context);
+        }
         Line::from(spans)
     };
     let mut lines = vec![first];
@@ -7269,13 +7287,15 @@ mod tests {
         assert_eq!(line(8), "");
         assert!(line(10).starts_with(" QUIET"));
         assert_eq!(line(11), "▌○ $ agent-1");
-        assert_eq!(line(12), " ○ $ agent-4");
-        assert_eq!(line(13), "");
+        // Quiet, but focused: it keeps its second line.
+        assert_eq!(line(12), "▌");
+        assert_eq!(line(13), " ○ $ agent-4");
+        assert_eq!(line(14), "");
         let buf = term.backend().buffer();
         let theme = app.theme();
         assert_eq!(buf[(1, 1)].fg, theme.waiting);
         assert_eq!(buf[(3, 3)].fg, theme.muted);
-        assert_eq!(buf[(5, 12)].fg, theme.muted);
+        assert_eq!(buf[(5, 13)].fg, theme.muted);
         assert_ne!(buf[(5, 11)].fg, theme.muted);
     }
 
@@ -7306,6 +7326,71 @@ mod tests {
         let line = sidebar_line(&drawn(&app), 2);
         assert!(!line.contains("#7"), "{line}");
         assert!(line.contains("+12 −3"), "{line}");
+    }
+
+    fn usage(percent: u8) -> Option<octo_protocol::TokenUsage> {
+        Some(octo_protocol::TokenUsage {
+            context: 0,
+            window: None,
+            input: 100_000,
+            output: 20_000,
+            used_percent: Some(percent),
+        })
+    }
+
+    #[test]
+    fn typing_to_a_finished_agent_keeps_its_stats() {
+        let mut app = worktree_app(AgentState::Waiting, 12);
+        app.panes[0].info.usage = usage(62);
+        set_todos(&mut app, 3, 5);
+        app.sidebar_order = SidebarOrder::Attention;
+        app.tick();
+        let entry = |app: &App| {
+            let term = drawn(app);
+            [2, 3, 4].map(|y| sidebar_line(&term, y))
+        };
+        let waiting = entry(&app);
+        assert!(waiting[1].contains("3/5"), "{waiting:?}");
+        assert!(waiting[1].contains("62%"), "{waiting:?}");
+        assert!(waiting[2].contains("+12 −3"), "{waiting:?}");
+
+        // The first key makes it idle, and it moves to QUIET.
+        app.panes[0].info.state = AgentState::Idle;
+        app.tick();
+        assert_eq!(app.panes[0].group, SidebarGroup::Quiet);
+        assert_eq!(entry(&app)[1..], waiting[1..]);
+    }
+
+    #[test]
+    fn quiet_agent_shows_its_context_on_its_only_line() {
+        let mut app = many(2);
+        app.panes[1].info.usage = usage(91);
+        app.panes[1].info.changes = Some(DiffStat {
+            files: 1,
+            insertions: 12,
+            deletions: 3,
+        });
+        app.sidebar_order = SidebarOrder::Attention;
+        app.tick();
+        let line = |app: &App, total| {
+            let lines = grouped_entry(app, &app.panes[1], total, 1, false);
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].width(), total);
+            lines[0].to_string()
+        };
+        assert_eq!(line(&app, 29), " ○ $ agent-2 +12 −3       91%");
+        let entry = grouped_entry(&app, &app.panes[1], 29, 1, false);
+        let last = entry[0].spans.last().unwrap();
+        assert_eq!(last.style.fg, Some(app.theme().warn));
+        // It outlasts the badges, and a long name makes room for it.
+        assert_eq!(line(&app, 19), " ○ $ agent-2    91%");
+        app.panes[1].info.name = "a-very-long-agent-name".into();
+        let long = line(&app, 19);
+        assert!(long.ends_with("… 91%"), "{long}");
+        // The gauge on the second line already says it.
+        let two = grouped_entry(&app, &app.panes[1], 29, 2, false);
+        assert!(!two[0].to_string().contains("91%"));
+        assert!(two[1].to_string().contains("91%"));
     }
 
     #[test]
@@ -7887,7 +7972,9 @@ mod tests {
         let screen = Rect::new(0, 0, 120, 20);
         assert_eq!(hit(&app, screen, 3, 2), Some(Target::Sidebar(PaneId(3))));
         assert_eq!(hit(&app, screen, 3, 6), Some(Target::Sidebar(PaneId(1))));
-        assert_eq!(hit(&app, screen, 3, 7), Some(Target::Sidebar(PaneId(2))));
+        // The focused agent's second line.
+        assert_eq!(hit(&app, screen, 3, 7), Some(Target::Sidebar(PaneId(1))));
+        assert_eq!(hit(&app, screen, 3, 8), Some(Target::Sidebar(PaneId(2))));
         assert!(render(&app).contains("NEEDS YOU"));
     }
 
@@ -8160,19 +8247,22 @@ mod tests {
                 .map(|(row, r)| (row, r.y, r.height))
                 .collect::<Vec<_>>()
         };
-        let full = |blank: u16| {
+        // `quiet` is the height of the focused quiet agent.
+        let full = |blank: u16, quiet: u16| {
             vec![
                 (Heading(NeedsYou, 1), 0, 1),
                 (Pane(PaneId(2)), 1, 3),
                 (Heading(Working, 1), 4 + blank, 1),
                 (Pane(PaneId(3)), 5 + blank, 2),
                 (Heading(Quiet, 1), 7 + 2 * blank, 1),
-                (Pane(PaneId(1)), 8 + 2 * blank, 1),
+                (Pane(PaneId(1)), 8 + 2 * blank, quiet),
             ]
         };
-        assert_eq!(rows(11), full(1));
-        assert_eq!(rows(10), full(0));
-        assert_eq!(rows(9), full(0));
+        assert_eq!(rows(12), full(1, 2));
+        assert_eq!(rows(11), full(0, 2));
+        assert_eq!(rows(10), full(0, 2));
+        // It gives up its second line before the others lose theirs.
+        assert_eq!(rows(9), full(0, 1));
         let lines = [
             Heading(NeedsYou, 1),
             Pane(PaneId(2)),

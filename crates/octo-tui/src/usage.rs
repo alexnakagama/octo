@@ -22,28 +22,33 @@ pub fn tokens(n: u64) -> String {
     }
 }
 
-/// How full the context is, then the session's tokens, in at most `room`
-/// columns. The tokens go first. Without a known percentage, tokens only.
-pub fn compact(u: &TokenUsage, room: usize, theme: &Theme) -> Vec<Span<'static>> {
-    let total = tokens(u.input.saturating_add(u.output));
-    let Some(percent) = u.percent() else {
-        if width(&total) > room {
-            return Vec::new();
-        }
-        return vec![Span::raw(total).fg(theme.muted)];
-    };
+/// How full the context is, colored as it fills up. `None` if unknown.
+pub fn percent(u: &TokenUsage, theme: &Theme) -> Option<Span<'static>> {
+    let percent = u.percent()?;
     let color = match percent {
         95.. => theme.error,
         80.. => theme.warn,
         _ => theme.muted,
     };
-    let percent = format!("{percent}%");
-    if width(&percent) > room {
+    Some(Span::raw(format!("{percent}%")).fg(color))
+}
+
+/// How full the context is, then the session's tokens, in at most `room`
+/// columns. The tokens go first. Without a known percentage, tokens only.
+pub fn compact(u: &TokenUsage, room: usize, theme: &Theme) -> Vec<Span<'static>> {
+    let total = tokens(u.input.saturating_add(u.output));
+    let Some(percent) = percent(u, theme) else {
+        if width(&total) > room {
+            return Vec::new();
+        }
+        return vec![Span::raw(total).fg(theme.muted)];
+    };
+    if percent.width() > room {
         return Vec::new();
     }
     let rest = format!(" · {total}");
-    let fits = width(&percent) + width(&rest) <= room;
-    let mut spans = vec![Span::raw(percent).fg(color)];
+    let fits = percent.width() + width(&rest) <= room;
+    let mut spans = vec![percent];
     if fits {
         spans.push(Span::raw(rest).fg(theme.muted));
     }
