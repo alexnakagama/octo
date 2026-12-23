@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use octo_protocol::{
-    AgentState, DiffStat, GithubStatus, PaneId, PaneInfo, PrChecks, PrState, PrTrouble, Size,
-    WorkspaceId,
+    ActivityKind, AgentState, DiffStat, GithubStatus, PaneId, PaneInfo, PrChecks, PrState,
+    PrTrouble, Size, WorkspaceId,
 };
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -406,15 +406,21 @@ pub fn state_glyph(state: AgentState, frame: usize, theme: &Theme) -> (&'static 
     }
 }
 
-/// An agent's ball in the sidebar: [`state_glyph`], but filled in the waiting
-/// color whenever the agent needs the user, pull request trouble included.
+/// An agent's glyph in the sidebar and on the board: [`state_glyph`], but one
+/// that needs the user shows why. An unknown reason keeps the plain ball.
 fn sidebar_glyph(app: &App, info: &PaneInfo) -> (&'static str, Color) {
-    let state = if info.needs_attention() {
-        AgentState::Waiting
-    } else {
-        info.state
-    };
-    state_glyph(state, app.frame, &app.theme())
+    let theme = app.theme();
+    if info.state == AgentState::Waiting {
+        match info.activity.as_ref().map(|a| a.kind) {
+            Some(ActivityKind::Permission) => return ("!", theme.waiting),
+            Some(ActivityKind::Question) => return ("?", theme.waiting),
+            _ => {}
+        }
+    } else if info.needs_attention() {
+        // Not waiting, so its pull request is in trouble.
+        return ("⇡", pr_color(info, &theme));
+    }
+    state_glyph(info.state, app.frame, &theme)
 }
 
 /// How a pane that just changed state is lit: a fading background, or, in a
@@ -7322,7 +7328,7 @@ mod tests {
         let term = drawn(&app);
         let line = |y| sidebar_line(&term, y).trim_end().to_owned();
         assert!(line(1).starts_with(" NEEDS YOU"));
-        assert_eq!(line(2), " ● $ agent-2");
+        assert_eq!(line(2), " ! $ agent-2");
         assert_eq!(line(3), "   Run cargo publish");
         assert_eq!(line(4), "   ↓3");
         assert_eq!(line(5), "");
@@ -8126,6 +8132,62 @@ mod tests {
                 "▌○  │",
             ]
         );
+    }
+
+    #[test]
+    fn rail_shows_why_an_agent_waits() {
+        let mut app = grouped();
+        app.frame = 0;
+        let waiting = |p: &&mut PaneEntry| p.info.state == AgentState::Waiting;
+        let p = app.panes.iter_mut().find(waiting).unwrap();
+        p.info.activity = Some(octo_protocol::Activity {
+            kind: ActivityKind::Permission,
+            text: "Run cargo publish".into(),
+        });
+        assert_eq!(rail_text(&narrow(&app, 12), 2), [" 1  │", " !  │"]);
+    }
+
+    #[test]
+    fn sidebar_glyph_shows_the_reason() {
+        use octo_protocol::PrStatus;
+        let app = worktree_app(AgentState::Waiting, 1);
+        let theme = app.theme();
+        let mut info = app.panes[0].info.clone();
+        for (kind, glyph) in [
+            (None, "●"),
+            (Some(ActivityKind::TurnDone), "●"),
+            (Some(ActivityKind::Tool), "●"),
+            (Some(ActivityKind::Permission), "!"),
+            (Some(ActivityKind::Question), "?"),
+        ] {
+            info.activity = kind.map(|kind| octo_protocol::Activity {
+                kind,
+                text: String::new(),
+            });
+            assert_eq!(sidebar_glyph(&app, &info), (glyph, theme.waiting));
+        }
+
+        // The wait comes before the pull request.
+        let failing = PrStatus {
+            state: PrState::Open,
+            checks: PrChecks::Failing,
+            changes_requested: false,
+            approved: false,
+        };
+        info.pr_status = Some(failing);
+        assert_eq!(sidebar_glyph(&app, &info), ("?", theme.waiting));
+
+        // Once the wait is over, what it was about no longer shows.
+        info.state = AgentState::Idle;
+        assert_eq!(sidebar_glyph(&app, &info), ("⇡", theme.error));
+        info.pr_status = Some(PrStatus {
+            checks: PrChecks::Passing,
+            changes_requested: true,
+            ..failing
+        });
+        assert_eq!(sidebar_glyph(&app, &info), ("⇡", theme.waiting));
+        info.pr_status = None;
+        assert_eq!(sidebar_glyph(&app, &info), ("○", theme.idle));
     }
 
     #[test]

@@ -631,8 +631,10 @@ spawn = false               # default; true (with reply) lets the page start age
   commands, move with ↑/↓ (or Ctrl-N/Ctrl-P, or the wheel) and press Enter, or
   click. With nothing typed, Enter goes to the agent that most needs you. "Close
   agent" asks for a `y` first ([ADR 0031](decisions/0031-command-palette.md)).
-- The sidebar lists agents in creation order. The ball before each name shows its
-  state, and is filled in the waiting color when the agent needs you. Prefix `S`
+- The sidebar lists agents in creation order. The glyph before each name shows its
+  state. When the agent needs you it shows why: `!` it wants permission, `?` it asks
+  something, `●` it finished its turn (or gave no reason), `⇡` its pull request is in
+  trouble ([ADR 0095](decisions/0095-attention-glyphs.md)). Prefix `S`
   toggles to a list grouped under NEEDS YOU, WORKING and QUIET
   ([ADR 0032](decisions/0032-grouped-sidebar.md)); `sidebar_order` sets the starting
   one.

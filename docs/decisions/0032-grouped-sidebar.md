@@ -1,7 +1,8 @@
 # ADR 0032: Sidebar grouped by state
 
-Status: Accepted, amended by [ADR 0033](0033-slim-sidebar.md) (narrow form) and
-[ADR 0093](0093-quiet-agents-keep-stats.md) (height of a focused quiet agent)
+Status: Accepted, amended by [ADR 0033](0033-slim-sidebar.md) (narrow form),
+[ADR 0093](0093-quiet-agents-keep-stats.md) (height of a focused quiet agent) and
+[ADR 0095](0095-attention-glyphs.md) (glyphs of agents that need the user)
 
 Update: the flat list is the default again. The headings were more than was wanted;
 the colored ball is enough. The grouped sidebar is opt-in.
