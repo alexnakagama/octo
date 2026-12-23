@@ -1254,7 +1254,8 @@ fn group_label(theme: &Theme, group: SidebarGroup) -> (&'static str, Color) {
     }
 }
 
-/// A group's name, with how many agents are in it on the right.
+/// A group's name and how many agents are in it, with a rule between them if
+/// there is room.
 fn sidebar_heading(
     theme: &Theme,
     group: SidebarGroup,
@@ -1264,9 +1265,17 @@ fn sidebar_heading(
     let (name, color) = group_label(theme, group);
     let count = format!("{count} ");
     let pad = total.saturating_sub(name.len() + count.len());
-    Line::from(format!("{name}{}{count}", " ".repeat(pad)))
-        .fg(color)
-        .bold()
+    // A space on each side, and at least one column of rule.
+    let gap = if pad < 3 {
+        " ".repeat(pad)
+    } else {
+        format!(" {} ", "─".repeat(pad - 2))
+    };
+    Line::from(vec![
+        Span::raw(name).fg(color).bold(),
+        Span::raw(gap).fg(theme.border),
+        Span::raw(count).fg(color).bold(),
+    ])
 }
 
 /// The height of every sidebar entry and the blank rows between them, for `n`
@@ -7151,7 +7160,24 @@ mod tests {
         assert!(!row_text(&term, 0).contains("attention"));
         assert!(!row_text(&term, 0).contains("agents"));
         let heading: String = row_text(&term, 1).chars().take(29).collect();
-        assert_eq!(heading, format!(" QUIET{}2 ", " ".repeat(21)));
+        assert_eq!(heading, format!(" QUIET {} 2 ", "─".repeat(19)));
+    }
+
+    #[test]
+    fn sidebar_heading_has_a_rule_when_it_fits() {
+        let app = many(1);
+        let theme = app.theme();
+        let heading = |total| sidebar_heading(&theme, SidebarGroup::NeedsYou, 3, total);
+
+        let line = heading(usize::from(SIDEBAR_MIN) - 1);
+        assert_eq!(line.to_string(), " NEEDS YOU ───── 3 ");
+        assert_eq!(line.spans[0].style.fg, Some(theme.waiting));
+        assert_eq!(line.spans[1].style.fg, Some(theme.border));
+        assert_eq!(line.spans[2].style.fg, Some(theme.waiting));
+        assert!(!line.spans[1].style.add_modifier.contains(Modifier::BOLD));
+
+        assert_eq!(heading(15).to_string(), " NEEDS YOU ─ 3 ");
+        assert_eq!(heading(14).to_string(), " NEEDS YOU  3 ");
     }
 
     /// The sidebar's columns of row `y`.

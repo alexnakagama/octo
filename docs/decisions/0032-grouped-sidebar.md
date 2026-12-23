@@ -13,6 +13,9 @@ Update (2026-12-23): the grouped sidebar is the default again, reversing the fir
 update. `sidebar_order = "created"` keeps the flat list, the only one that can be
 reordered by dragging ([ADR 0086](0086-sidebar-drag-sort.md)).
 
+Update (2026-12-23): a thin rule in the border color fills the space between a
+heading's name and its count.
+
 Date: 2026-12-12
 
 Amends the sidebar order of [ADR 0017](0017-agent-rename-and-sidebar-order.md) and
