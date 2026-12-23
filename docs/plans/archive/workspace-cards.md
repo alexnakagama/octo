@@ -1,3 +1,4 @@
+Status: done 2026-12-23
 # Workspace switcher with previews
 **Goal:** `Ctrl-B g` opens a card per workspace with a mini-map of its splits coloured by agent state, so you can pick a project by sight.
 **Builds on:** ADR [0015](../../decisions/0015-workspaces.md) (workspaces, navigator), [0026](../../decisions/0026-overview-cards.md) (card grid). New: ADR 0097.

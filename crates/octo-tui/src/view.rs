@@ -197,6 +197,8 @@ pub enum Target {
     NavigatorRow(NavRow),
     /// Outside the navigator, while it is open.
     NavigatorOutside,
+    /// A card of the workspace switcher.
+    WorkspaceCard(WorkspaceId),
     /// An entry of the open menu, indexing [`App::menu_items`].
     MenuItem(usize),
     /// Outside the menu, while it is open.
@@ -252,6 +254,12 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
         return rows
             .get(offset + usize::from(row - inner.y))
             .map(|&r| Target::NavigatorRow(r));
+    }
+    if let Mode::WorkspaceCards { selected } = app.mode {
+        let at = app.workspaces.iter().position(|w| w.id == selected);
+        let cards = workspace_grid(app, screen)?.cards(at.unwrap_or(0));
+        let (i, _) = cards.into_iter().find(|c| c.1.contains(pos))?;
+        return app.workspaces.get(i).map(|w| Target::WorkspaceCard(w.id));
     }
     if let Mode::Menu { on, .. } = app.mode {
         let Some(area) = menu_area(app, screen, on) else {
@@ -722,6 +730,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Mode::Navigator { selected } = app.mode {
         draw_navigator(f, app, selected);
     }
+    if let Mode::WorkspaceCards { selected } = app.mode {
+        draw_workspace_cards(f, app, selected);
+    }
     if let Mode::Menu { on, selected } = app.mode {
         draw_menu(f, app, on, selected);
     }
@@ -902,6 +913,7 @@ fn fades_background(app: &App, screen: Rect) -> bool {
         | Mode::Files { .. }
         | Mode::Away { .. }
         | Mode::Navigator { .. }
+        | Mode::WorkspaceCards { .. }
         | Mode::PrPreview
         | Mode::CatchUp
         | Mode::PhoneView
@@ -3517,6 +3529,160 @@ fn draw_overview_list(f: &mut Frame, app: &App, order: &[PaneId], selected: usiz
     f.render_stateful_widget(list, area, &mut state);
 }
 
+/// Largest workspace card, border included.
+const WORKSPACE_CARD_MAX: (u16, u16) = (60, 16);
+
+/// The cards of the workspace switcher; `None` when there are fewer than 2
+/// workspaces or the cards don't fit.
+fn workspace_grid(app: &App, screen: Rect) -> Option<Grid> {
+    let n = app.workspaces.len();
+    if n < 2 {
+        return None;
+    }
+    let (max_w, max_h) = WORKSPACE_CARD_MAX;
+    Grid::capped(board_area(app, screen), n, max_w, max_h)
+}
+
+/// How many workspace cards sit side by side; 0 when they can't be shown.
+pub fn workspace_cols(app: &App, screen: Rect) -> usize {
+    workspace_grid(app, screen).map_or(0, |grid| grid.cols())
+}
+
+/// A card per workspace, above the status line.
+fn draw_workspace_cards(f: &mut Frame, app: &App, selected: WorkspaceId) {
+    let Some(grid) = workspace_grid(app, f.area()) else {
+        return;
+    };
+    f.render_widget(Clear, board_area(app, f.area()));
+    let at = app.workspaces.iter().position(|w| w.id == selected);
+    for (i, area) in grid.cards(at.unwrap_or(0)) {
+        draw_workspace_card(f, app, i, Some(i) == at, area);
+    }
+}
+
+/// The card of `app.workspaces[index]`: its name, mini-map, folder and changes.
+fn draw_workspace_card(f: &mut Frame, app: &App, index: usize, selected: bool, area: Rect) {
+    let Some(ws) = app.workspaces.get(index) else {
+        return;
+    };
+    let theme = app.theme();
+    let border = if selected {
+        theme.accent
+    } else if app.waiting_in(ws.id) > 0 {
+        theme.waiting
+    } else {
+        theme.muted
+    };
+    // What a border line holds between its corners.
+    let room = usize::from(area.width.saturating_sub(2));
+    let mark = if ws.id == app.current {
+        " (current)"
+    } else {
+        ""
+    };
+    let name = format!(" {} {}", index + 1, ws.name);
+    let name = truncate(&name, room.saturating_sub(width(mark) + 1));
+    let title = Line::from(vec![
+        Span::raw(name).fg(theme.text).bold(),
+        Span::raw(mark).fg(theme.muted),
+        Span::raw(" "),
+    ]);
+    let mut block = Block::bordered()
+        .border_type(if selected {
+            BorderType::Thick
+        } else {
+            BorderType::Plain
+        })
+        .border_style(Style::default().fg(border))
+        .title_top(title);
+
+    let mut left = room;
+    let (added, removed) = app.workspace_changes(ws.id);
+    if added > 0 || removed > 0 {
+        let stats = Line::from(vec![
+            Span::raw(format!(" +{added}")).fg(theme.ok),
+            Span::raw(format!(" −{removed} ")).fg(theme.error),
+        ]);
+        left = room.saturating_sub(stats.width() + 1);
+        block = block.title_bottom(stats.right_aligned());
+    }
+    let folder = ws.cwd.as_deref().or_else(|| {
+        let first = app.panes.iter().find(|p| p.info.workspace == ws.id)?;
+        first.info.cwd.as_deref()
+    });
+    if let Some(folder) = folder
+        && left > 2
+    {
+        let folder = truncate_start(&tilde(app.home.as_deref(), folder), left - 2);
+        block = block.title_bottom(Line::from(format!(" {folder} ")).fg(theme.muted));
+    }
+
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    draw_minimap(f, app, ws.id, inner);
+}
+
+/// Workspace `id`'s splits at the size of `area`, a tile per pane shown, and
+/// under them the glyphs of the panes in no tile.
+fn draw_minimap(f: &mut Frame, app: &App, id: WorkspaceId, area: Rect) {
+    let theme = app.theme();
+    let Some(splits) = app.workspace_splits(id) else {
+        let row = Rect {
+            y: area.y + area.height / 2,
+            height: area.height.min(1),
+            ..area
+        };
+        let text = Line::from("no agents yet").fg(theme.muted).centered();
+        f.render_widget(text, row);
+        return;
+    };
+    let pane = |id| app.panes.iter().find(|p| p.info.id == id);
+
+    let mut map = area;
+    let hidden = app.workspace_hidden(id);
+    if !hidden.is_empty() && area.height > 1 {
+        map.height -= 1;
+        let mut line = Line::from(Span::raw("+").fg(theme.muted));
+        for info in hidden.iter().filter_map(|&p| pane(p)).map(|p| &p.info) {
+            let (glyph, color) = sidebar_glyph(app, info);
+            line.push_span(Span::raw(" "));
+            line.push_span(Span::raw(glyph).fg(color));
+        }
+        let row = Rect {
+            y: map.bottom(),
+            height: 1,
+            ..area
+        };
+        f.render_widget(line, row);
+    }
+
+    for (id, tile) in splits.areas(map) {
+        let Some(entry) = pane(id).filter(|_| !tile.is_empty()) else {
+            continue;
+        };
+        let (glyph, color) = sidebar_glyph(app, &entry.info);
+        let mut line = Line::from(Span::raw(glyph).fg(color));
+        let inner = if tile.width >= 3 && tile.height >= 3 {
+            let block = Block::bordered().border_style(Style::default().fg(color));
+            let inner = block.inner(tile);
+            f.render_widget(block, tile);
+            inner
+        } else {
+            tile
+        };
+        let name = format!(" {}", display_name(&entry.info));
+        if line.width() + width(&name) <= usize::from(inner.width) {
+            line.push_span(Span::raw(name).fg(theme.text));
+        }
+        let row = Rect {
+            y: inner.y + inner.height / 2,
+            height: 1,
+            ..inner
+        };
+        f.render_widget(line.centered(), row);
+    }
+}
+
 /// Whether the file view heads each workspace's rows with its name.
 fn files_sectioned(rows: &[files::FileRow]) -> bool {
     rows.first().map(|r| r.workspace) != rows.last().map(|r| r.workspace)
@@ -4447,6 +4613,7 @@ mod tests {
 
     use super::*;
     use crate::app::{Action, CatchUpView, Launch, PrPreview, SIDEBAR_MAX, SIDEBAR_MIN};
+    use crate::split::Splits;
     use octo_protocol::CatchUp;
     use octo_protocol::{RepoInfo, WebStatus};
     use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -8721,5 +8888,131 @@ mod tests {
         assert!(out.contains("1a2b3c4d"), "{out}");
         assert!(out.contains("reply"), "{out}");
         assert!(out.contains("just now"), "{out}");
+    }
+
+    fn workspace(id: u32, name: &str) -> octo_protocol::WorkspaceInfo {
+        octo_protocol::WorkspaceInfo {
+            id: WorkspaceId(id),
+            name: name.into(),
+            cwd: None,
+            order: id,
+        }
+    }
+
+    #[test]
+    fn workspace_cards_layout() {
+        let mut app = many(2);
+        let screen = Rect::new(0, 0, 200, 50);
+        assert_eq!(workspace_cols(&app, screen), 0);
+
+        app.on_server(ServerMsg::WorkspaceAdded(workspace(2, "api")));
+        assert_eq!(workspace_cols(&app, screen), 2);
+        let cards = workspace_grid(&app, screen).unwrap().cards(0);
+        let above = board_area(&app, screen);
+        for (_, card) in cards {
+            assert_eq!((card.width, card.height), WORKSPACE_CARD_MAX);
+            assert_eq!(above.intersection(card), card);
+        }
+        // Too small for even one card.
+        assert_eq!(workspace_cols(&app, Rect::new(0, 0, 30, 20)), 0);
+    }
+
+    #[test]
+    fn workspace_cards_draw() {
+        let mut app = many(4);
+        app.home = Some("/home/me".into());
+        app.panes[2].info.cwd = Some("/elsewhere".into());
+        for pane in &mut app.panes[..2] {
+            pane.info.changes = Some(DiffStat {
+                files: 1,
+                insertions: 3,
+                deletions: 1,
+            });
+        }
+        let mut ws = workspace(2, "api");
+        ws.cwd = Some("/home/me/code/api".into());
+        app.on_server(ServerMsg::WorkspaceAdded(ws));
+        assert!(
+            app.splits
+                .as_mut()
+                .unwrap()
+                .split(PaneId(1), Dir::Right, PaneId(2))
+        );
+        app.workspace_cols = 2;
+        app.mode = Mode::WorkspaceCards {
+            selected: WorkspaceId(1),
+        };
+
+        let text = screen(&app, 140, 30);
+        let row = |what: &str| {
+            text.lines()
+                .find(|l| l.contains(what))
+                .unwrap_or_else(|| panic!("no {what:?} in\n{text}"))
+        };
+        assert!(row("1 main").contains("(current)"), "{text}");
+        assert!(row("1 main").contains("2 api"), "{text}");
+        // Both splits side by side, the other two panes under them.
+        assert!(row("agent-1").contains("agent-2"), "{text}");
+        row("+ ○ ○");
+        row("no agents yet");
+        assert!(row("+6 −2").contains("~/code/api"), "{text}");
+
+        // The smallest card: tiles too low for a border still show.
+        app.splits = Some(Splits::new(PaneId(1)));
+        assert!(
+            app.splits
+                .as_mut()
+                .unwrap()
+                .split(PaneId(1), Dir::Down, PaneId(2))
+        );
+        let text = screen(&app, 72, 8);
+        assert!(text.contains("○ agent-1"), "{text}");
+        assert!(text.contains("○ agent-2"), "{text}");
+        assert!(text.contains("+ ○ ○"), "{text}");
+        assert!(text.contains("+6 −2"), "{text}");
+    }
+
+    #[test]
+    fn workspace_cards_mouse() {
+        let mut app = many(1);
+        for (id, name) in [(2, "api"), (3, "web"), (4, "docs")] {
+            app.on_server(ServerMsg::WorkspaceAdded(workspace(id, name)));
+        }
+        let screen = Rect::new(0, 0, 200, 50);
+        app.workspace_cols = workspace_cols(&app, screen);
+        assert_eq!(app.workspace_cols, 2);
+        let cards = |id| Mode::WorkspaceCards {
+            selected: WorkspaceId(id),
+        };
+        let mouse = |app: &mut App, kind, col, row| {
+            let ev = MouseEvent {
+                kind,
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            let target = hit(app, screen, col, row);
+            app.on_mouse(ev, target);
+        };
+        let click = MouseEventKind::Down(MouseButton::Left);
+        app.mode = cards(1);
+
+        mouse(&mut app, MouseEventKind::ScrollDown, 0, 0);
+        assert_eq!(app.mode, cards(3));
+        mouse(&mut app, MouseEventKind::ScrollUp, 0, 0);
+        assert_eq!(app.mode, cards(1));
+
+        let grid = workspace_grid(&app, screen).unwrap();
+        let (_, second) = grid.cards(0)[1];
+        assert_eq!(
+            hit(&app, screen, second.x, second.y),
+            Some(Target::WorkspaceCard(WorkspaceId(2)))
+        );
+        mouse(&mut app, click, second.x, second.y);
+        assert_eq!((&app.mode, app.current), (&Mode::Normal, WorkspaceId(2)));
+
+        app.mode = cards(2);
+        mouse(&mut app, click, 0, 0);
+        assert_eq!((&app.mode, app.current), (&Mode::Normal, WorkspaceId(2)));
     }
 }
