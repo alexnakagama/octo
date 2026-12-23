@@ -53,7 +53,8 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 - How far an agent is through its todo list, such as `2/5` (Claude Code), in the
   sidebar and the overview.
 - How full an agent's context window is, as a bar such as `▰▰▰▰▱ 62%` (Claude Code
-  and Codex), in the sidebar, the overview and the phone view.
+  and Codex), in the sidebar, the overview and the phone view. A quiet agent in the
+  grouped sidebar shows just the percentage until you focus it.
 - A brief glow when an agent starts waiting, finishes or fails.
 - A one-line count of agents by state at the bottom of the sidebar (shown when there
   is room).
@@ -117,7 +118,7 @@ Each [release](https://github.com/alexnakagama/octo/releases/latest) has archive
 for x86_64 and aarch64, on Linux (static) and macOS.
 
 ```sh
-VERSION=v0.17.0
+VERSION=v0.18.0
 TARGET=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl,
                                    #    x86_64-apple-darwin, aarch64-apple-darwin
 curl -LO "https://github.com/alexnakagama/octo/releases/download/$VERSION/octo-$VERSION-$TARGET.tar.gz"
