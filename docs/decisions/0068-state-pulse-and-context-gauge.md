@@ -1,6 +1,6 @@
 # ADR 0068: State-change pulse and context gauge
 
-Status: Accepted
+Status: Accepted, amended by [ADR 0096](0096-thin-context-gauge.md) (how the gauge looks)
 Date: 2026-12-17
 
 ## Context

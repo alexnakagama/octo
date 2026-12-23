@@ -1,4 +1,4 @@
-//! How an agent's token usage is drawn: `62% · 120k`.
+//! How an agent's token usage is drawn: `━━━╌╌ 62%`, or `62% · 120k`.
 
 use octo_protocol::TokenUsage;
 use ratatui::style::Stylize;
@@ -55,33 +55,52 @@ pub fn compact(u: &TokenUsage, room: usize, theme: &Theme) -> Vec<Span<'static>>
     spans
 }
 
-/// A 5-cell bar of how full the context is, then [`compact`], in at most
-/// `room` columns. Without a known percentage or room for the bar, [`compact`] alone.
+/// The percentage from which a gauge also shows the session's tokens.
+const NEARLY_FULL: u128 = 80;
+
+/// A thin 5-cell line of how full the context is and its percentage, in at
+/// most `room` columns: `━━━╌╌ 62%`. The tokens follow once it is nearly full.
+/// Without room for the line, the percentage alone; if that is unknown,
+/// [`compact`].
 pub fn gauge(u: &TokenUsage, room: usize, theme: &Theme) -> Vec<Span<'static>> {
     const CELLS: usize = 5;
-    let Some(percent) = u.percent() else {
+    let (Some(percent), Some(label)) = (u.percent(), percent(u, theme)) else {
         return compact(u, room, theme);
     };
-    if room < CELLS + 1 + width(&format!("{percent}%")) {
-        return compact(u, room, theme);
+    if room < CELLS + 1 + label.width() {
+        return if label.width() <= room {
+            vec![label]
+        } else {
+            Vec::new()
+        };
     }
-    let cells = CELLS as u128;
+    // Half cells, to the nearest one. Any use at all shows.
+    let steps = CELLS as u128 * 2;
     let least = u128::from(u.context > 0);
-    let filled = (percent * cells).div_ceil(100).clamp(least, cells) as usize;
+    let halves = ((percent * steps + 50) / 100).clamp(least, steps) as usize;
+    let mut line = "━".repeat(halves / 2);
+    if halves % 2 == 1 {
+        line.push('╸');
+    }
+    let empty = CELLS - halves.div_ceil(2);
     let color = match percent {
         95.. => theme.error,
-        80.. => theme.warn,
-        _ => theme.ok,
+        NEARLY_FULL.. => theme.warn,
+        _ => theme.tab,
     };
     let mut spans = Vec::new();
-    if filled > 0 {
-        spans.push(Span::raw("▰".repeat(filled)).fg(color));
+    if halves > 0 {
+        spans.push(Span::raw(line).fg(color));
     }
-    if filled < CELLS {
-        spans.push(Span::raw("▱".repeat(CELLS - filled)).fg(theme.muted));
+    if empty > 0 {
+        spans.push(Span::raw("╌".repeat(empty)).fg(theme.muted));
     }
     spans.push(Span::raw(" "));
-    spans.extend(compact(u, room - CELLS - 1, theme));
+    if percent >= NEARLY_FULL {
+        spans.extend(compact(u, room - CELLS - 1, theme));
+    } else {
+        spans.push(label);
+    }
     spans
 }
 
@@ -151,24 +170,35 @@ mod tests {
     }
 
     #[test]
-    fn gauge_drops_the_tokens_then_the_bar() {
-        let u = usage(124_000, Some(200_000));
-        assert_eq!(gauge_text(&u, 40), "▰▰▰▰▱ 62% · 120k");
-        assert_eq!(gauge_text(&u, 16), "▰▰▰▰▱ 62% · 120k");
-        assert_eq!(gauge_text(&u, 15), "▰▰▰▰▱ 62%");
-        assert_eq!(gauge_text(&u, 9), "▰▰▰▰▱ 62%");
-        assert_eq!(gauge_text(&u, 8), "62%");
+    fn gauge_drops_the_tokens_then_the_line() {
+        let u = usage(182_000, Some(200_000));
+        assert_eq!(gauge_text(&u, 40), "━━━━╸ 91% · 120k");
+        assert_eq!(gauge_text(&u, 16), "━━━━╸ 91% · 120k");
+        assert_eq!(gauge_text(&u, 15), "━━━━╸ 91%");
+        assert_eq!(gauge_text(&u, 9), "━━━━╸ 91%");
+        assert_eq!(gauge_text(&u, 8), "91%");
         assert_eq!(gauge_text(&u, 2), "");
     }
 
     #[test]
-    fn gauge_fills_by_rounding_up() {
-        let bar = |context| gauge_text(&usage(context, Some(1000)), 10);
-        assert!(bar(0).starts_with("▱▱▱▱▱ "));
-        assert!(bar(1).starts_with("▰▱▱▱▱ "));
-        assert!(bar(200).starts_with("▰▱▱▱▱ "));
-        assert!(bar(210).starts_with("▰▰▱▱▱ "));
-        assert!(bar(1500).starts_with("▰▰▰▰▰ "));
+    fn gauge_shows_tokens_only_when_nearly_full() {
+        let text = |context| gauge_text(&usage(context, Some(100)), 40);
+        assert_eq!(text(62), "━━━╌╌ 62%");
+        assert_eq!(text(79), "━━━━╌ 79%");
+        assert_eq!(text(80), "━━━━╌ 80% · 120k");
+        // No tokens in a narrow one either, though they would fit.
+        assert_eq!(gauge_text(&usage(5, Some(100)), 7), "5%");
+    }
+
+    #[test]
+    fn gauge_fills_by_half_cells() {
+        let line = |context| gauge_text(&usage(context, Some(1000)), 10);
+        assert!(line(0).starts_with("╌╌╌╌╌ "));
+        assert!(line(1).starts_with("╸╌╌╌╌ "));
+        assert!(line(180).starts_with("━╌╌╌╌ "));
+        assert!(line(300).starts_with("━╸╌╌╌ "));
+        assert!(line(1000).starts_with("━━━━━ "));
+        assert!(line(1500).starts_with("━━━━━ "));
     }
 
     #[test]
@@ -184,20 +214,20 @@ mod tests {
             ..usage(61_000, Some(1_000_000))
         };
         assert_eq!(u.percent(), Some(15));
-        assert_eq!(gauge_text(&u, 40), "▰▱▱▱▱ 15% · 120k");
+        assert_eq!(gauge_text(&u, 40), "━╌╌╌╌ 15%");
         // It needs no window either.
         let u = TokenUsage {
             used_percent: Some(85),
             ..usage(61_000, None)
         };
-        assert_eq!(gauge_text(&u, 40), "▰▰▰▰▰ 85% · 120k");
+        assert_eq!(gauge_text(&u, 40), "━━━━╸ 85% · 120k");
     }
 
     #[test]
     fn gauge_colors_a_filling_context() {
         let theme = Theme::default();
         let color = |context| gauge(&usage(context, Some(100)), 40, &theme)[0].style.fg;
-        assert_eq!(color(79), Some(theme.ok));
+        assert_eq!(color(79), Some(theme.tab));
         assert_eq!(color(80), Some(theme.warn));
         assert_eq!(color(95), Some(theme.error));
     }

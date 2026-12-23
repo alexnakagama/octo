@@ -52,7 +52,7 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 - One line on what it is doing, such as `Edit src/pane.rs` or a permission prompt.
 - How far an agent is through its todo list, such as `2/5` (Claude Code), in the
   sidebar and the overview.
-- How full an agent's context window is, as a bar such as `▰▰▰▰▱ 62%` (Claude Code
+- How full an agent's context window is, as a thin line such as `━━━╌╌ 62%` (Claude Code
   and Codex), in the sidebar, the overview and the phone view. A quiet agent in the
   grouped sidebar shows just the percentage until you focus it.
 - A brief glow when an agent starts waiting, finishes or fails.

@@ -5630,7 +5630,7 @@ mod tests {
     #[test]
     fn sidebar_rows_use_the_widest_width() {
         let badges = "↓12 ⚠2 #1234 +1234 −3";
-        let gauge = "▰▰▰▰▱ 62% · 120k";
+        let gauge = "━━━╌╌ 62%";
         let rows = sidebar_text(&crowded_app(SidebarOrder::Created, SIDEBAR_MAX));
         let first = format!("▌1 ● ✻ a-rather-long-agent-name {badges}");
         assert_eq!(rows[1], first);
@@ -6325,12 +6325,12 @@ mod tests {
         });
         let buf = overview(&mut app, 0, 100, 10);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
-        assert!(text.contains("+1 −3 ▰▰▰▰▱ 62% · 120k "), "{text}");
+        assert!(text.contains("+1 −3 ━━━╌╌ 62% "), "{text}");
 
         app.panes[0].info.changes = None;
         let buf = overview(&mut app, 0, 100, 10);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
-        assert!(text.contains(" ▰▰▰▰▱ 62% · 120k "), "{text}");
+        assert!(text.contains(" ━━━╌╌ 62% "), "{text}");
     }
 
     #[test]
@@ -6349,7 +6349,7 @@ mod tests {
         let buf = term.backend().buffer();
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("+12 −3"), "{text}");
-        assert!(!text.contains('%') && !text.contains('▰'), "{text}");
+        assert!(!text.contains('%') && !text.contains('╌'), "{text}");
     }
 
     #[test]
@@ -7869,10 +7869,10 @@ mod tests {
             output: 20_000,
             used_percent: None,
         });
-        assert_eq!(text(&app, 33), "▌  Edit a.rs     ▰▰▰▰▱ 62% · 120k");
-        assert_eq!(text(&app, 22), "▌  E… ▰▰▰▰▱ 62% · 120k");
+        assert_eq!(text(&app, 33), "▌  Edit a.rs            ━━━╌╌ 62%");
+        assert_eq!(text(&app, 22), "▌  Edit a.rs ━━━╌╌ 62%");
         set_todos(&mut app, 3, 5);
-        assert_eq!(text(&app, 30), "▌  ▰▱▱ 3/5 E… ▰▰▰▰▱ 62% · 120k");
+        assert_eq!(text(&app, 30), "▌  ▰▱▱ 3/5 Edit a.rs ━━━╌╌ 62%");
         assert_eq!(text(&app, 17), "▌  ▰▱▱ 3/5 E… 62%");
         assert_eq!(text(&app, 12), "▌  ▰▱▱ 3/5 …");
     }
@@ -7962,7 +7962,7 @@ mod tests {
         for order in [SidebarOrder::Created, SidebarOrder::Attention] {
             app.sidebar_order = order;
             let screen = render(&app);
-            assert!(screen.contains("▰▰▰▰▱ 62%"), "{screen}");
+            assert!(screen.contains("━━━╌╌ 62%"), "{screen}");
         }
     }
 
