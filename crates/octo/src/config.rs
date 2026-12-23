@@ -1,4 +1,5 @@
-//! The config file: TOML, read at startup. Only `theme` is ever written back.
+//! The config file: TOML, read at startup. Only `theme` and
+//! `sidebar_width` are ever written back.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
@@ -9,7 +10,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use octo_core::profile::{AgentHooks, AgentProfile, PromptMode};
 use octo_server::WebBind;
-use octo_tui::{Color, DiffSplit, IconSet, IconStyle, Prefix, ProfileIcon, SidebarOrder, Theme};
+use octo_tui::{
+    Color, DiffSplit, IconSet, IconStyle, Prefix, ProfileIcon, SIDEBAR_MAX, SIDEBAR_MIN,
+    SIDEBAR_WIDTH, SidebarOrder, Theme,
+};
 use serde::Deserialize;
 use toml_edit::{DocumentMut, Item};
 
@@ -31,6 +35,8 @@ pub struct Config {
     pub animations: bool,
     /// How the sidebar orders agents (default grouped by state).
     pub sidebar_order: SidebarOrder,
+    /// Columns of the full sidebar (default 30).
+    pub sidebar_width: u16,
     /// Minutes away after which reattaching shows what happened (default 5);
     /// 0 turns it off.
     pub away_digest_min: u32,
@@ -124,6 +130,7 @@ impl Default for Config {
             diff_split: DiffSplit::default(),
             animations: true,
             sidebar_order: SidebarOrder::default(),
+            sidebar_width: SIDEBAR_WIDTH,
             away_digest_min: 5,
             theme: Theme::default(),
             icons: IconSet::default(),
@@ -155,6 +162,8 @@ struct RawConfig {
     diff_split: Option<String>,
     animations: Option<bool>,
     sidebar_order: Option<String>,
+    /// Wider than the value, so that any number gets the range error.
+    sidebar_width: Option<i64>,
     away_digest_min: Option<u32>,
     theme: Option<String>,
     overlap_ignore: Option<Vec<String>>,
@@ -261,10 +270,19 @@ pub fn load(path: &Path) -> Result<Config> {
 /// written. The file is read again on every call, and left alone on error.
 pub fn save_theme(path: &Path, name: &str) -> Result<()> {
     Theme::parse(name).map_err(anyhow::Error::msg)?;
-    write_theme(path, name).with_context(|| format!("config file {}", path.display()))
+    write_key(path, "theme", name.into())
 }
 
-fn write_theme(path: &Path, name: &str) -> Result<()> {
+/// Sets `sidebar_width`, like [`save_theme`].
+pub fn save_sidebar_width(path: &Path, width: u16) -> Result<()> {
+    write_key(path, "sidebar_width", i64::from(width).into())
+}
+
+fn write_key(path: &Path, key: &str, value: toml_edit::Value) -> Result<()> {
+    try_write_key(path, key, value).with_context(|| format!("config file {}", path.display()))
+}
+
+fn try_write_key(path: &Path, key: &str, value: toml_edit::Value) -> Result<()> {
     // Renaming over a symlink would replace the link, so write to what it
     // points at. A dangling link is an error.
     let (target, text, permissions) = match std::fs::canonicalize(path) {
@@ -278,22 +296,21 @@ fn write_theme(path: &Path, name: &str) -> Result<()> {
         }
         Err(e) => return Err(e.into()),
     };
-    let text = with_theme(&text, name)?;
+    let text = with_key(&text, key, value)?;
     parse(&text)?;
     replace(&target, &text, permissions)?;
     Ok(())
 }
 
-fn with_theme(text: &str, name: &str) -> Result<String> {
+fn with_key(text: &str, key: &str, mut value: toml_edit::Value) -> Result<String> {
     let mut doc: DocumentMut = text.parse()?;
-    let mut value = toml_edit::Value::from(name);
-    match doc.get("theme") {
+    match doc.get(key) {
         // The decor holds the comment after the value.
         Some(Item::Value(old)) => *value.decor_mut() = old.decor().clone(),
-        Some(_) => bail!("`theme` is a table"),
+        Some(_) => bail!("`{key}` is a table"),
         None => {}
     }
-    doc["theme"] = Item::Value(value);
+    doc[key] = Item::Value(value);
     Ok(doc.to_string())
 }
 
@@ -333,6 +350,13 @@ fn parse(text: &str) -> Result<Config> {
         Some(other) => {
             bail!("invalid sidebar_order `{other}`: expected \"created\" or \"attention\"")
         }
+    };
+    let sidebar_width = match raw.sidebar_width {
+        None => SIDEBAR_WIDTH,
+        Some(n) => match u16::try_from(n) {
+            Ok(width) if (SIDEBAR_MIN..=SIDEBAR_MAX).contains(&width) => width,
+            _ => bail!("invalid sidebar_width {n}: expected {SIDEBAR_MIN} to {SIDEBAR_MAX}"),
+        },
     };
     let diff_split = match raw.diff_split.as_deref() {
         None | Some("auto") => DiffSplit::Auto,
@@ -390,6 +414,7 @@ fn parse(text: &str) -> Result<Config> {
         diff_split,
         animations: raw.animations.unwrap_or(true),
         sidebar_order,
+        sidebar_width,
         away_digest_min: raw.away_digest_min.unwrap_or(5),
         theme,
         icons,
@@ -723,6 +748,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_sidebar_width() {
+        assert_eq!(parse("").unwrap().sidebar_width, 30);
+        for width in [20, 45, 80] {
+            let config = parse(&format!("sidebar_width = {width}")).unwrap();
+            assert_eq!(config.sidebar_width, width);
+        }
+    }
+
+    #[test]
+    fn rejects_bad_sidebar_width() {
+        for width in ["19", "81", "-1", "70000"] {
+            let e = error(&format!("sidebar_width = {width}"));
+            let expected = format!("invalid sidebar_width {width}: expected 20 to 80");
+            assert!(e.contains(&expected), "{e}");
+        }
+    }
+
+    #[test]
     fn parses_theme() {
         assert_eq!(parse("").unwrap().theme, Theme::default());
         let config = parse("theme = \"tokyo-night\"").unwrap();
@@ -853,6 +896,19 @@ mod tests {
         std::fs::write(&path, before).unwrap();
         save_theme(&path, name).unwrap();
         std::fs::read_to_string(&path).unwrap()
+    }
+
+    #[test]
+    fn save_sidebar_width_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let web = "[web]\n# the phone\nenabled = true\n";
+        let before = format!("# mine\ntheme = \"tokyo-night\" # dark\n\n{web}");
+        std::fs::write(&path, before).unwrap();
+        save_sidebar_width(&path, 45).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        let top = "# mine\ntheme = \"tokyo-night\" # dark\nsidebar_width = 45\n";
+        assert_eq!(after, format!("{top}\n{web}"));
     }
 
     #[test]

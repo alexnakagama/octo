@@ -20,7 +20,7 @@ use ratatui::widgets::{
 use crate::age::age_label;
 use crate::app::{
     App, DiffView, FLASH_FOR, MENU, MenuFor, Mode, NavRow, PaneEntry, Pending, Prefix, PromptFor,
-    ReplyKind, SidebarGroup, SidebarOrder, SplitChoice,
+    ReplyKind, SIDEBAR_MAX, SIDEBAR_WIDTH, SidebarGroup, SidebarOrder, SplitChoice,
 };
 use crate::board::{self, Column};
 use crate::cards::{self, Grid};
@@ -44,10 +44,11 @@ use crate::todo;
 use crate::usage;
 use crate::widget::{Matches, TermView};
 
-const SIDEBAR_WIDTH: u16 = 30;
 /// Below this total width the sidebar shrinks to the rail to leave room for the
 /// pane.
-const MIN_WIDTH_FOR_SIDEBAR: u16 = SIDEBAR_WIDTH + 40;
+const MIN_WIDTH_FOR_SIDEBAR: u16 = SIDEBAR_WIDTH + MIN_MAIN_WIDTH;
+/// What a wider sidebar always leaves for the panes.
+const MIN_MAIN_WIDTH: u16 = 40;
 const RAIL_WIDTH: u16 = 5;
 /// Below this total width there is no rail either.
 const MIN_WIDTH_FOR_RAIL: u16 = RAIL_WIDTH + 40;
@@ -80,7 +81,8 @@ impl Areas {
     }
 }
 
-pub fn layout(area: Rect, wide_sidebar: bool, show_bar: bool) -> Areas {
+/// `sidebar` is the width the full sidebar was given, or `None` for the rail.
+pub fn layout(area: Rect, sidebar: Option<u16>, show_bar: bool) -> Areas {
     let bar_height = u16::from(show_bar && area.height > 2);
     let [bar, main, status] = Layout::vertical([
         Constraint::Length(bar_height),
@@ -91,9 +93,10 @@ pub fn layout(area: Rect, wide_sidebar: bool, show_bar: bool) -> Areas {
     let split = |width: u16| -> [Rect; 2] {
         Layout::horizontal([Constraint::Length(width), Constraint::Min(1)]).areas(main)
     };
+    let wanted = sidebar.filter(|_| main.width >= MIN_WIDTH_FOR_SIDEBAR);
     let (mut sidebar, mut rail, mut pane) = (None, None, main);
-    if wide_sidebar && main.width >= MIN_WIDTH_FOR_SIDEBAR {
-        let [s, p] = split(SIDEBAR_WIDTH);
+    if let Some(width) = wanted {
+        let [s, p] = split(width.min(main.width - MIN_MAIN_WIDTH));
         (sidebar, pane) = (Some(s), p);
     } else if main.width >= MIN_WIDTH_FOR_RAIL {
         let [r, p] = split(RAIL_WIDTH);
@@ -165,6 +168,11 @@ pub enum Target {
     /// An entry of the workspace bar.
     Workspace(WorkspaceId),
     Sidebar(PaneId),
+    /// The right edge of the sidebar or the rail; `max` is the widest it can
+    /// be dragged to on this screen.
+    SidebarEdge {
+        max: u16,
+    },
     Header(PaneId),
     /// A pane's terminal area; `col`/`row` are relative to it.
     Term {
@@ -308,7 +316,7 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
             _ => None,
         };
     }
-    let areas = layout(screen, app.wide_sidebar, app.show_bar());
+    let areas = layout(screen, app.sidebar_cols(), app.show_bar());
     // Toasts are drawn over everything, so nothing under them can be hit.
     if app.mode == Mode::Normal
         && let Some((i, _)) = toast_areas(app, areas.main)
@@ -324,6 +332,14 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
             .into_iter()
             .find(|(_, r)| r.contains(pos))
             .map(|(id, _)| Target::Workspace(id));
+    }
+    if screen.width >= MIN_WIDTH_FOR_SIDEBAR
+        && let Some(side) = areas.sidebar.or(areas.rail)
+        && side.contains(pos)
+        && pos.x + 1 == side.right()
+    {
+        let max = SIDEBAR_MAX.min(screen.width - MIN_MAIN_WIDTH);
+        return Some(Target::SidebarEdge { max });
     }
     if let Some(sidebar) = areas.sidebar {
         let inner = sidebar_block().inner(sidebar);
@@ -627,7 +643,7 @@ fn exit_card_over(app: &App, id: PaneId, width: u16, height: u16) -> bool {
 }
 
 pub fn draw(f: &mut Frame, app: &App) {
-    let areas = layout(f.area(), app.wide_sidebar, app.show_bar());
+    let areas = layout(f.area(), app.sidebar_cols(), app.show_bar());
     if let Some(bar) = areas.bar {
         draw_bar(f, app, bar);
     }
@@ -803,7 +819,7 @@ fn rename_target(app: &App) -> Option<(PromptFor, &'static str)> {
 /// Whether the bar or the sidebar shows the entry being renamed. When neither
 /// can, a dialog asks for the name instead.
 fn renames_in_place(app: &App, screen: Rect, what: PromptFor) -> bool {
-    let areas = layout(screen, app.wide_sidebar, app.show_bar());
+    let areas = layout(screen, app.sidebar_cols(), app.show_bar());
     match what {
         PromptFor::Rename(workspace) => areas
             .bar
@@ -909,7 +925,7 @@ fn fade(buf: &mut Buffer, area: Rect, theme: &Theme) {
 fn menu_area(app: &App, screen: Rect, on: MenuFor) -> Option<Rect> {
     let (x, y) = match on {
         MenuFor::Workspace(workspace) => {
-            let bar = layout(screen, app.wide_sidebar, app.show_bar()).bar?;
+            let bar = layout(screen, app.sidebar_cols(), app.show_bar()).bar?;
             let (_, entry) = bar_entries(app, bar)
                 .into_iter()
                 .find(|(id, _)| *id == workspace)?;
@@ -1061,12 +1077,23 @@ fn sidebar_block() -> Block<'static> {
     Block::default().borders(Borders::RIGHT).title_top("")
 }
 
+/// The sidebar's right edge stands out while it is dragged.
+fn edge_style(app: &App) -> Style {
+    let theme = app.theme();
+    let color = if app.sidebar_resize.is_some() {
+        theme.accent
+    } else {
+        theme.border
+    };
+    Style::default().fg(color)
+}
+
 fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     let theme = &app.theme();
     let title = " octo ";
     let mut block = sidebar_block()
         .style(Style::default().fg(theme.text).bg(theme.base))
-        .border_style(Style::default().fg(theme.border))
+        .border_style(edge_style(app))
         .title(Line::from(title).bold());
     // The grouped sidebar counts each group in its heading instead.
     if app.sidebar_order == SidebarOrder::Created {
@@ -1165,7 +1192,7 @@ fn draw_rail(f: &mut Frame, app: &App, area: Rect) {
     let theme = &app.theme();
     let block = sidebar_block()
         .style(Style::default().fg(theme.text).bg(theme.base))
-        .border_style(Style::default().fg(theme.border));
+        .border_style(edge_style(app));
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -3330,7 +3357,7 @@ fn overview_area(screen: Rect, n: usize) -> Rect {
 /// The cards of the overview, above the status line; `None` when they don't
 /// fit and the list is shown instead.
 pub fn overview_grid(app: &App, screen: Rect) -> Option<Grid> {
-    let status = layout(screen, app.wide_sidebar, app.show_bar()).status;
+    let status = layout(screen, app.sidebar_cols(), app.show_bar()).status;
     let area = Rect {
         height: status.y.saturating_sub(screen.y),
         ..screen
@@ -3348,7 +3375,7 @@ pub fn overview_cols(app: &App, screen: Rect) -> usize {
 fn draw_overview(f: &mut Frame, app: &App, selected: usize) {
     let order = app.overview_order();
     if let Some(grid) = overview_grid(app, f.area()) {
-        let status = layout(f.area(), app.wide_sidebar, app.show_bar()).status;
+        let status = layout(f.area(), app.sidebar_cols(), app.show_bar()).status;
         let above = Rect {
             height: status.y.saturating_sub(f.area().y),
             ..f.area()
@@ -3459,7 +3486,7 @@ fn files_area(screen: Rect, rows: &[files::FileRow]) -> Rect {
 
 /// The board's part of the screen: everything above the status line.
 fn board_area(app: &App, screen: Rect) -> Rect {
-    let status = layout(screen, app.wide_sidebar, app.show_bar()).status;
+    let status = layout(screen, app.sidebar_cols(), app.show_bar()).status;
     Rect {
         height: status.y.saturating_sub(screen.y),
         ..screen
@@ -4371,9 +4398,10 @@ mod tests {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::*;
-    use crate::app::{CatchUpView, Launch, PrPreview};
+    use crate::app::{Action, CatchUpView, Launch, PrPreview, SIDEBAR_MAX, SIDEBAR_MIN};
     use octo_protocol::CatchUp;
     use octo_protocol::{RepoInfo, WebStatus};
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
     fn sidebar_rows_of(app: &App, height: u16) -> Vec<String> {
         let mut term = Terminal::new(TestBackend::new(110, height)).unwrap();
@@ -4440,7 +4468,10 @@ mod tests {
 
     #[test]
     fn layout_slims_sidebar_when_narrow() {
-        let at = |width, wide| layout(Rect::new(0, 0, width, 40), wide, false);
+        let at = |width, wide: bool| {
+            let sidebar = wide.then_some(SIDEBAR_WIDTH);
+            layout(Rect::new(0, 0, width, 40), sidebar, false)
+        };
         let wide = at(120, true);
         assert!(wide.sidebar.is_some() && wide.rail.is_none());
         assert_eq!(wide.term_size(), Size { rows: 38, cols: 90 });
@@ -4453,6 +4484,19 @@ mod tests {
             let none = at(44, wide);
             assert!(none.sidebar.is_none() && none.rail.is_none());
             assert_eq!(none.main.width, 44);
+        }
+    }
+
+    #[test]
+    fn layout_uses_the_sidebar_width() {
+        let at = |width, sidebar| layout(Rect::new(0, 0, width, 40), Some(sidebar), false);
+        assert_eq!(at(120, 45).sidebar.map(|r| r.width), Some(45));
+        assert_eq!(at(120, 45).main.width, 75);
+        // A small terminal keeps room for the panes.
+        assert_eq!(at(90, 80).sidebar.map(|r| r.width), Some(50));
+        for sidebar in [SIDEBAR_MIN, SIDEBAR_MAX] {
+            let narrow = at(69, sidebar);
+            assert!(narrow.sidebar.is_none() && narrow.rail.is_some());
         }
     }
 
@@ -4718,7 +4762,7 @@ mod tests {
     #[test]
     fn toast_draws_top_right() {
         let app = toast_app(&["saved"]);
-        let main = layout(Rect::new(0, 0, 100, 20), app.wide_sidebar, app.show_bar()).main;
+        let main = layout(Rect::new(0, 0, 100, 20), app.sidebar_cols(), app.show_bar()).main;
         assert_eq!(toast_areas(&app, main), [(0, Rect::new(91, main.y, 9, 3))]);
         let shown = screen(&app, 100, 20);
         let lines: Vec<&str> = shown.lines().collect();
@@ -5256,7 +5300,7 @@ mod tests {
     fn divider_column(app: &App) -> Vec<(String, Color)> {
         let mut term = Terminal::new(TestBackend::new(110, 11)).unwrap();
         term.draw(|f| draw(f, app)).unwrap();
-        let main = layout(term.backend().buffer().area, true, false).main;
+        let main = layout(term.backend().buffer().area, Some(SIDEBAR_WIDTH), false).main;
         let d = divider_areas(app, main)[0].rect;
         d.rows()
             .map(|r| {
@@ -5309,13 +5353,156 @@ mod tests {
         assert!(text.contains("unsplit"));
     }
 
+    /// Sends a left button event at `column` on a screen of `width` columns,
+    /// with what is under it.
+    fn point(
+        app: &mut App,
+        width: u16,
+        kind: fn(MouseButton) -> MouseEventKind,
+        column: u16,
+    ) -> Vec<Action> {
+        let target = hit(app, Rect::new(0, 0, width, 20), column, 5);
+        let ev = MouseEvent {
+            kind: kind(MouseButton::Left),
+            column,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.on_mouse(ev, target)
+    }
+
+    #[test]
+    fn sidebar_edge_drag_resizes_and_saves() {
+        let mut app = two_agent_app();
+        let edge = hit(&app, Rect::new(0, 0, 120, 20), 29, 5);
+        assert_eq!(edge, Some(Target::SidebarEdge { max: 80 }));
+        point(&mut app, 120, MouseEventKind::Down, 29);
+        assert!(point(&mut app, 120, MouseEventKind::Drag, 44).is_empty());
+        assert_eq!(app.sidebar_width, 45);
+        point(&mut app, 120, MouseEventKind::Drag, 119);
+        assert_eq!(app.sidebar_width, 80);
+        point(&mut app, 120, MouseEventKind::Drag, 15);
+        assert_eq!(app.sidebar_width, SIDEBAR_MIN);
+        point(&mut app, 120, MouseEventKind::Drag, 39);
+        let actions = point(&mut app, 120, MouseEventKind::Up, 39);
+        assert_eq!(actions, vec![Action::SaveSidebarWidth(40)]);
+        assert!(app.sidebar_resize.is_none());
+
+        // A lost release saves nothing, and the next press starts over.
+        point(&mut app, 120, MouseEventKind::Down, 39);
+        point(&mut app, 120, MouseEventKind::Drag, 49);
+        assert!(point(&mut app, 120, MouseEventKind::Down, 49).is_empty());
+        assert_eq!(app.sidebar_resize.map(|r| r.start), Some(50));
+    }
+
+    #[test]
+    fn sidebar_edge_snaps_to_the_rail_and_back() {
+        let mut app = two_agent_app();
+        point(&mut app, 120, MouseEventKind::Down, 29);
+        point(&mut app, 120, MouseEventKind::Drag, 44);
+        point(&mut app, 120, MouseEventKind::Drag, 12);
+        assert!(!app.wide_sidebar);
+        assert!(point(&mut app, 120, MouseEventKind::Up, 12).is_empty());
+        assert_eq!(app.sidebar_width, SIDEBAR_WIDTH);
+
+        point(&mut app, 120, MouseEventKind::Down, RAIL_WIDTH - 1);
+        point(&mut app, 120, MouseEventKind::Drag, 49);
+        assert!(app.wide_sidebar);
+        let actions = point(&mut app, 120, MouseEventKind::Up, 49);
+        assert_eq!(actions, vec![Action::SaveSidebarWidth(50)]);
+    }
+
+    #[test]
+    fn sidebar_edge_press_alone_saves_nothing() {
+        let mut app = two_agent_app();
+        // Drawn narrower than it was set: a click keeps the setting.
+        app.sidebar_width = 60;
+        point(&mut app, 80, MouseEventKind::Down, 39);
+        assert!(app.sidebar_resize.is_some());
+        assert!(point(&mut app, 80, MouseEventKind::Up, 39).is_empty());
+        assert_eq!(app.sidebar_width, 60);
+
+        // A fresh app, so this press is not the second of a double click.
+        let mut app = two_agent_app();
+        app.wide_sidebar = false;
+        point(&mut app, 80, MouseEventKind::Down, RAIL_WIDTH - 1);
+        assert!(point(&mut app, 80, MouseEventKind::Up, RAIL_WIDTH - 1).is_empty());
+        assert!(!app.wide_sidebar);
+    }
+
+    #[test]
+    fn sidebar_edge_double_click_resets() {
+        let mut app = two_agent_app();
+        app.sidebar_width = 45;
+        point(&mut app, 120, MouseEventKind::Down, 44);
+        point(&mut app, 120, MouseEventKind::Up, 44);
+        let actions = point(&mut app, 120, MouseEventKind::Down, 44);
+        assert_eq!(actions, vec![Action::SaveSidebarWidth(SIDEBAR_WIDTH)]);
+        assert_eq!(app.sidebar_width, SIDEBAR_WIDTH);
+        assert!(app.sidebar_resize.is_none());
+
+        // On the rail it opens the sidebar; nothing changed, so no save.
+        app.wide_sidebar = false;
+        point(&mut app, 120, MouseEventKind::Down, RAIL_WIDTH - 1);
+        point(&mut app, 120, MouseEventKind::Up, RAIL_WIDTH - 1);
+        assert!(point(&mut app, 120, MouseEventKind::Down, RAIL_WIDTH - 1).is_empty());
+        assert!(app.wide_sidebar);
+        assert!(app.sidebar_resize.is_none());
+    }
+
+    #[test]
+    fn sidebar_edge_slow_clicks_do_not_reset() {
+        let mut app = two_agent_app();
+        app.sidebar_width = 45;
+        let first = Instant::now();
+        app.press_sidebar_edge(80, first);
+        point(&mut app, 120, MouseEventKind::Up, 44);
+        app.press_sidebar_edge(80, first + std::time::Duration::from_millis(500));
+        assert_eq!(app.sidebar_width, 45);
+        assert!(app.sidebar_resize.is_some());
+
+        // A drag in between is not a double click, however quick.
+        point(&mut app, 120, MouseEventKind::Drag, 49);
+        point(&mut app, 120, MouseEventKind::Up, 49);
+        assert!(point(&mut app, 120, MouseEventKind::Down, 49).is_empty());
+        assert_eq!(app.sidebar_width, 50);
+    }
+
+    #[test]
+    fn sidebar_edge_is_accented_while_dragged() {
+        let mut app = two_agent_app();
+        let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        let mut color = |app: &App, column: u16| {
+            term.draw(|f| draw(f, app)).unwrap();
+            term.backend().buffer()[(column, 5)].fg
+        };
+        for (wide, column) in [(true, 29), (false, RAIL_WIDTH - 1)] {
+            app.wide_sidebar = wide;
+            assert_eq!(color(&app, column), app.theme().border);
+            app.press_sidebar_edge(80, Instant::now());
+            assert_eq!(color(&app, column), app.theme().accent);
+            // The drag keeps the next press from being a double click.
+            point(&mut app, 120, MouseEventKind::Drag, column);
+            point(&mut app, 120, MouseEventKind::Up, column);
+        }
+    }
+
+    #[test]
+    fn sidebar_edge_is_inert_when_narrow() {
+        let mut app = two_agent_app();
+        let edge = hit(&app, Rect::new(0, 0, 69, 20), RAIL_WIDTH - 1, 5);
+        assert!(!matches!(edge, Some(Target::SidebarEdge { .. })));
+        point(&mut app, 69, MouseEventKind::Down, RAIL_WIDTH - 1);
+        assert!(app.sidebar_resize.is_none());
+    }
+
     #[test]
     fn divider_hit_and_drag_resize_the_split() {
         let mut app = two_agent_app();
         app.open_split_pick(Dir::Right);
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let screen = Rect::new(0, 0, 120, 20);
-        let main = layout(screen, app.wide_sidebar, app.show_bar()).main;
+        let main = layout(screen, app.sidebar_cols(), app.show_bar()).main;
         let d = divider_areas(&app, main)[0];
         let ev = |kind, column| ratatui::crossterm::event::MouseEvent {
             kind,
@@ -5339,6 +5526,71 @@ mod tests {
             None,
         );
         assert_eq!(app.splits.as_ref().unwrap().areas(main)[0].1.width, after);
+    }
+
+    /// An agent with everything a row can show, in a sidebar of `width`.
+    fn crowded_app(order: SidebarOrder, width: u16) -> App {
+        let mut app = worktree_app(AgentState::Waiting, 1234);
+        app.sidebar_order = order;
+        app.sidebar_width = width;
+        app.panes[0].info.name = "a-rather-long-agent-name".into();
+        app.panes[0].info.base = base(12, &[]);
+        app.panes[0].info.pr = pull_request(1234);
+        app.panes[0].info.overlaps = vec![overlap(2, &["a", "b"])];
+        set_todos(&mut app, 3, 5);
+        set_activity(&mut app, octo_protocol::ActivityKind::Tool, "Edit a.rs");
+        app.panes[0].info.usage = Some(octo_protocol::TokenUsage {
+            context: 124_000,
+            window: Some(200_000),
+            input: 100_000,
+            output: 20_000,
+            used_percent: None,
+        });
+        app
+    }
+
+    /// The sidebar's rows, without its edge.
+    fn sidebar_text(app: &App) -> Vec<String> {
+        let inner = usize::from(app.sidebar_width - 1);
+        screen(app, 140, 12)
+            .lines()
+            .map(|row| {
+                row.chars()
+                    .take(inner)
+                    .collect::<String>()
+                    .trim_end()
+                    .into()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sidebar_rows_fit_the_narrowest_width() {
+        let rows = sidebar_text(&crowded_app(SidebarOrder::Created, SIDEBAR_MIN));
+        assert_eq!(rows[1], "▌1 ● ✻ a-rather-lo…");
+        assert_eq!(rows[2], "▌    ▰▱▱ 3/5 E… 62%");
+
+        let rows = sidebar_text(&crowded_app(SidebarOrder::Attention, SIDEBAR_MIN));
+        assert_eq!(rows[2], "▌● ✻ a-rather-long…");
+        assert_eq!(rows[3], "▌  ▰▱▱ 3/5 Edi… 62%");
+        // The pull request is the badge that doesn't fit.
+        assert_eq!(rows[4], "▌  ↓12 ⚠2 +1234 −3");
+    }
+
+    #[test]
+    fn sidebar_rows_use_the_widest_width() {
+        let badges = "↓12 ⚠2 #1234 +1234 −3";
+        let gauge = "▰▰▰▰▱ 62% · 120k";
+        let rows = sidebar_text(&crowded_app(SidebarOrder::Created, SIDEBAR_MAX));
+        let first = format!("▌1 ● ✻ a-rather-long-agent-name {badges}");
+        assert_eq!(rows[1], first);
+        assert!(rows[2].ends_with(gauge), "{rows:?}");
+        assert_eq!(width(&rows[2]), usize::from(SIDEBAR_MAX - 1));
+
+        let rows = sidebar_text(&crowded_app(SidebarOrder::Attention, SIDEBAR_MAX));
+        assert_eq!(rows[2], "▌● ✻ a-rather-long-agent-name");
+        assert!(rows[3].ends_with(gauge), "{rows:?}");
+        assert_eq!(rows[4], format!("▌  {badges}"));
     }
 
     #[test]
@@ -6133,7 +6385,10 @@ mod tests {
             .split(PaneId(1), crate::split::Dir::Right, PaneId(2));
         let mut term = Terminal::new(TestBackend::new(110, 10)).unwrap();
         term.draw(|f| draw(f, &app)).unwrap();
-        let tiles = tile_areas(&app, layout(term.backend().buffer().area, true, false).main);
+        let tiles = tile_areas(
+            &app,
+            layout(term.backend().buffer().area, Some(SIDEBAR_WIDTH), false).main,
+        );
         let cell = |x: u16| &term.backend().buffer()[(x, 0)];
         let (on, off) = (tiles[0].1.x, tiles[1].1.x);
         assert_eq!(cell(on).symbol(), "▌");
@@ -7138,18 +7393,26 @@ mod tests {
     fn bar_hidden_with_one_workspace() {
         let app = many(2);
         assert!(
-            layout(Rect::new(0, 0, 120, 20), true, app.show_bar())
-                .bar
-                .is_none()
+            layout(
+                Rect::new(0, 0, 120, 20),
+                Some(SIDEBAR_WIDTH),
+                app.show_bar()
+            )
+            .bar
+            .is_none()
         );
         let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
         term.draw(|f| draw(f, &app)).unwrap();
         assert!(!row_text(&term, 0).contains("main"));
         let app = with_bar();
         assert!(
-            layout(Rect::new(0, 0, 120, 20), true, app.show_bar())
-                .bar
-                .is_some()
+            layout(
+                Rect::new(0, 0, 120, 20),
+                Some(SIDEBAR_WIDTH),
+                app.show_bar()
+            )
+            .bar
+            .is_some()
         );
     }
 
@@ -7327,7 +7590,7 @@ mod tests {
                 order: 3,
             },
         ));
-        let entries = bar_entries(&app, layout(screen, true, true).bar.unwrap());
+        let entries = bar_entries(&app, layout(screen, Some(SIDEBAR_WIDTH), true).bar.unwrap());
         let (first, last) = (entries[0].1, entries[2].1);
 
         for (from, to, mark) in [(first, last, "▸"), (last, first, "◂")] {
@@ -7376,7 +7639,7 @@ mod tests {
         for wide in [true, false] {
             let mut app = many(3);
             app.wide_sidebar = wide;
-            let areas = layout(screen, wide, app.show_bar());
+            let areas = layout(screen, app.sidebar_cols(), app.show_bar());
             let area = areas.sidebar.or(areas.rail).unwrap();
             let inner = sidebar_block().inner(area);
             let rows: Vec<u16> = (inner.y..inner.bottom())
@@ -7869,7 +8132,7 @@ mod tests {
         let app = with_subagents();
         let screen = Rect::new(0, 0, 110, 24);
         let inner = sidebar_block().inner(
-            layout(screen, app.wide_sidebar, app.show_bar())
+            layout(screen, app.sidebar_cols(), app.show_bar())
                 .sidebar
                 .unwrap(),
         );

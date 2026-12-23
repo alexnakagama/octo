@@ -81,6 +81,7 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 - Restart or resume an exited agent in place, with the same name and worktree.
 - Workspaces, manual splits, zoom and a grouped sidebar. Drag an agent in the
   sidebar to set its order (in the "created" sort), or a workspace in the bar.
+  Drag the sidebar's edge to resize it, double-click it to reset.
 - `cd` to a project in a shell and new agents start there (Linux).
 - Sessions survive a daemon restart, and Claude resumes its conversation.
 - The computer doesn't go to sleep by itself while agents work.
@@ -325,6 +326,7 @@ theme = "tokyo-night"         # default, octo, catppuccin-mocha,
                               # catppuccin-latte, tokyo-night or gruvbox-dark
 sidebar_order = "attention"   # default: grouped by state; or "created",
                               # a flat list you can drag to reorder
+sidebar_width = 30            # 20 to 80; dragging the sidebar's edge saves it
 away_digest_min = 5           # minutes away before the "While you were away"
                               # list opens on reattaching; 0 never opens it
 mouse = true

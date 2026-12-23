@@ -1,3 +1,4 @@
+Status: done 2026-12-23
 # Sidebar resize
 **Goal:** Drag the sidebar's right edge to set its width; octo keeps it in `config.toml`. Double-clicking the edge resets it.
 **ADR:** new 0092 (task 6). Builds on 0014 (mouse), 0020 (config write-back), 0033 (rail).

@@ -77,7 +77,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 - Config: `$XDG_CONFIG_HOME/octo/config.toml` (fallback `~/.config/octo/config.toml`),
   read by the `octo` binary at startup ([ADR 0009](decisions/0009-config-file.md)).
   The binary writes back only `theme`, when the user applies one in the picker
-  ([ADR 0020](decisions/0020-theme-picker.md)).
+  ([ADR 0020](decisions/0020-theme-picker.md)), and `sidebar_width`, when the user
+  resizes the sidebar ([ADR 0092](decisions/0092-sidebar-resize.md)).
 - Phone view (off by default): the daemon can also serve a status page over
   plain HTTP on the LAN, protected by the token in `<session>.web-token`, next to the
   saved panes ([ADR 0051](decisions/0051-phone-view.md)). It only reads unless
@@ -245,7 +246,8 @@ running until the state matches or the pane goes away
 - Layouts are manual splits that reset on detach
   ([ADR 0018](decisions/0018-manual-splits.md)); scroll and diff apply to the focused
   tile only. Mouse: click/wheel/passthrough/divider drag
-  ([ADR 0014](decisions/0014-mouse-support.md)), drag to sort the sidebar
+  ([ADR 0014](decisions/0014-mouse-support.md)), drag the sidebar's edge to resize it
+  ([ADR 0092](decisions/0092-sidebar-resize.md)), drag to sort the sidebar
   ([ADR 0086](decisions/0086-sidebar-drag-sort.md)) or the workspace bar
   ([ADR 0087](decisions/0087-workspace-drag-sort.md)), and drag to copy a pane's text,
   done in the client from a frozen copy of its screen

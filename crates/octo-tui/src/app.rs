@@ -51,6 +51,14 @@ const NOTIFY_COOLDOWN: Duration = Duration::from_secs(10);
 const RESIZE_STEP: u16 = 5;
 /// Lines scrolled per wheel notch.
 const WHEEL_LINES: isize = 3;
+/// The sidebar's width until the user sets one, and the range it can take.
+pub const SIDEBAR_WIDTH: u16 = 30;
+pub const SIDEBAR_MIN: u16 = 20;
+pub const SIDEBAR_MAX: u16 = 80;
+/// Dragging the sidebar's edge to less than this leaves the rail.
+const SIDEBAR_SNAP: u16 = 14;
+/// Two presses on the sidebar's edge this close together reset its width.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 /// The key that starts an octo command. The default is Ctrl-B, as in tmux.
 /// Agent CLIs may bind it too (Claude Code uses it to background a task), so
@@ -136,6 +144,8 @@ pub enum Action {
     Copy(String),
     /// Keep the theme of this name for future sessions.
     SaveTheme(&'static str),
+    /// Keep this sidebar width for future sessions.
+    SaveSidebarWidth(u16),
     Detach,
 }
 
@@ -621,6 +631,15 @@ pub struct WorkspaceDrag {
     menu: bool,
 }
 
+/// The sidebar's edge being dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidebarResize {
+    /// The widest this screen allows.
+    pub max: u16,
+    /// The width before the drag.
+    pub start: u16,
+}
+
 /// How the sidebar (and `n`/`p`) order the panes of a workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidebarOrder {
@@ -823,6 +842,8 @@ pub struct App {
     pub profiles: Vec<String>,
     pub prefix: Prefix,
     pub wide_sidebar: bool,
+    /// The full sidebar's width; a small terminal may draw it narrower.
+    pub sidebar_width: u16,
     pub sidebar_order: SidebarOrder,
     /// Show only the focused pane.
     pub zoomed: bool,
@@ -873,6 +894,10 @@ pub struct App {
     pub sidebar_drag: Option<SidebarDrag>,
     /// A workspace being dragged in the bar to a new place.
     pub workspace_drag: Option<WorkspaceDrag>,
+    /// The sidebar's edge being dragged.
+    pub sidebar_resize: Option<SidebarResize>,
+    /// When the sidebar's edge was last pressed, unless it was dragged since.
+    sidebar_press: Option<Instant>,
     /// Text being selected with the mouse.
     pub selection: Option<Selection>,
     /// Mouse capture is on for the whole session.
@@ -938,6 +963,7 @@ impl App {
             profiles: welcome.profiles,
             prefix,
             wide_sidebar: true,
+            sidebar_width: SIDEBAR_WIDTH,
             sidebar_order: SidebarOrder::Created,
             zoomed: false,
             diff_files: true,
@@ -965,6 +991,8 @@ impl App {
             drag: None,
             sidebar_drag: None,
             workspace_drag: None,
+            sidebar_resize: None,
+            sidebar_press: None,
             selection: None,
             search: None,
             mouse,
@@ -1162,6 +1190,11 @@ impl App {
     pub fn flash(&self) -> Option<&str> {
         let info = self.toasts.iter().find(|t| t.kind == ToastKind::Info);
         info.map(|t| t.text.as_str())
+    }
+
+    /// The width to lay the full sidebar out with, `None` for the rail.
+    pub fn sidebar_cols(&self) -> Option<u16> {
+        self.wide_sidebar.then_some(self.sidebar_width)
     }
 
     /// Whether the workspace bar is shown: only with 2 or more workspaces.
@@ -2668,6 +2701,48 @@ impl App {
         }
     }
 
+    /// Says if saving the width of [`Action::SaveSidebarWidth`] failed.
+    pub(crate) fn sidebar_width_saved(&mut self, result: Result<(), String>) {
+        if let Err(e) = result {
+            self.set_flash(format!("sidebar width not saved: {e}"));
+        }
+    }
+
+    /// Starts a drag of the edge, or on a second press resets the width.
+    pub(crate) fn press_sidebar_edge(&mut self, max: u16, now: Instant) -> Vec<Action> {
+        let last = self.sidebar_press.take();
+        if last.is_some_and(|at| now.duration_since(at) < DOUBLE_CLICK) {
+            let changed = self.sidebar_width != SIDEBAR_WIDTH;
+            self.sidebar_width = SIDEBAR_WIDTH;
+            self.wide_sidebar = true;
+            let save = changed.then_some(Action::SaveSidebarWidth(SIDEBAR_WIDTH));
+            return save.into_iter().collect();
+        }
+        self.sidebar_press = Some(now);
+        let start = self.sidebar_width;
+        self.sidebar_resize = Some(SidebarResize { max, start });
+        Vec::new()
+    }
+
+    /// Follows the pointer: the edge goes under it, or snaps to the rail.
+    fn drag_sidebar_edge(&mut self, resize: SidebarResize, column: u16) {
+        let width = column.saturating_add(1);
+        self.wide_sidebar = width >= SIDEBAR_SNAP;
+        if self.wide_sidebar {
+            self.sidebar_width = width.clamp(SIDEBAR_MIN, resize.max);
+        }
+    }
+
+    /// Ends the drag and returns the width to save, if it changed. Ending on
+    /// the rail keeps the width from before, for the sidebar to come back to.
+    fn end_sidebar_resize(&mut self) -> Option<u16> {
+        let resize = self.sidebar_resize.take()?;
+        if !self.wide_sidebar {
+            self.sidebar_width = resize.start;
+        }
+        (self.sidebar_width != resize.start).then_some(self.sidebar_width)
+    }
+
     fn on_key_theme_pick(&mut self, key: KeyEvent, selected: usize) -> Vec<Action> {
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => self.theme_move(selected, 1),
@@ -3365,6 +3440,24 @@ impl App {
         if let Some(actions) = self.on_selecting(&ev) {
             return actions;
         }
+        if let Some(resize) = self.sidebar_resize {
+            match ev.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    self.sidebar_press = None;
+                    self.drag_sidebar_edge(resize, ev.column);
+                    return Vec::new();
+                }
+                MouseEventKind::Up(_) => {
+                    let width = self.end_sidebar_resize();
+                    return width.map(Action::SaveSidebarWidth).into_iter().collect();
+                }
+                // The release was lost; this press starts over.
+                MouseEventKind::Down(_) => {
+                    self.end_sidebar_resize();
+                }
+                _ => return Vec::new(),
+            }
+        }
         // The card being replied to must stay the selected one.
         if self.reply.is_some() {
             return Vec::new();
@@ -3506,6 +3599,12 @@ impl App {
         {
             self.drag = Some((index, area));
             return Vec::new();
+        }
+        if ev.kind == MouseEventKind::Down(MouseButton::Left)
+            && let Some(Target::SidebarEdge { max }) = target
+            && matches!(self.mode, Mode::Normal | Mode::Scroll | Mode::Diff)
+        {
+            return self.press_sidebar_edge(max, Instant::now());
         }
         if ev.kind == MouseEventKind::Down(MouseButton::Left)
             && let Some(Target::Toast(i)) = target

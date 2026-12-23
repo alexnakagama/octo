@@ -671,6 +671,10 @@ async fn attach(
         save_theme: Box::new(|name| {
             config::save_theme(&paths::config_path(), name).map_err(|e| format!("{e:#}"))
         }),
+        sidebar_width: config.sidebar_width,
+        save_sidebar_width: Box::new(|width| {
+            config::save_sidebar_width(&paths::config_path(), width).map_err(|e| format!("{e:#}"))
+        }),
         remote,
     };
     let exit = octo_tui::run(conn, welcome, opts).await?;

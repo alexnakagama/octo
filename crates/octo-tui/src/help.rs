@@ -97,6 +97,7 @@ const OTHER: &[(&str, &[(&str, &str)])] = &[
             ("right click", "open its menu"),
             ("drag", "select and copy"),
             ("drag divider", "resize splits"),
+            ("drag sidebar edge", "resize it"),
             ("wheel", "scroll"),
         ],
     ),
