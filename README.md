@@ -26,8 +26,6 @@ Agents run in a background daemon, so closing the terminal doesn't stop them.
 The UI shows what each one is doing, and each can work in its own git worktree,
 so they don't overwrite each other's files.
 
-https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
-
 ## Contents
 
 - [Features](#features)
