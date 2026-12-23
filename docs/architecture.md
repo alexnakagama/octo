@@ -222,7 +222,9 @@ running until the state matches or the pane goes away
   connection (frame reads aren't cancel-safe); one tick task; one task that
   measures worktree changes on a blocking thread; one task that saves the panes;
   unless notifications are off, one task that watches for panes to notify about, plus
-  a short-lived task per notifier process; one task that polls pull requests, on a new
+  a short-lived task per notifier process; unless staying awake is off, one task that
+  holds a helper process blocking automatic sleep while agents work
+  ([ADR 0090](decisions/0090-stay-awake.md)); one task that polls pull requests, on a new
   thread each time. While the phone view is on, one task accepts its connections, with up
   to 16 short-lived tasks serving them. A resumed pane also gets a thread that watches it for 2 s, to start
   it fresh if resuming fails. Each `OpenPr`, `PrFeedback` and `CleanUpPr` gets a thread

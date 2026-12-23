@@ -48,6 +48,24 @@ pub struct Config {
     pub web: Web,
     /// Push notifications, from the `[push]` section. None pushes nothing.
     pub push: Option<Push>,
+    /// Keeping the computer awake, from the `[awake]` section (default on).
+    /// None leaves sleep alone.
+    pub awake: Option<Awake>,
+}
+
+/// How the daemon keeps the computer awake while agents work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Awake {
+    /// How long a waiting agent still keeps it awake (default 30 minutes).
+    pub grace: Duration,
+}
+
+impl Default for Awake {
+    fn default() -> Self {
+        Awake {
+            grace: Duration::from_secs(30 * 60),
+        }
+    }
 }
 
 /// Where the daemon pushes that an agent is waiting, and after how long.
@@ -114,6 +132,7 @@ impl Default for Config {
             update_check: true,
             web: Web::default(),
             push: None,
+            awake: Some(Awake::default()),
         }
     }
 }
@@ -149,6 +168,15 @@ struct RawConfig {
     web: RawWeb,
     #[serde(default)]
     push: RawPush,
+    #[serde(default)]
+    awake: RawAwake,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAwake {
+    enabled: Option<bool>,
+    grace_min: Option<u32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -351,6 +379,7 @@ fn parse(text: &str) -> Result<Config> {
     let icons = parse_icons(raw.icons.as_deref(), raw.icon)?;
     let web = parse_web(raw.web)?;
     let push = parse_push(raw.push)?;
+    let awake = parse_awake(raw.awake);
     Ok(Config {
         prefix,
         notify_cmd: raw.notify_cmd,
@@ -369,7 +398,15 @@ fn parse(text: &str) -> Result<Config> {
         update_check: raw.update_check.unwrap_or(true),
         web,
         push,
+        awake,
     })
+}
+
+fn parse_awake(raw: RawAwake) -> Option<Awake> {
+    let grace = raw.grace_min.map_or(Awake::default().grace, |min| {
+        Duration::from_secs(u64::from(min) * 60)
+    });
+    raw.enabled.unwrap_or(true).then_some(Awake { grace })
 }
 
 fn parse_push(raw: RawPush) -> Result<Option<Push>> {
@@ -577,6 +614,27 @@ mod tests {
         assert!(error("[push]\ntoken = \"tk\"").contains("no `url`"));
         assert!(error("[push]\ntopic = \"t\"").contains("topic"));
         assert!(error("[push]\nactions = \"yes\"").contains("actions"));
+    }
+
+    #[test]
+    fn the_awake_section_is_read() {
+        let grace = |text| parse(text).unwrap().awake.map(|awake| awake.grace);
+        let half_hour = Some(Duration::from_secs(30 * 60));
+        assert_eq!(grace(""), half_hour);
+        assert_eq!(grace("[awake]\nenabled = true"), half_hour);
+        assert_eq!(grace("[awake]\ngrace_min = 0"), Some(Duration::ZERO));
+        assert_eq!(
+            grace("[awake]\ngrace_min = 1"),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(grace("[awake]\nenabled = false\ngrace_min = 1"), None);
+    }
+
+    #[test]
+    fn a_bad_awake_section_is_an_error() {
+        assert!(error("[awake]\ngrace = 1").contains("grace"));
+        assert!(error("[awake]\ngrace_min = -1").contains("grace_min"));
+        assert!(error("[awake]\nenabled = \"no\"").contains("enabled"));
     }
 
     #[test]

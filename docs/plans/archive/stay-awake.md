@@ -1,3 +1,4 @@
+Status: done 2026-12-22
 # Stay awake while agents work
 **Goal:** The daemon blocks automatic sleep while an agent works, and for 30 minutes after it starts waiting, so the phone view stays reachable.   **ADR:** new `docs/decisions/0090-stay-awake.md` (last task); relates to 0051, 0053
 

@@ -353,6 +353,10 @@ url = "https://ntfy.sh/octo-REPLACE-WITH-A-LONG-RANDOM-STRING"
 # token = "tk_..."            # optional, sent as a bearer token
 delay_s = 30                  # push if still waiting after this long; 0 = at once
 actions = false               # answer buttons on the push; needs [web] reply
+
+[awake]                       # no automatic sleep while agents work
+enabled = true                # false leaves sleep to your system
+grace_min = 30                # stay awake this long for a waiting agent; 0 = not at all
 ```
 
 Agents are marked `✻` (claude), `❂` (codex), `$` (shell) or `›` (any other).
@@ -386,6 +390,18 @@ guesses it can read your pushes. With `actions = true` they can also press the b
 which includes allowing a command to run. Use a long random topic
 (`openssl rand -hex 16`), or self-host ntfy. Run `octo kill-server` to apply a change
 ([ADR 0058](docs/decisions/0058-push-notifications.md)).
+
+**Staying awake.** While an agent is working, and for `grace_min` minutes (default 30)
+after it starts waiting for you, the daemon stops the computer from going to sleep by
+itself, so the phone view stays reachable. Shells don't count. The screen can still turn
+off, and choosing Sleep by hand still works. This is on by default, on battery too, and
+an agent stuck as working keeps the computer awake until you close it. To turn it off,
+set `enabled = false` under `[awake]` and run `octo kill-server`.
+
+It uses `kde-inhibit` on KDE, `gnome-session-inhibit` on GNOME (untested),
+`caffeinate` on macOS (untested), and otherwise, or if that program is missing,
+`systemd-inhibit`. A daemon started over SSH or before you log in may not know the
+desktop, and KDE may then not hold off sleep.
 
 Once an hour the daemon asks `api.github.com` for the latest octo release, and the
 status line shows `⬆ <version>` when there is a newer one. Nothing is downloaded
@@ -456,7 +472,8 @@ says why: starting agents is off in the config, or the phone was paired read-onl
 **Away from home.** Phone view works over [Tailscale](https://tailscale.com):
 
 1. Install Tailscale on the computer and on the phone, and run `tailscale up` on both.
-2. Keep the computer awake; the daemon can't answer while it sleeps.
+2. A sleeping computer can't answer. octo keeps it awake while agents work (see
+   "Staying awake"); to reach it at other times, turn off automatic sleep in your system.
 3. Set `bind = "tailscale"` under `[web]` (best with `reply = true`). The page then
    listens only on the Tailscale address, so the local network can't reach it. It
    fails with `no Tailscale address found; is tailscale up?` when there is none.

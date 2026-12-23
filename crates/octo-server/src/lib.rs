@@ -1,6 +1,7 @@
 //! The octo daemon (ADR 0001): accepts client connections on a Unix socket
 //! and translates protocol messages into [`octo_core::Engine`] calls.
 
+mod awake;
 mod away;
 mod connection;
 mod notify;
@@ -9,6 +10,7 @@ mod update;
 mod wait;
 mod web;
 
+pub use awake::AwakeConfig;
 pub use notify::Notifier;
 pub use push::PushConfig;
 pub use web::{WebBind, WebConfig};
@@ -64,6 +66,8 @@ pub struct ServerConfig {
     pub web: Option<WebConfig>,
     /// Where to push that a pane is waiting; None pushes nothing.
     pub push: Option<PushConfig>,
+    /// Keep the computer awake while agents work; None leaves sleep alone.
+    pub awake: Option<AwakeConfig>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -120,6 +124,9 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
             actions,
         ))
     });
+    let awake = config
+        .awake
+        .map(|cfg| tokio::spawn(awake::stay_awake(engine.clone(), cfg)));
     let shutdown = Arc::new(Notify::new());
     let presence = connection::Presence::default();
 
@@ -205,6 +212,11 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
     changes.abort();
     pull_requests.abort();
     notifications.abort();
+    if let Some(task) = awake {
+        // Awaited, so the lock is released before the daemon is gone.
+        task.abort();
+        let _ = task.await;
+    }
     if let Some(task) = pushes {
         task.abort();
     }

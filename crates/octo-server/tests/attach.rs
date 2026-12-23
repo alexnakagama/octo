@@ -49,6 +49,7 @@ async fn start(notifier: Notifier, web: Option<bool>) -> (tempfile::TempDir, Pat
             devices_path: dir.path().join("web-devices"),
         }),
         push: None,
+        awake: None,
     };
     tokio::spawn(run(config));
     wait_for(&socket).await;
@@ -974,6 +975,7 @@ async fn restore_brings_panes_back_after_a_restart() {
         update_cache: None,
         web: None,
         push: None,
+        awake: None,
     };
 
     let server = tokio::spawn(run(config.clone()));
@@ -1241,6 +1243,7 @@ async fn workspaces_survive_a_restart() {
         update_cache: None,
         web: None,
         push: None,
+        awake: None,
     };
 
     let server = tokio::spawn(run(config.clone()));
@@ -1340,6 +1343,7 @@ async fn a_newer_release_sends_an_update_notice() {
         update_cache: Some(cache),
         web: None,
         push: None,
+        awake: None,
     };
     tokio::spawn(run(config));
     wait_for(&socket).await;
@@ -1628,6 +1632,7 @@ async fn push_is_posted_when_a_pane_starts_waiting() {
             delay: Duration::ZERO,
             actions: false,
         }),
+        awake: None,
     };
     tokio::spawn(run(config));
     wait_for(&socket).await;
@@ -1686,6 +1691,7 @@ async fn push_is_posted_for_a_wait_that_follows_a_brief_one() {
             delay: Duration::from_secs(1),
             actions: false,
         }),
+        awake: None,
     };
     tokio::spawn(run(config));
     wait_for(&socket).await;

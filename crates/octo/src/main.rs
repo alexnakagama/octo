@@ -721,6 +721,9 @@ async fn server(
         overlap_ignore: config
             .overlap_ignore
             .unwrap_or_else(octo_core::default_ignore),
+        awake: config
+            .awake
+            .map(|awake| octo_server::AwakeConfig { grace: awake.grace }),
         push: config.push.map(|push| octo_server::PushConfig {
             url: push.url,
             token: push.token,
