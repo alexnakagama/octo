@@ -625,9 +625,9 @@ pub struct WorkspaceDrag {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidebarOrder {
     /// Creation order, in a flat list.
-    #[default]
     Created,
     /// Agents that need you first, then working, starting, idle and exited.
+    #[default]
     Attention,
 }
 

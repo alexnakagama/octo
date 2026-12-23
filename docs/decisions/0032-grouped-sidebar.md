@@ -7,6 +7,11 @@ the colored ball is enough. The grouped sidebar is opt-in.
 
 Update: the sidebar no longer shows the time in the state, in either layout, and
 neither does the pane header. The overview still does.
+
+Update (2026-12-23): the grouped sidebar is the default again, reversing the first
+update. `sidebar_order = "created"` keeps the flat list, the only one that can be
+reordered by dragging ([ADR 0086](0086-sidebar-drag-sort.md)).
+
 Date: 2026-12-12
 
 Amends the sidebar order of [ADR 0017](0017-agent-rename-and-sidebar-order.md) and

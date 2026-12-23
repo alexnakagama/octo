@@ -323,7 +323,8 @@ Optional, in `~/.config/octo/config.toml` (or under `$XDG_CONFIG_HOME`):
 prefix = "C-a"                # C-<char> or C-Space (default: C-b)
 theme = "tokyo-night"         # default, octo, catppuccin-mocha,
                               # catppuccin-latte, tokyo-night or gruvbox-dark
-sidebar_order = "attention"   # or "created"
+sidebar_order = "attention"   # default: grouped by state; or "created",
+                              # a flat list you can drag to reorder
 away_digest_min = 5           # minutes away before the "While you were away"
                               # list opens on reattaching; 0 never opens it
 mouse = true
