@@ -49,6 +49,8 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
 **Watching agents**
 
 - Live state for every agent: working, waiting for you, idle or exited.
+- A glyph in the sidebar and board for why an agent needs you: `!` permission, `?` a
+  question, `●` a finished turn (or no reason given), `⇡` pull request trouble.
 - One line on what it is doing, such as `Edit src/pane.rs` or a permission prompt.
 - How far an agent is through its todo list, such as `2/5` (Claude Code), in the
   sidebar and the overview.
@@ -120,7 +122,7 @@ Each [release](https://github.com/alexnakagama/octo/releases/latest) has archive
 for x86_64 and aarch64, on Linux (static) and macOS.
 
 ```sh
-VERSION=v0.19.0
+VERSION=v0.19.1
 TARGET=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl,
                                    #    x86_64-apple-darwin, aarch64-apple-darwin
 curl -LO "https://github.com/alexnakagama/octo/releases/download/$VERSION/octo-$VERSION-$TARGET.tar.gz"
