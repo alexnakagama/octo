@@ -3560,7 +3560,8 @@ fn draw_workspace_cards(f: &mut Frame, app: &App, selected: WorkspaceId) {
     }
 }
 
-/// The card of `app.workspaces[index]`: its name, mini-map, folder and changes.
+/// The card of `app.workspaces[index]`: its name, agents by state, mini-map,
+/// folder and changes.
 fn draw_workspace_card(f: &mut Frame, app: &App, index: usize, selected: bool, area: Rect) {
     let Some(ws) = app.workspaces.get(index) else {
         return;
@@ -3587,6 +3588,17 @@ fn draw_workspace_card(f: &mut Frame, app: &App, index: usize, selected: bool, a
         Span::raw(mark).fg(theme.muted),
         Span::raw(" "),
     ]);
+    let kinds: Vec<summary::Kind> = app
+        .panes
+        .iter()
+        .filter(|p| p.info.workspace == ws.id)
+        .map(|p| summary::kind(p.info.state, p.info.needs_attention()))
+        .collect();
+    // The name wins: the counts get what it leaves, but for the space after
+    // them and one column of border between the two.
+    let counts_room = room.saturating_sub(title.width() + 2);
+    let counts =
+        summary::line(&kinds, counts_room, &theme).filter(|line| line.width() <= counts_room);
     let mut block = Block::bordered()
         .border_type(if selected {
             BorderType::Thick
@@ -3595,6 +3607,10 @@ fn draw_workspace_card(f: &mut Frame, app: &App, index: usize, selected: bool, a
         })
         .border_style(Style::default().fg(border))
         .title_top(title);
+    if let Some(mut counts) = counts {
+        counts.push_span(Span::raw(" "));
+        block = block.title_top(counts.right_aligned());
+    }
 
     let mut left = room;
     let (added, removed) = app.workspace_changes(ws.id);
@@ -3620,6 +3636,36 @@ fn draw_workspace_card(f: &mut Frame, app: &App, index: usize, selected: bool, a
     let inner = block.inner(area);
     f.render_widget(block, area);
     draw_minimap(f, app, ws.id, inner);
+}
+
+/// Narrowest mini-map tile that says what its agent is doing.
+const MIN_DOING_WIDTH: u16 = 8;
+
+/// What a mini-map tile says its agent is doing: its activity, else the last
+/// line of its output above the input box. `None` when there is nothing to say.
+fn tile_doing(entry: &PaneEntry, columns: u16, theme: &Theme) -> Option<Line<'static>> {
+    let info = &entry.info;
+    let (text, color) = match &info.activity {
+        Some(a) => {
+            let asks = matches!(a.kind, ActivityKind::Permission | ActivityKind::Question);
+            let color = if asks && info.state == AgentState::Waiting {
+                theme.waiting
+            } else {
+                theme.muted
+            };
+            (a.text.clone(), color)
+        }
+        None => {
+            let screen = entry.mirror.live();
+            let row = *cards::preview_rows(&screen, 1).first()?;
+            let (_, cols) = screen.size();
+            let text = screen.rows(0, cols.get()).nth(usize::from(row))?;
+            (text, theme.muted)
+        }
+    };
+    let text = printable(&text.replace('\n', " "));
+    let text = truncate(text.trim(), usize::from(columns));
+    (!text.is_empty()).then(|| Line::from(text).fg(color))
 }
 
 /// Workspace `id`'s splits at the size of `area`, a tile per pane shown, and
@@ -3674,12 +3720,27 @@ fn draw_minimap(f: &mut Frame, app: &App, id: WorkspaceId, area: Rect) {
         if line.width() + width(&name) <= usize::from(inner.width) {
             line.push_span(Span::raw(name).fg(theme.text));
         }
+        let doing = Some(inner)
+            .filter(|r| r.height >= 2 && r.width >= MIN_DOING_WIDTH)
+            .and_then(|r| tile_doing(entry, r.width, &theme));
+        let above = if doing.is_some() {
+            (inner.height - 2) / 2
+        } else {
+            inner.height / 2
+        };
         let row = Rect {
-            y: inner.y + inner.height / 2,
+            y: inner.y + above,
             height: 1,
             ..inner
         };
         f.render_widget(line.centered(), row);
+        if let Some(doing) = doing {
+            let row = Rect {
+                y: row.y + 1,
+                ..row
+            };
+            f.render_widget(doing.centered(), row);
+        }
     }
 }
 
@@ -8970,6 +9031,62 @@ mod tests {
         assert!(text.contains("○ agent-2"), "{text}");
         assert!(text.contains("+ ○ ○"), "{text}");
         assert!(text.contains("+6 −2"), "{text}");
+    }
+
+    #[test]
+    fn workspace_cards_show_what_agents_do() {
+        let mut app = many(2);
+        app.on_server(ServerMsg::WorkspaceAdded(workspace(2, "api")));
+        assert!(
+            app.splits
+                .as_mut()
+                .unwrap()
+                .split(PaneId(1), Dir::Right, PaneId(2))
+        );
+        app.panes[0].info.state = AgentState::Waiting;
+        set_activity(&mut app, ActivityKind::Permission, "Allow Bash: ls");
+        app.on_server(ServerMsg::Output {
+            pane: PaneId(2),
+            seq: 1,
+            data: b"tests green\r\n".to_vec(),
+        });
+        app.workspace_cols = 2;
+        app.mode = Mode::WorkspaceCards {
+            selected: WorkspaceId(1),
+        };
+
+        // Under the names, side by side: the activity, else the last line.
+        let text = screen(&app, 140, 30);
+        let lines: Vec<&str> = text.lines().collect();
+        let names = lines.iter().position(|l| l.contains("agent-1")).unwrap();
+        assert!(lines[names + 1].contains("Allow Bash: ls"), "{text}");
+        assert!(lines[names + 1].contains("tests green"), "{text}");
+    }
+
+    #[test]
+    fn workspace_cards_count_states() {
+        let mut app = many(3);
+        app.on_server(ServerMsg::WorkspaceAdded(workspace(2, "api")));
+        app.panes[0].info.state = AgentState::Working;
+        app.panes[1].info.state = AgentState::Waiting;
+        app.workspace_cols = 2;
+        app.mode = Mode::WorkspaceCards {
+            selected: WorkspaceId(1),
+        };
+        // Agents in no tile count too.
+        let text = screen(&app, 140, 30);
+        let title = text.lines().find(|l| l.contains("1 main")).unwrap();
+        assert!(
+            title.contains("● 1 waiting  ● 1 working  ● 1 idle"),
+            "{text}"
+        );
+
+        // The name wins when there is no room for both.
+        app.workspaces[0].name = "a-really-long-workspace-name-to-show".into();
+        let text = screen(&app, 72, 8);
+        let title = text.lines().find(|l| l.contains("1 a-really")).unwrap();
+        assert!(title.contains("(current)"), "{text}");
+        assert!(!title.contains("● 1"), "{text}");
     }
 
     #[test]

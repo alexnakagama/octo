@@ -63,7 +63,7 @@ so they don't overwrite each other's files.
 - An **attention queue**: one key jumps to whoever has waited longest.
 - An **overview** with a card per agent. Reply or answer a permission prompt from there.
 - A **workspace switcher** (prefix `g`) with a card per project: a small map of its
-  splits, colored by agent state. `Tab` shows them as a list with every agent.
+  splits, colored by agent state, and what each agent is doing. `Tab` shows them as a list with every agent.
 - A **board** (prefix `B`) of agents by where their work stands: working, needs you,
   ready to review, PR open and merged. Cards move by themselves.
 - A **file view** (prefix `F`) of the files being changed, which agents are on each

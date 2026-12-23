@@ -19,9 +19,13 @@ names: nothing showed what each one looks like or how its agents are doing at a 
   list, as before. `Tab` swaps cards and list, keeping the workspace.
 - **A card** is titled `N name`, the current one marked. Its border is the accent color
   when selected, else the waiting color if an agent there waits, else muted. Cards are
-  at most 60×16 and the grid is centered.
+  at most 60×16 and the grid is centered. The top border also counts the workspace's
+  panes by state, as the sidebar's summary does; the name wins when both don't fit.
 - **Mini-map:** the workspace's split tree at card size. A tile shows the pane's state
-  glyph in its color, and its name if it fits; tiles under 3×3 have no border. A
+  glyph in its color, and its name if it fits; tiles under 3×3 have no border. With
+  room for a second row (8 columns or more) it adds the agent's activity, or else the
+  last line of its output above the input box; a permission or question the agent
+  waits on is in the waiting color. A
   workspace never opened shows its first pane, as switching to it would. Zoom is
   ignored. Panes in no tile are glyphs on a `+` row.
 - **Footer:** the folder (the workspace's, else its first pane's) and the summed `+a −d`

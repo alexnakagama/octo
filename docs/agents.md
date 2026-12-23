@@ -626,8 +626,9 @@ spawn = false               # default; true (with reply) lets the page start age
   and workspaces you named are never renamed
   ([ADR 0038](decisions/0038-workspace-folder.md)).
 - Prefix `g` shows a card per workspace, with a small map of its splits colored by
-  agent state, its folder and the lines its worktree agents changed; agents and shells
-  in no split are on a `+` row. Move with the arrows or `h`/`j`/`k`/`l` (or the
+  agent state, how many are in each state, its folder and the lines its worktree agents
+  changed; agents and shells in no split are on a `+` row. A tile with room says what
+  its agent is doing: its activity, or else the last line of its output. Move with the arrows or `h`/`j`/`k`/`l` (or the
   wheel), then press Enter or click a card; `1`–`9` open by number, and `q`, `g` or
   Esc close. Tab swaps to a list of every workspace with its agents and shells, and
   back. With one workspace, or a terminal too small for cards, `g` opens the list
