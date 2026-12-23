@@ -17,6 +17,8 @@
   <img src="https://img.shields.io/badge/rust-1.88%2B-orange" alt="Rust 1.88 or newer">
 </p>
 
+https://github.com/user-attachments/assets/7a4e6e00-578d-4dba-bfe2-d25c1ce0851f
+
 ---
 
 An octopus has many arms, and each one is partly on its own. That is the idea:
