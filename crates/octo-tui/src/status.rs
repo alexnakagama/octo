@@ -86,6 +86,7 @@ fn mode_badge(app: &App) -> (String, Style) {
         Mode::SplitPick { .. } => ("SPLIT", typing),
         Mode::Overview { .. } if app.reply.is_some() => ("REPLY", typing),
         Mode::Overview { .. } => ("OVERVIEW", typing),
+        Mode::Board { .. } => ("BOARD", typing),
         Mode::Files { .. } => ("FILES", typing),
         Mode::Away { .. } => ("AWAY", typing),
         Mode::Navigator { .. } => ("GO TO", typing),
@@ -434,6 +435,18 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
             spans.extend([key("esc"), Span::raw(" close")]);
             spans
         }
+        Mode::Board { .. } => hints(
+            theme,
+            &[
+                ("←↑↓→", "choose"),
+                ("enter", "focus"),
+                ("v", "diff"),
+                ("m", "merge"),
+                ("P", "pr"),
+                ("f", "follow-up"),
+                ("esc", "close"),
+            ],
+        ),
         Mode::Files { .. } => hints(
             theme,
             &[("↑/↓", "choose"), ("enter", "focus"), ("esc", "close")],

@@ -51,7 +51,8 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 [0083](decisions/0083-catch-me-up.md) (catch me up),
 [0084](decisions/0084-sidebar-mascot.md) (sidebar mascot),
 [0085](decisions/0085-sidebar-summary.md) (sidebar summary line, replaces the mascot),
-[0089](decisions/0089-remote-sessions.md) (remote sessions).
+[0089](decisions/0089-remote-sessions.md) (remote sessions),
+[0091](decisions/0091-board-view.md) (board view).
 
 ## Processes
 

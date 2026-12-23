@@ -1,3 +1,4 @@
+Status: done 2026-12-23
 # Board view
 **Goal:** Prefix `B` opens a full-screen board: agents of all workspaces as cards under Working, Needs you, Ready to review, PR open and Merged. Cards move by themselves.   **ADR:** to write, `docs/decisions/0091-board-view.md`
 ## Decisions

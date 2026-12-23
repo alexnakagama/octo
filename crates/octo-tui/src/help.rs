@@ -59,6 +59,18 @@ const OTHER: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "Board",
+        &[
+            ("hjkl ←↓↑→", "move"),
+            ("enter", "focus"),
+            ("v", "diff"),
+            ("m", "merge"),
+            ("P", "pull request"),
+            ("f", "follow up"),
+            ("q/B/esc", "close"),
+        ],
+    ),
+    (
         "PR preview",
         &[
             ("enter", "paste to agent"),

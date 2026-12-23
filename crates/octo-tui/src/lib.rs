@@ -4,6 +4,7 @@
 mod age;
 mod app;
 mod away;
+mod board;
 mod cards;
 mod catch_up;
 mod clipboard;

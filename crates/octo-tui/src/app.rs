@@ -5,6 +5,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use crate::away::{self, AwayRow};
+use crate::board::Column;
 use crate::catch_up;
 use octo_client::Welcome;
 use octo_protocol::{
@@ -160,6 +161,10 @@ pub enum Mode {
     /// Browsing every pane in [`App::overview_order`].
     Overview {
         selected: usize,
+    },
+    /// Looking at the agents by where their work stands.
+    Board {
+        selected: Option<PaneId>,
     },
     /// Browsing the files being changed, in [`App::file_rows`].
     Files {
@@ -337,7 +342,7 @@ fn refuses_review(info: &PaneInfo) -> Option<&'static str> {
     asking.then_some("the agent is asking for permission")
 }
 
-fn is_shell(info: &PaneInfo) -> bool {
+pub(crate) fn is_shell(info: &PaneInfo) -> bool {
     info.command
         .first()
         .and_then(|c| c.rsplit('/').next())
@@ -692,12 +697,15 @@ pub struct PaneEntry {
     pub mirror: PaneMirror,
     /// The group the sidebar shows the pane in; it may lag behind `info`.
     pub group: SidebarGroup,
+    /// The board column of the pane's card; it lags the same way.
+    pub column: Option<Column>,
 }
 
 impl PaneEntry {
     fn new(info: PaneInfo, size: Size) -> Self {
         PaneEntry {
             group: SidebarGroup::of(&info),
+            column: Column::of(&info),
             info,
             pulse: None,
             mirror: PaneMirror::new(size),
@@ -714,14 +722,18 @@ impl PaneEntry {
         })
     }
 
-    /// Moves the pane to the group of its state: at once if it needs the user,
-    /// otherwise once that state has held, so that short bursts move no rows.
+    /// Moves the pane to the group and board column of its state: at once if
+    /// it needs the user, otherwise once that state has held, so that short
+    /// bursts move no rows.
     fn settle(&mut self, now_ms: u64) {
         let group = SidebarGroup::of(&self.info);
-        if group == SidebarGroup::NeedsYou
-            || now_ms.saturating_sub(self.info.state_since) >= GROUP_HOLD_MS
-        {
+        let column = Column::of(&self.info);
+        let held = now_ms.saturating_sub(self.info.state_since) >= GROUP_HOLD_MS;
+        if held || group == SidebarGroup::NeedsYou {
             self.group = group;
+        }
+        if held || column == Some(Column::NeedsYou) {
+            self.column = column;
         }
     }
 }
@@ -2155,6 +2167,89 @@ impl App {
         }
     }
 
+    fn on_key_board(&mut self, key: KeyEvent, selected: Option<PaneId>) -> Vec<Action> {
+        let selected = self.board_selected(selected);
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => self.board_move(selected, 0, 1),
+            KeyCode::Up | KeyCode::Char('k') => self.board_move(selected, 0, -1),
+            KeyCode::Left | KeyCode::Char('h') => self.board_move(selected, -1, 0),
+            KeyCode::Right | KeyCode::Char('l') => self.board_move(selected, 1, 0),
+            KeyCode::Enter => {
+                if let Some(id) = selected {
+                    self.show(id);
+                    self.mode = Mode::Normal;
+                }
+            }
+            KeyCode::Char(stage @ ('v' | 'm' | 'P' | 'f')) => {
+                if let Some(id) = selected {
+                    return self.board_stage(id, stage);
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q' | 'B') => self.mode = Mode::Normal,
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// Selects the card `across` non-empty columns and `down` rows away.
+    fn board_move(&mut self, selected: Option<PaneId>, across: isize, down: isize) {
+        let columns = self.board_columns();
+        let Some((mut column, mut row)) = columns.iter().enumerate().find_map(|(c, cards)| {
+            let row = cards.iter().position(|&id| Some(id) == selected)?;
+            Some((c, row))
+        }) else {
+            return;
+        };
+        if across != 0 {
+            let filled = |c: &usize| !columns[*c].is_empty();
+            let next = if across < 0 {
+                (0..column).rev().find(filled)
+            } else {
+                (column + 1..columns.len()).find(filled)
+            };
+            column = next.unwrap_or(column);
+        }
+        row = row
+            .saturating_add_signed(down)
+            .min(columns[column].len() - 1);
+        self.mode = Mode::Board {
+            selected: Some(columns[column][row]),
+        };
+    }
+
+    /// Runs the stage key `stage` on the agent of a card, leaving the board,
+    /// unless the agent lacks what it acts on.
+    fn board_stage(&mut self, id: PaneId, stage: char) -> Vec<Action> {
+        let Some(info) = self.panes.iter().map(|p| &p.info).find(|i| i.id == id) else {
+            return Vec::new();
+        };
+        let (command, refusal) = match stage {
+            'f' => (
+                Command::FollowUp,
+                info.pr
+                    .is_none()
+                    .then_some("this agent has no pull request"),
+            ),
+            _ => (
+                match stage {
+                    'v' => Command::Diff,
+                    'm' => Command::Merge,
+                    _ => Command::PullRequest,
+                },
+                info.branch
+                    .is_none()
+                    .then_some("this agent has no worktree"),
+            ),
+        };
+        if let Some(refusal) = refusal {
+            self.set_flash(refusal);
+            return Vec::new();
+        }
+        self.show(id);
+        self.mode = Mode::Normal;
+        self.run_command(command)
+    }
+
     fn on_key_files(&mut self, key: KeyEvent, selected: usize) -> Vec<Action> {
         let rows = self.file_rows();
         let last = rows.len().saturating_sub(1);
@@ -2180,6 +2275,40 @@ impl App {
         self.mode = Mode::Files {
             selected: selected.saturating_add_signed(by).min(last),
         };
+    }
+
+    /// The cards of each board column, the longest in its state first.
+    pub fn board_columns(&self) -> [Vec<PaneId>; 5] {
+        Column::ALL.map(|column| {
+            let mut cards: Vec<_> = self
+                .panes
+                .iter()
+                .filter(|p| p.column == Some(column))
+                .map(|p| (p.info.state_since, p.info.id))
+                .collect();
+            cards.sort_unstable_by_key(|&(since, id)| (since, id.0));
+            cards.into_iter().map(|(_, id)| id).collect()
+        })
+    }
+
+    /// How many agents have no card on the board: idle ones, then exited.
+    pub fn board_quiet(&self) -> (usize, usize) {
+        let (exited, idle): (Vec<_>, Vec<_>) = self
+            .panes
+            .iter()
+            .filter(|p| p.column.is_none() && !is_shell(&p.info))
+            .partition(|p| p.info.state.is_exited());
+        (idle.len(), exited.len())
+    }
+
+    /// The card selected on the board: `selected` while it has one, else the
+    /// first card.
+    pub fn board_selected(&self, selected: Option<PaneId>) -> Option<PaneId> {
+        let columns = self.board_columns();
+        let mut cards = columns.iter().flatten().copied();
+        selected
+            .filter(|&id| columns.iter().flatten().any(|&c| c == id))
+            .or_else(|| cards.next())
     }
 
     /// The rows of the away list, as things stand now.
@@ -2915,6 +3044,7 @@ impl App {
             Mode::Confirm(pending) => self.on_key_confirm(key, pending),
             Mode::Overview { .. } if self.reply.is_some() => self.on_key_reply(key),
             Mode::Overview { selected } => self.on_key_overview(key, selected),
+            Mode::Board { selected } => self.on_key_board(key, selected),
             Mode::Files { selected } => self.on_key_files(key, selected),
             Mode::Away { selected } => self.on_key_away(key, selected),
             Mode::Navigator { selected } => self.on_key_navigator(key, selected),
@@ -3263,6 +3393,21 @@ impl App {
                 MouseEventKind::ScrollDown => self.files_move(selected, 1),
                 MouseEventKind::Down(_) if target == Some(Target::FilesOutside) => {
                     self.mode = Mode::Normal;
+                }
+                _ => {}
+            }
+            return Vec::new();
+        }
+        if let Mode::Board { selected } = self.mode {
+            let selected = self.board_selected(selected);
+            match ev.kind {
+                MouseEventKind::ScrollUp => self.board_move(selected, 0, -1),
+                MouseEventKind::ScrollDown => self.board_move(selected, 0, 1),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(Target::BoardCard(id)) = target {
+                        self.show(id);
+                        self.mode = Mode::Normal;
+                    }
                 }
                 _ => {}
             }
@@ -4253,6 +4398,11 @@ impl App {
                     .unwrap_or(0);
                 self.mode = Mode::Overview { selected };
             }
+            Command::Board => {
+                self.mode = Mode::Board {
+                    selected: self.focused,
+                };
+            }
             Command::Files => self.mode = Mode::Files { selected: 0 },
             Command::CatchUp => {
                 if let Some(pane) = self.focused {
@@ -4546,7 +4696,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use octo_protocol::{AgentState, CheckFailure, FileTouch, PrStatus, PullRequest};
+    use octo_protocol::{AgentState, CheckFailure, DiffStat, FileTouch, PrStatus, PullRequest};
 
     use super::*;
     use crate::split::Dir;
@@ -9421,5 +9571,173 @@ mod tests {
         );
         assert_eq!(a.mode, Mode::Normal);
         assert_eq!(a.focused(), Some(PaneId(2)));
+    }
+
+    fn selected(a: &App) -> Option<PaneId> {
+        match a.mode {
+            Mode::Board { selected } => a.board_selected(selected),
+            mode => panic!("not on the board: {mode:?}"),
+        }
+    }
+
+    fn open_board(a: &mut App) {
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('B')));
+    }
+
+    fn worktree(info: PaneInfo) -> PaneInfo {
+        PaneInfo {
+            branch: Some("octo/p".into()),
+            changes: Some(DiffStat {
+                files: 1,
+                insertions: 1,
+                deletions: 0,
+            }),
+            ..info
+        }
+    }
+
+    #[test]
+    fn board_cards_settle_like_sidebar_groups() {
+        let mut a = app(vec![agent(1, AgentState::Working)]);
+        let update = |a: &mut App, state, state_since| {
+            a.on_server(ServerMsg::PaneUpdated(PaneInfo {
+                state_since,
+                ..worktree(agent(1, state))
+            }));
+        };
+        let now = octo_protocol::now_ms();
+        update(&mut a, AgentState::Idle, now);
+        assert_eq!(a.board_columns()[0], [PaneId(1)], "still held");
+        a.panes[0].info.state_since = now - GROUP_HOLD_MS;
+        a.tick();
+        assert_eq!(a.board_columns()[2], [PaneId(1)]);
+        update(&mut a, AgentState::Waiting, now);
+        assert_eq!(a.board_columns()[1], [PaneId(1)], "needs the user");
+    }
+
+    #[test]
+    fn board_lists_oldest_first_and_counts_the_quiet() {
+        let since = |id, state, state_since| PaneInfo {
+            state_since,
+            command: vec!["claude".into()],
+            ..info(id, state)
+        };
+        let a = app(vec![
+            since(1, AgentState::Working, 20),
+            since(2, AgentState::Working, 10),
+            since(3, AgentState::Working, 20),
+            since(4, AgentState::Idle, 0),
+            since(5, AgentState::Exited { code: Some(0) }, 0),
+            since(6, AgentState::Exited { code: Some(1) }, 0),
+            info(7, AgentState::Idle),
+        ]);
+        assert_eq!(a.board_columns()[0], [PaneId(2), PaneId(1), PaneId(3)]);
+        assert_eq!(a.board_quiet(), (1, 2), "the shell is not counted");
+    }
+
+    fn agent(id: u32, state: AgentState) -> PaneInfo {
+        PaneInfo {
+            command: vec!["claude".into()],
+            ..info(id, state)
+        }
+    }
+
+    #[test]
+    fn board_keys_move_between_cards_and_open_one() {
+        let mut a = app(vec![
+            agent(1, AgentState::Working),
+            agent(2, AgentState::Working),
+            agent(3, AgentState::Working),
+            worktree(agent(4, AgentState::Idle)),
+        ]);
+        open_board(&mut a);
+        assert_eq!(selected(&a), Some(PaneId(1)));
+        let mut go = |code| {
+            a.on_key(press(code));
+            selected(&a).map(|id| id.0)
+        };
+        assert_eq!(go(KeyCode::Char('j')), Some(2));
+        assert_eq!(go(KeyCode::Down), Some(3));
+        assert_eq!(go(KeyCode::Down), Some(3));
+        // Needs you is empty and skipped; the row is clamped.
+        assert_eq!(go(KeyCode::Char('l')), Some(4));
+        assert_eq!(go(KeyCode::Right), Some(4));
+        assert_eq!(go(KeyCode::Left), Some(1));
+        assert_eq!(go(KeyCode::Up), Some(1));
+        assert_eq!(go(KeyCode::Char('l')), Some(4));
+        a.on_key(press(KeyCode::Enter));
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.focused(), Some(PaneId(4)));
+    }
+
+    #[test]
+    fn board_closes_and_survives_having_no_cards() {
+        let mut a = app(vec![info(1, AgentState::Idle)]);
+        for code in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('B')] {
+            open_board(&mut a);
+            for other in [KeyCode::Char('j'), KeyCode::Char('l'), KeyCode::Enter] {
+                a.on_key(press(other));
+                assert_eq!(selected(&a), None);
+            }
+            a.on_key(press(code));
+            assert_eq!(a.mode, Mode::Normal);
+        }
+    }
+
+    #[test]
+    fn board_mouse_scrolls_and_opens_cards() {
+        let mut a = app(vec![
+            agent(1, AgentState::Working),
+            agent(2, AgentState::Working),
+        ]);
+        open_board(&mut a);
+        let mouse = |kind| MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        a.on_mouse(mouse(MouseEventKind::ScrollDown), None);
+        assert_eq!(selected(&a), Some(PaneId(2)));
+        a.on_mouse(mouse(MouseEventKind::ScrollUp), None);
+        assert_eq!(selected(&a), Some(PaneId(1)));
+        let click = mouse(MouseEventKind::Down(MouseButton::Left));
+        a.on_mouse(click, Some(Target::BoardOutside));
+        assert_eq!(selected(&a), Some(PaneId(1)));
+        a.on_mouse(click, Some(Target::BoardCard(PaneId(2))));
+        assert_eq!((a.mode, a.focused()), (Mode::Normal, Some(PaneId(2))));
+    }
+
+    #[test]
+    fn board_stage_keys_act_on_the_selected_agent() {
+        let with_pr = PaneInfo {
+            pr: Some(PullRequest {
+                number: 7,
+                url: String::new(),
+                branch: "p".into(),
+            }),
+            ..worktree(agent(2, AgentState::Working))
+        };
+        let mut a = app(vec![agent(1, AgentState::Working), with_pr]);
+        let pane = PaneId(2);
+        let mut on = |id: u32, key| {
+            a.mode = Mode::Board {
+                selected: Some(PaneId(id)),
+            };
+            let actions = a.on_key(press(KeyCode::Char(key)));
+            (actions, a.mode, a.focused())
+        };
+        for key in ['v', 'm', 'P', 'f'] {
+            let (actions, mode, _) = on(1, key);
+            assert!(actions.is_empty());
+            assert!(matches!(mode, Mode::Board { .. }), "{key}");
+        }
+        let (actions, mode, focused) = on(2, 'v');
+        assert_eq!(actions, [Action::Send(ClientMsg::Diff { pane })]);
+        assert_eq!((mode, focused), (Mode::Normal, Some(pane)));
+        assert_eq!(on(2, 'm').1, Mode::Confirm(Pending::Merge(pane)));
+        assert!(!on(2, 'P').0.is_empty(), "opens the pull request");
+        assert_eq!(on(2, 'f').1, Mode::Normal);
     }
 }

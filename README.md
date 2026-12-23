@@ -59,6 +59,8 @@ https://github.com/user-attachments/assets/8bee1cc2-cc69-49a9-8fe3-4fea89d901d3
   is room).
 - An **attention queue**: one key jumps to whoever has waited longest.
 - An **overview** with a card per agent. Reply or answer a permission prompt from there.
+- A **board** (prefix `B`) of agents by where their work stands: working, needs you,
+  ready to review, PR open and merged. Cards move by themselves.
 - A **file view** (prefix `F`) of the files being changed, which agents are on each
   and how long ago.
 - Desktop notifications, also while you are detached.
@@ -201,6 +203,7 @@ collects it only while no client is attached, and loses it if it restarts.
 | Help (every key)             | `?` |                             |       |
 | New agents from issues       | `I` |                             |       |
 | Catch me up                  | `b` |                             |       |
+| Board                        | `B` |                             |       |
 
 | Review (worktree agents)     |     | View and session            |       |
 |------------------------------|-----|-----------------------------|-------|
