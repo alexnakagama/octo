@@ -102,6 +102,12 @@ Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
 | `octo-tui`      | `App` state (pure), layout/drawing, diff view, key encoding, mirrors | `src/app.rs`, `src/view.rs`, `src/diff.rs`, `src/lib.rs` (`run`) |
 | `octo`          | CLI: attach, server, new, ls, send, wait, capture, diff, hook, statusline, kill-server, proxy | `src/main.rs`, `src/hook.rs`, `src/statusline.rs`, `src/proxy.rs` |
 
+In `octo-tui`, `app.rs` holds the `App` struct and `app/` has one `impl App` file per
+part of the UI (`mouse.rs`, `reviewing.rs`, …). `view.rs` holds `draw` and `view/` has
+one file per part of the screen (`sidebar.rs`, `overview.rs`, …). Shared drawing helpers
+are in `view/labels.rs` and `view/text.rs`; `view/hit.rs` maps the pointer to what was
+drawn.
+
 ## Data flow
 
 **Output.** Each pane's reader thread reads the PTY, feeds the server-side `vt100`

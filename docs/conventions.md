@@ -33,7 +33,9 @@
 
 ## Testing
 
-- Unit tests sit next to the code (`#[cfg(test)] mod tests`).
+- Unit tests sit next to the code (`#[cfg(test)] mod tests`). Those of `octo-tui`'s `app`
+  and `view` are in `app/tests/` and `view/tests/`, one file per part; helpers used by
+  several files are in `app/tests.rs` and `view/tests.rs`.
 - Pure logic stays pure so it is cheap to test: `AgentTracker` (signals in, state
   out), `App` (events in, `Action`s out), key encoding, the vt100 widget
   (render into a `Buffer`).
