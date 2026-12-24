@@ -60,8 +60,8 @@ phone.
 - **The transcript formats are not a stable interface.** If either agent changes its
   lines, usage disappears or goes stale without an error.
 - Agents without hooks, and agents whose hooks send no `transcript_path`, show no usage.
-- One mutex guards all panes' readers and is held during the read, so a slow read delays
-  other panes' usage updates and closing a pane.
+- Each pane's reader has its own mutex, held during the read, so a slow read delays only
+  that agent's next reports. (At first one mutex guarded all readers.)
 
 ## Checked
 

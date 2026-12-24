@@ -13,6 +13,7 @@ mod issue;
 mod launch;
 pub mod manifest;
 mod overlap;
+mod pace;
 mod pane;
 mod pr;
 pub mod profile;

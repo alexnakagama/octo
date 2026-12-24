@@ -144,8 +144,11 @@ time on shutdown, before closing the panes
 
 **Worktree review.** Every 2 s the daemon measures each worktree's changes and how it
 stands against its base branch (`PaneInfo.base`), and sends `PaneUpdated` if either
-differs. From the paths measured, it then compares worktrees of one repository that
-share a base branch, and lists the files they both change in `PaneInfo.overlaps`
+differs. A worktree without output, a working agent or a change to git's own files for
+10 s is measured only every 30 s, and what depends only on those files is asked again only
+when they change (`pace.rs`). From the paths measured, it then compares worktrees of one
+repository that share a base branch, and lists the files they both change in
+`PaneInfo.overlaps`
 ([ADR 0039](decisions/0039-overlap-warnings.md)). The client asks for a full diff with `Diff`; `Merge`, `Update` and `Discard`
 answer with a `Notice` or an `Error`
 ([ADR 0006](decisions/0006-review-and-merge.md)). A conflict is answered with
@@ -225,6 +228,8 @@ running until the state matches or the pane goes away
 - A client's requests that run git (spawn, restart, close, diff, merge, update, discard)
   are answered one at a time, so a slow one delays the next. A local git command is
   stopped after 5 minutes, hooks included.
+- A change made in a quiet worktree by a program octo doesn't run, such as an editor
+  outside it, can take 30 s to show.
 - Merging is squash-only, into the branch the worktree started from
   ([ADR 0006](decisions/0006-review-and-merge.md)).
 - Updating is manual, uses the local base branch (no fetch) and has no abort key

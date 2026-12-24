@@ -97,7 +97,9 @@ pub(crate) async fn serve(
                             Err(e) => no_thread(&e),
                         }
                     }
-                    msg if runs_git(&msg) => on_blocking_thread(&engine, msg, &shutdown).await,
+                    msg if runs_git(&msg) || reads_transcript(&msg) => {
+                        on_blocking_thread(&engine, msg, &shutdown).await
+                    }
                     msg => handle(&engine, msg, &shutdown),
                 };
                 write_msg(&mut wr, &reply).await?;
@@ -400,6 +402,15 @@ fn runs_git(msg: &ClientMsg) -> bool {
             | ClientMsg::Merge { .. }
             | ClientMsg::Update { .. }
             | ClientMsg::Discard { .. }
+    )
+}
+
+/// True for the agents' reports, which can read a transcript or wait for
+/// another report that does. They only come over control connections.
+fn reads_transcript(msg: &ClientMsg) -> bool {
+    matches!(
+        msg,
+        ClientMsg::Hook { .. } | ClientMsg::ContextWindow { .. }
     )
 }
 

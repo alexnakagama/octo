@@ -33,7 +33,8 @@ use tokio::time::MissedTickBehavior;
 /// How often time-based agent state is re-evaluated.
 const TICK: Duration = Duration::from_millis(250);
 
-/// How often the changes in agent worktrees are re-measured.
+/// How often the changes in agent worktrees are re-measured, while they are in
+/// use.
 const CHANGES_TICK: Duration = Duration::from_secs(2);
 
 /// How often GitHub is asked about the panes' pull requests.

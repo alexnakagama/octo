@@ -220,22 +220,23 @@ pub(crate) fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool 
     git(dir, ["merge-base", "--is-ancestor", ancestor, descendant]).is_ok()
 }
 
-/// Counts what changed in the worktree since [`current_base`], committed or not,
-/// and returns the paths involved. A rename gives both its old and new path.
-pub(crate) fn diff_stat(wt: &Worktree) -> Result<(DiffStat, BTreeSet<String>), WorktreeError> {
-    let base = current_base(wt, &wt.path, worktree_tip(wt));
+/// The commit the worktree's changes are counted from.
+pub(crate) fn fork_point(wt: &Worktree) -> String {
+    current_base(wt, &wt.path, worktree_tip(wt))
+}
+
+/// Counts what changed in the worktree since `fork`, its [`fork_point`],
+/// committed or not, and returns the paths involved. A rename gives both its old
+/// and new path.
+pub(crate) fn diff_stat(
+    wt: &Worktree,
+    fork: &str,
+) -> Result<(DiffStat, BTreeSet<String>), WorktreeError> {
     // `--no-optional-locks`: this runs periodically, so it must not take the
     // index lock from under the agent's own git commands.
     let numstat = nul_separated(
         &wt.path,
-        [
-            "--no-optional-locks",
-            "diff",
-            "--numstat",
-            "-z",
-            &base,
-            "--",
-        ],
+        ["--no-optional-locks", "diff", "--numstat", "-z", fork, "--"],
     )?;
     let mut stat = DiffStat {
         files: 0,
@@ -290,7 +291,7 @@ pub(crate) fn diff(wt: &Worktree, max: usize) -> Result<(String, bool), Worktree
             (None, untracked(wt)?)
         }
     };
-    let base = current_base(wt, &wt.path, worktree_tip(wt));
+    let base = fork_point(wt);
     // The user's config must not change the prefixes or quote the paths.
     let mut command = git_command(&wt.path);
     command
@@ -806,7 +807,7 @@ pub(crate) mod tests {
         let dir = repo()?;
         let wt = changed_worktree(dir.path())?;
 
-        let (stat, paths) = diff_stat(&wt)?;
+        let (stat, paths) = diff_stat(&wt, &fork_point(&wt))?;
         assert_eq!(
             stat,
             DiffStat {
@@ -826,12 +827,12 @@ pub(crate) mod tests {
         let wt = create(dir.path(), "claude")?;
         run(&wt.path, &["mv", "old.txt", "new.txt"])?;
 
-        let (stat, paths) = diff_stat(&wt)?;
+        let (stat, paths) = diff_stat(&wt, &fork_point(&wt))?;
         assert_eq!(stat.files, 1);
         assert!(paths.iter().eq(["new.txt", "old.txt"]), "{paths:?}");
 
         std::fs::write(wt.path.join("año.txt"), "hola\n")?;
-        let (stat, paths) = diff_stat(&wt)?;
+        let (stat, paths) = diff_stat(&wt, &fork_point(&wt))?;
         assert_eq!(stat.files, 2);
         assert!(paths.contains("año.txt"), "{paths:?}");
         Ok(())
@@ -1087,7 +1088,7 @@ pub(crate) mod tests {
 
         run(&wt.path, &["merge", "--quiet", "--no-edit", &base_branch])?;
 
-        assert_eq!(diff_stat(&wt)?.0, one_line);
+        assert_eq!(diff_stat(&wt, &fork_point(&wt))?.0, one_line);
         let (text, _) = diff(&wt, 1 << 20)?;
         assert!(
             text.contains("+agent") && !text.contains("base.txt"),
@@ -1096,14 +1097,14 @@ pub(crate) mod tests {
 
         commit_file(dir.path(), "a.txt", "ours\n")?;
         commit_file(dir.path(), "more.txt", "more\n")?;
-        assert_eq!(diff_stat(&wt)?.0, one_line);
+        assert_eq!(diff_stat(&wt, &fork_point(&wt))?.0, one_line);
         assert!(run(&wt.path, &["merge", "--no-edit", &base_branch]).is_err());
 
         // Mid-conflict: only what differs from the incoming base is the agent's.
         let (text, _) = diff(&wt, 1 << 20)?;
         assert!(text.contains("+agent"), "{text}");
         assert!(!text.contains("more.txt"), "{text}");
-        assert_eq!(diff_stat(&wt)?.0.files, 1);
+        assert_eq!(diff_stat(&wt, &fork_point(&wt))?.0.files, 1);
         Ok(())
     }
 
@@ -1115,7 +1116,7 @@ pub(crate) mod tests {
         run(&wt.repo, &["reset", "--quiet", "--hard", "HEAD~"])?;
 
         assert_eq!(current_base(&wt, &wt.path, "HEAD"), wt.base);
-        assert_eq!(diff_stat(&wt)?.0.files, 0);
+        assert_eq!(diff_stat(&wt, &fork_point(&wt))?.0.files, 0);
         assert_eq!(cleanup(&wt), Cleanup::Removed);
         Ok(())
     }

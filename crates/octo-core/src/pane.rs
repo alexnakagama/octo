@@ -21,9 +21,11 @@ use tokio::sync::broadcast;
 
 use crate::agent::AgentTracker;
 use crate::engine::{EngineEvent, MAX_ACTIVITY_CHARS, Snapshot};
+use crate::pace::Pace;
 use crate::prompt::codex_approval;
 use crate::sync::lock;
 use crate::term::{Emulator, StyledLine};
+use crate::usage::UsageReader;
 use crate::worktree::Worktree;
 
 /// Max queued input chunks per pane before input is dropped.
@@ -220,6 +222,11 @@ pub(crate) struct Pane {
     pub closed: AtomicBool,
     /// Set if the pane runs in a worktree created for it.
     pub worktree: Option<Worktree>,
+    /// Where the agent's transcript has been read up to. Held while reading, so
+    /// it is locked before `state`; under it, only with `try_lock`.
+    pub usage: Mutex<UsageReader>,
+    /// Never locked together with another lock.
+    pub pace: Mutex<Pace>,
     /// Process id of the child, if the PTY library could tell.
     pub pid: Option<u32>,
     input: SyncSender<Vec<u8>>,
@@ -249,6 +256,8 @@ impl Pane {
             state: Mutex::new(parts.state),
             closed: AtomicBool::new(false),
             worktree: parts.worktree,
+            usage: Mutex::default(),
+            pace: Mutex::default(),
             pid: parts.child.process_id(),
             input,
             killer: Mutex::new(parts.child.clone_killer()),

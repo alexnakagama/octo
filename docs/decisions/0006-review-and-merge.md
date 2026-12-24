@@ -38,8 +38,8 @@ discards. Merge and discard ask for a `y` first.
 - Both compare the worktree with the commit its branch started at, so they cover
   committed and uncommitted changes. Untracked files are counted and listed by name;
   their lines aren't counted, and neither are binary files'.
-- The daemon re-measures every worktree each 2 s on a blocking thread, with no pane
-  lock held, and sends `PaneUpdated` only when the numbers change. The sidebar shows
+- The daemon re-measures every worktree in use each 2 s, and a quiet one each 30 s, on a
+  blocking thread, with no pane lock held, and sends `PaneUpdated` only when the numbers change. The sidebar shows
   `+I −D`, or nothing if it doesn't fit.
 - The diff is fetched on request, not kept up to date, and cut at 4 MiB with a
   `truncated` flag.

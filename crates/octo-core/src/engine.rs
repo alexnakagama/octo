@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -21,6 +21,7 @@ use crate::issue;
 use crate::launch;
 use crate::manifest::{SavedPane, SavedWorkspace, SavedWorktree};
 use crate::overlap::{self, Work};
+use crate::pace::{Refs, Stamp};
 use crate::pane::{self, Pane, PaneParts, PaneState, progress};
 use crate::pr;
 use crate::profile::{self, AgentHooks, AgentProfile, PromptMode};
@@ -268,9 +269,6 @@ struct Inner {
     merging: Mutex<()>,
     /// Panes with a pull request on its way.
     publishing: Mutex<BTreeSet<PaneId>>,
-    /// Where each pane's transcript has been read up to. Held while reading,
-    /// so it is locked before a pane's state and never under it.
-    usage: Mutex<HashMap<PaneId, UsageReader>>,
 }
 
 impl Engine {
@@ -295,7 +293,6 @@ impl Engine {
                 creating: Mutex::new(()),
                 merging: Mutex::new(()),
                 publishing: Mutex::new(BTreeSet::new()),
-                usage: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -725,7 +722,6 @@ impl Engine {
         };
         // Its reader may still be about to report the exit.
         old.closed.store(true, Ordering::SeqCst);
-        lock(&self.inner.usage).remove(&pane);
 
         let (mut saved, workspace, reuse) = {
             let st = lock(&old.state);
@@ -1347,7 +1343,7 @@ impl Engine {
         refuse_busy(state)?;
         let updated = worktree::update(wt, &format!("{name} ({})", wt.branch));
         // Also after a failure, which may have left conflicts or a commit.
-        self.measure(&target);
+        self.measure(&target, Instant::now());
         let base = wt.base_branch.as_deref().unwrap_or_default();
         Ok(match updated.map_err(worktree_error)? {
             0 => format!("{} is up to date with {base}", wt.branch),
@@ -1386,7 +1382,7 @@ impl Engine {
             refuse_busy(state)?;
             let prepared = pr::prepare(wt, &format!("{name} ({})", wt.branch));
             // Also after a failure, which may have left a commit.
-            self.measure(&target);
+            self.measure(&target, Instant::now());
             prepared.map_err(worktree_error)?
         };
 
@@ -1550,12 +1546,28 @@ impl Engine {
         }
     }
 
-    /// Re-measures every worktree's changes and where it stands against its
-    /// base branch, then which of them change the same files. Runs git, so it
-    /// blocks.
+    /// Re-measures the changes of every worktree that may have new ones and
+    /// where it stands against its base branch, then which of them change the
+    /// same files. A worktree without a sign of work is measured only now and
+    /// then. Runs git, so it blocks.
     pub fn refresh_changes(&self) {
+        self.refresh_changes_at(Instant::now());
+    }
+
+    fn refresh_changes_at(&self, now: Instant) {
         for pane in self.pane_list() {
-            self.measure(&pane);
+            let Some(wt) = &pane.worktree else {
+                continue;
+            };
+            let (seq, working) = {
+                let st = lock(&pane.state);
+                (st.seq, st.info.state == AgentState::Working)
+            };
+            let stamp = Stamp::read(wt);
+            let due = lock(&pane.pace).due(now, seq, working, stamp.as_ref());
+            if due {
+                self.measure(&pane, now);
+            }
         }
         self.refresh_overlaps();
     }
@@ -1601,15 +1613,29 @@ impl Engine {
     }
 
     /// Measures one pane's worktree, keeping the old value of what can't be told.
-    fn measure(&self, pane: &Pane) {
+    fn measure(&self, pane: &Pane, now: Instant) {
         let Some(wt) = &pane.worktree else {
             return;
         };
         let failed = |e: &worktree::WorktreeError| {
             tracing::debug!(pane = %pane.id, "not measured: {e}");
         };
-        let measured = worktree::diff_stat(wt).inspect_err(failed).ok();
-        let base = base_status(wt).inspect_err(failed).ok();
+        // Read before git is asked, so a change meanwhile isn't missed.
+        let stamp = Stamp::read(wt);
+        let kept = lock(&pane.pace).refs(now, stamp.as_ref());
+        let (fork, base) = match kept {
+            Some(refs) => (refs.fork, Some(refs.base)),
+            None => {
+                let fork = worktree::fork_point(wt);
+                let base = base_status(wt).inspect_err(failed).ok();
+                if let Some(base) = base.clone() {
+                    let fork = fork.clone();
+                    lock(&pane.pace).keep(now, stamp, Refs { fork, base });
+                }
+                (fork, base)
+            }
+        };
+        let measured = worktree::diff_stat(wt, &fork).inspect_err(failed).ok();
         // Holding the map keeps this update ahead of any `PaneRemoved`.
         let panes = lock(&self.inner.panes);
         if !is_current(&panes, pane) {
@@ -1646,7 +1672,6 @@ impl Engine {
             .remove(&pane)
             .ok_or(CoreError::NoSuchPane(pane))?;
         removed.kill();
-        lock(&self.inner.usage).remove(&pane);
         let _ = self.inner.events.send(EngineEvent::PaneRemoved(pane));
         tracing::info!(%pane, "closed");
         Ok(removed)
@@ -1695,8 +1720,8 @@ impl Engine {
             self.publish(&st);
         }
         drop(st);
-        if new_session && let Some(reader) = lock(&self.inner.usage).get_mut(&pane.id) {
-            reader.restart();
+        if new_session {
+            lock(&pane.usage).restart();
         }
         Ok(())
     }
@@ -1704,21 +1729,19 @@ impl Engine {
     /// Reads what the agent has added to its transcript at `path`, as named
     /// by its hooks, and publishes the pane's token usage if that changed.
     pub fn transcript(&self, pane: PaneId, path: &Path) -> Result<(), CoreError> {
-        let mut readers = lock(&self.inner.usage);
-        // Looked up under the readers' lock, so a pane removed meanwhile
-        // doesn't get a reader back.
         let target = self.pane(pane)?;
+        let mut reader = lock(&target.usage);
         {
             let mut st = lock(&target.state);
             // Kept for `catch_up`, which also reads after the agent exits.
             st.transcript = Some(path.to_owned());
             if st.info.state.is_exited() {
-                readers.remove(&pane);
+                *reader = UsageReader::default();
                 return Ok(());
             }
         }
         // The read happens without the pane lock (ADR 0002).
-        let Some(usage) = readers.entry(pane).or_default().poll(path)? else {
+        let Some(usage) = reader.poll(path)? else {
             return Ok(());
         };
         let mut st = lock(&target.state);
@@ -1761,15 +1784,15 @@ impl Engine {
         window: Option<u64>,
         used: Option<u8>,
     ) -> Result<(), CoreError> {
-        let mut readers = lock(&self.inner.usage);
         let target = self.pane(pane)?;
+        // Held until the usage is published, so an older one can't follow.
+        let mut reader = lock(&target.usage);
         if lock(&target.state).info.state.is_exited() {
             return Ok(());
         }
-        let Some(usage) = readers.entry(pane).or_default().set_reported(window, used) else {
+        let Some(usage) = reader.set_reported(window, used) else {
             return Ok(());
         };
-        drop(readers);
         let mut st = lock(&target.state);
         if st.info.state.is_exited() || st.info.usage.as_ref() == Some(&usage) {
             return Ok(());
@@ -1863,12 +1886,15 @@ impl Engine {
     /// Re-evaluates time-based agent state and follows where each shell is.
     /// Call periodically (e.g. 4×/s).
     pub fn tick(&self, now: Instant) {
-        let mut exited = Vec::new();
         for pane in self.pane_list() {
             let mut st = lock(&pane.state);
             let mut changed = st.refresh(now);
-            if st.info.state.is_exited() {
-                exited.push(pane.id);
+            // Nothing more to read. If it is being read right now, the next
+            // tick forgets it: this one must not wait.
+            if st.info.state.is_exited()
+                && let Ok(mut reader) = pane.usage.try_lock()
+            {
+                *reader = UsageReader::default();
             }
             if deliver(&pane, &mut st, now) {
                 changed = Some(st.info.clone());
@@ -1876,9 +1902,6 @@ impl Engine {
             if changed.is_some() {
                 self.publish(&st);
             }
-        }
-        if !exited.is_empty() {
-            lock(&self.inner.usage).retain(|id, _| !exited.contains(id));
         }
         self.refresh_folders();
     }
@@ -3988,7 +4011,42 @@ mod tests {
         assert_eq!(engine.panes()[0].usage, None);
         engine.transcript(id, file.path()).unwrap();
         assert_eq!(engine.panes()[0].usage, None);
-        assert!(lock(&engine.inner.usage).is_empty());
+        // The reader has forgotten what it read.
+        let pane = engine.pane(id).unwrap();
+        let reader = format!("{:?}", lock(&pane.usage));
+        assert_eq!(reader, format!("{:?}", UsageReader::default()));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_slow_transcript_holds_up_only_its_own_pane() {
+        let engine = Engine::new(EngineConfig::default());
+        let mut rx = engine.subscribe();
+        let slow = engine.spawn(sh("exit 0")).unwrap();
+        let other = engine.spawn(sh("sleep 5")).unwrap();
+        wait_for(
+            &mut rx,
+            |ev| matches!(ev, EngineEvent::PaneUpdated(info) if info.state.is_exited()),
+        );
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let line = r#"{"type":"assistant","message":{"id":"a","usage":{"input_tokens":100,"output_tokens":10}}}"#;
+        std::fs::write(file.path(), format!("{line}\n")).unwrap();
+
+        // As if its transcript were being read.
+        let pane = engine.pane(slow).unwrap();
+        let reading = lock(&pane.usage);
+        let (tx, done) = std::sync::mpsc::channel();
+        let worker = engine.clone();
+        std::thread::spawn(move || {
+            worker.transcript(other, file.path()).unwrap();
+            worker.tick(Instant::now());
+            worker.close(slow).unwrap();
+            tx.send(()).unwrap();
+        });
+        done.recv_timeout(Duration::from_secs(5))
+            .expect("waited for the other pane's transcript");
+        drop(reading);
+        assert!(engine.panes()[0].usage.is_some());
         engine.shutdown();
     }
 
@@ -4291,6 +4349,40 @@ mod tests {
         ));
         assert!(rx.try_recv().is_err());
         assert_eq!(engine.panes()[0].changes.map(|c| c.files), Some(1));
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn a_quiet_worktree_is_left_alone_until_something_moves() -> TestResult {
+        let repo = crate::worktree::tests::repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        engine.spawn(in_worktree(repo.path(), "sleep 30"))?;
+        let path = PathBuf::from(engine.panes()[0].cwd.clone().ok_or("no cwd")?);
+        let files = || engine.panes()[0].changes.map(|c| c.files);
+        let behind = || engine.panes()[0].base.as_ref().map(|b| b.behind);
+        let start = Instant::now();
+        let at = |secs| engine.refresh_changes_at(start + Duration::from_secs(secs));
+        at(0);
+        assert_eq!((files(), behind()), (Some(0), Some(0)));
+
+        // Settled, so a change without a sign of work waits its turn.
+        at(12);
+        at(14);
+        std::fs::write(path.join("new.txt"), "work")?;
+        at(24);
+        assert_eq!(files(), Some(0));
+        at(45);
+        assert_eq!(files(), Some(1));
+
+        // The base branch moving is seen at once.
+        at(60);
+        crate::worktree::tests::run(
+            repo.path(),
+            &["commit", "-q", "--allow-empty", "-m", "base"],
+        )?;
+        at(62);
+        assert_eq!(behind(), Some(1));
         engine.shutdown();
         Ok(())
     }
