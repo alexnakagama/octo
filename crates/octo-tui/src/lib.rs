@@ -11,6 +11,7 @@ mod clipboard;
 mod commands;
 mod diff;
 mod files;
+mod frame_gate;
 mod help;
 mod highlight;
 pub mod icons;
@@ -48,7 +49,7 @@ pub use view::pr_label;
 use std::future::Future;
 use std::io::{self, Write};
 use std::pin::Pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use octo_client::{ClientError, Connection, MsgReader, Welcome};
 use octo_protocol::ServerMsg;
@@ -65,11 +66,15 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::app::{Action, App};
+use crate::frame_gate::FrameGate;
 
 /// Frame interval for animations (spinner) and flash expiry.
 const TICK: Duration = Duration::from_millis(100);
 /// Max server messages applied before redrawing, so floods don't starve input.
 const MAX_BATCH: usize = 512;
+/// The shortest time between two redraws caused by server messages (60 a
+/// second). Anything else redraws at once.
+const MIN_FRAME_GAP: Duration = Duration::from_micros(16_667);
 /// How long one attempt to reconnect may take.
 const RETRY_TIMEOUT: Duration = Duration::from_secs(15);
 /// The longest wait between two attempts, in seconds.
@@ -273,6 +278,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
     // The shape the real terminal's cursor has now.
     let mut cursor_style = vt100::CursorStyle::Default;
     let mut tick = tokio::time::interval(TICK);
+    let mut frames = FrameGate::new(MIN_FRAME_GAP);
     let exit = 'main: loop {
         let size = terminal.size()?;
         let areas = view::layout(
@@ -295,17 +301,22 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
             .set_sizes(areas.term_size(), sizes)
             .into_iter()
             .collect();
-        let wanted = app.cursor_style();
-        if wanted != cursor_style {
-            execute!(io::stdout(), widget::set_cursor_style(wanted))?;
-            cursor_style = wanted;
+        let now = Instant::now();
+        if frames.due(now) {
+            let wanted = app.cursor_style();
+            if wanted != cursor_style {
+                execute!(io::stdout(), widget::set_cursor_style(wanted))?;
+                cursor_style = wanted;
+            }
+            terminal.draw(|f| view::draw(f, &app))?;
+            frames.drawn(now);
         }
-        terminal.draw(|f| view::draw(f, &app))?;
+        let deadline = frames.deadline();
 
         let focused = app.focused();
         let mut lost = false;
         tokio::select! {
-            ev = input_rx.recv() => { match ev {
+            ev = input_rx.recv() => { frames.request_now(); match ev {
                 Some(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                     actions.extend(app.on_key(key));
                 }
@@ -322,6 +333,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
             }
             msg = server_rx.recv(), if writer.is_some() => {
                 if let Some(msg) = msg {
+                    frames.request();
                     app.on_server(msg);
                     for _ in 0..MAX_BATCH {
                         match server_rx.try_recv() {
@@ -330,10 +342,12 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
                         }
                     }
                 } else {
+                    frames.request_now();
                     lost = true;
                 }
             }
             Some(outcome) = attempts.join_next() => {
+                frames.request_now();
                 let outcome = outcome.unwrap_or_else(|e| Err(io::Error::other(e).into()));
                 match outcome {
                     Ok((conn, welcome)) => {
@@ -353,7 +367,13 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
                     },
                 }
             }
-            _ = tick.tick() => app.tick(),
+            _ = tick.tick() => {
+                frames.request_now();
+                app.tick();
+            }
+            // Only wakes the loop: the waiting draw is due on the next pass.
+            // The expression is evaluated even when the branch is disabled.
+            _ = tokio::time::sleep_until(deadline.unwrap_or(now).into()), if deadline.is_some() => {}
         }
 
         actions.extend(app.take_actions());
@@ -395,6 +415,7 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
             server_task.abort();
             writer = None;
             app.go_offline("connection lost".to_owned());
+            frames.request_now();
             attempt = 0;
             retry(&mut attempts, reconnect, attempt);
         }

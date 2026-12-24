@@ -593,6 +593,7 @@ pub enum ClientMsg {
     Spawn(SpawnRequest),
     Input {
         pane: PaneId,
+        #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
     /// Resize panes (last client to resize wins, per pane). `default` is the
@@ -771,6 +772,7 @@ pub enum ClientMsg {
     /// releases): it reaches the program but leaves the pane's state alone.
     Pointer {
         pane: PaneId,
+        #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
     /// The user looked at the pane. One that only finished its turn stops
@@ -889,12 +891,14 @@ pub enum ServerMsg {
         pane: PaneId,
         seq: u64,
         size: Size,
+        #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
     /// Raw PTY output, in order.
     Output {
         pane: PaneId,
         seq: u64,
+        #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
     PaneAdded(PaneInfo),
@@ -1087,5 +1091,54 @@ mod tests {
         assert_eq!(usage(61_000, None, Some(85)).percent(), Some(85));
         assert_eq!(usage(61_000, None, None).percent(), None);
         assert_eq!(usage(61_000, Some(0), None).percent(), None);
+    }
+
+    /// The wire bytes of the messages that carry terminal data.
+    #[test]
+    fn terminal_data_encoding_is_stable() {
+        // Each payload with its length prefix, a varint.
+        let long = [&[0xc8, 0x01][..], &[0xab; 200]].concat();
+        let cases = [
+            (Vec::new(), vec![0x00]),
+            (
+                vec![0x00, 0x7f, 0x80, 0xff],
+                vec![4, 0x00, 0x7f, 0x80, 0xff],
+            ),
+            (vec![0xab; 200], long),
+        ];
+        let pane = PaneId(1);
+        let size = Size { rows: 24, cols: 80 };
+        for (data, tail) in cases {
+            let input = ClientMsg::Input {
+                pane,
+                data: data.clone(),
+            };
+            let pointer = ClientMsg::Pointer {
+                pane,
+                data: data.clone(),
+            };
+            let snapshot = ServerMsg::Snapshot {
+                pane,
+                seq: 300,
+                size,
+                data: data.clone(),
+            };
+            let output = ServerMsg::Output {
+                pane,
+                seq: 300,
+                data,
+            };
+            let expect = |head: &[u8]| [head, &tail].concat();
+            assert_eq!(postcard::to_stdvec(&input).unwrap(), expect(&[2, 1]));
+            assert_eq!(postcard::to_stdvec(&pointer).unwrap(), expect(&[35, 1]));
+            assert_eq!(
+                postcard::to_stdvec(&snapshot).unwrap(),
+                expect(&[5, 1, 0xac, 0x02, 24, 80])
+            );
+            assert_eq!(
+                postcard::to_stdvec(&output).unwrap(),
+                expect(&[6, 1, 0xac, 0x02])
+            );
+        }
     }
 }

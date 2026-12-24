@@ -67,7 +67,8 @@ drawn.
 parser, bumps the pane's `seq`, and broadcasts `EngineEvent::Output`, all under the
 pane lock. Each attached connection forwards events in order and skips output whose
 `seq` is already covered by the last snapshot it sent. The client applies output to
-its own mirror and redraws.
+its own mirror and redraws, at most 60 times a second for server messages; input, the
+100 ms tick and connection changes redraw at once (`frame_gate.rs`).
 
 **Attach and resync.** A connection subscribes to engine events *before* reading
 pane state, then sends `Welcome` and one `Snapshot` per pane (scrollback history,
@@ -192,7 +193,7 @@ running until the state matches or the pane goes away
   of its own, as do `ListIssues`, a `Spawn` from an issue, `RepoInfo`, `GithubInfo` and `CatchUp`.
   Shutdown doesn't wait for these threads.
 - Client: one input thread (crossterm `read`), one server-reader task, and the main
-  `select!` loop.
+  `select!` loop, which also wakes to make a redraw that the frame cap held back.
 
 ## Known limits / next steps
 
