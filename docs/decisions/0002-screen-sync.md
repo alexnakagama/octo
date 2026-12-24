@@ -1,6 +1,6 @@
 # ADR 0002: Screen synchronization and terminal emulation
 
-Status: Proposed
+Status: Accepted
 Date: 2026-12-11
 
 ## Context

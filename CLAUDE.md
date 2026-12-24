@@ -44,7 +44,12 @@ touch the user's `default` session. Stop it afterwards with `octo --session <nam
 
 ## Workflow
 
-- Plan before large changes; record hard-to-reverse choices as ADRs in `docs/decisions/`.
+- Plan before large changes, in `docs/plans/<feature>/` (`PLAN.md` and `TASKS.md`). When
+  done, move `PLAN.md` to `docs/plans/archive/<feature>.md` and delete `TASKS.md`.
+  Archived plans are history, not current behavior.
+- Write an ADR in `docs/decisions/` only for choices that are hard to reverse, not for
+  small UI changes, and add it to the [index](docs/decisions/README.md).
+- Update the docs a change makes wrong, including "Known limits" in the architecture doc.
 - Write or update tests with each change (see [conventions](docs/conventions.md)).
 - Run Verify before declaring work done.
 - Keep diffs small and focused. Don't commit unless asked.
@@ -52,4 +57,6 @@ touch the user's `default` session. Stop it afterwards with `octo --session <nam
 ## Docs
 
 - [Architecture](docs/architecture.md) · [Conventions](docs/conventions.md) ·
-  [Agent hook setup](docs/agents.md) · [Decisions](docs/decisions/)
+  [Decisions, by area](docs/decisions/README.md)
+- [User guide](docs/agents.md): agent hooks, `config.toml`, notifications, scripting,
+  copying, reviewing changes. It is long: read only the section you need.

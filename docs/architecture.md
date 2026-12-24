@@ -1,58 +1,11 @@
 # Architecture
 
-Decisions behind this design: [ADR 0001](decisions/0001-process-architecture.md)
-(client/server), [0002](decisions/0002-screen-sync.md) (screen sync),
-[0003](decisions/0003-agent-state.md) (agent state),
-[0004](decisions/0004-workspace-and-protocol.md) (crates and protocol),
-[0005](decisions/0005-worktree-per-agent.md) (worktree per agent),
-[0006](decisions/0006-review-and-merge.md) (review and merge),
-[0007](decisions/0007-daemon-notifications.md) (notifications while detached),
-[0008](decisions/0008-session-restore.md) (session restore),
-[0009](decisions/0009-config-file.md) (config file),
-[0010](decisions/0010-initial-prompt.md) (initial prompt and `send`),
-[0011](decisions/0011-tiled-layouts.md) (per-pane sizing),
-[0012](decisions/0012-scripting.md) (scripting: `wait`, `capture`),
-[0013](decisions/0013-attention-queue.md) (attention queue),
-[0015](decisions/0015-workspaces.md) (workspaces),
-[0016](decisions/0016-activity-detail.md) (activity detail),
-[0018](decisions/0018-manual-splits.md) (manual splits),
-[0019](decisions/0019-themes.md) (themes),
-[0020](decisions/0020-theme-picker.md) (theme picker),
-[0023](decisions/0023-welcome-and-dialogs.md) (welcome screen and dialogs),
-[0024](decisions/0024-review-comments.md) (review comments),
-[0025](decisions/0025-update-from-base.md) (update from base),
-[0026](decisions/0026-overview-cards.md) (overview cards),
-[0027](decisions/0027-open-pr.md) (pull requests),
-[0028](decisions/0028-pr-tracking.md) (pull request tracking),
-[0029](decisions/0029-overview-reply.md) (reply from the overview),
-[0031](decisions/0031-command-palette.md) (command palette),
-[0032](decisions/0032-grouped-sidebar.md) (grouped sidebar),
-[0033](decisions/0033-slim-sidebar.md) (slim sidebar),
-[0034](decisions/0034-new-agent-dialog.md) (new agent dialog),
-[0035](decisions/0035-status-line-and-logo.md) (status line and living logo),
-[0036](decisions/0036-scrollback-search.md) (scrollback search),
-[0037](decisions/0037-diff-file-panel.md) (diff file panel and viewed marks),
-[0038](decisions/0038-workspace-folder.md) (workspace folder),
-[0039](decisions/0039-overlap-warnings.md) (overlap warnings),
-[0040](decisions/0040-diff-design.md) (diff view design and `octo` theme),
-[0042](decisions/0042-todo-progress.md) (todo progress),
-[0043](decisions/0043-profile-icons.md) (profile icons),
-[0047](decisions/0047-codex-support.md) (Codex hook and resume),
-[0048](decisions/0048-codex-approvals.md) (Codex approval prompts and hooks),
-[0051](decisions/0051-phone-view.md) (phone view),
-[0052](decisions/0052-phone-reply.md) (phone reply),
-[0063](decisions/0063-phone-agent-view.md) (phone agent view and quick replies),
-[0064](decisions/0064-menus-without-numbers.md) (menus without numbers),
-[0065](decisions/0065-phone-checkbox-menus.md) (menus of checkboxes on the phone),
-[0066](decisions/0066-phone-close-agent.md) (close an agent from the phone),
-[0080](decisions/0080-phone-agent-controls.md) (phone agent controls),
-[0081](decisions/0081-phone-context-gauge.md) (phone context gauge and `/compact` chip),
-[0082](decisions/0082-welcome-launchpad.md) (welcome launchpad),
-[0083](decisions/0083-catch-me-up.md) (catch me up),
-[0084](decisions/0084-sidebar-mascot.md) (sidebar mascot),
-[0085](decisions/0085-sidebar-summary.md) (sidebar summary line, replaces the mascot),
-[0089](decisions/0089-remote-sessions.md) (remote sessions),
-[0091](decisions/0091-board-view.md) (board view).
+The decisions behind this design are listed by area in
+[decisions/README.md](decisions/README.md). Start with
+[0001](decisions/0001-process-architecture.md) (client/server),
+[0002](decisions/0002-screen-sync.md) (screen sync),
+[0003](decisions/0003-agent-state.md) (agent state) and
+[0004](decisions/0004-workspace-and-protocol.md) (crates and protocol).
 
 ## Processes
 
@@ -179,8 +132,8 @@ connection; the TUI words it and adds what the agent needs now
 ([ADR 0083](decisions/0083-catch-me-up.md)).
 
 **Save and restore.** Before accepting connections, the daemon starts every saved
-pane again, reattaching its worktree and, for Claude, resuming the conversation
-whose id `octo hook` reported. Octo worktrees that no saved pane owns get a shell
+pane again, reattaching its worktree and, for Claude and Codex, resuming the
+conversation whose id `octo hook` reported. Octo worktrees that no saved pane owns get a shell
 pane. From then on it rewrites the file whenever the saved fields change, and a last
 time on shutdown, before closing the panes
 ([ADR 0008](decisions/0008-session-restore.md)).
@@ -259,8 +212,9 @@ running until the state matches or the pane goes away
   ([ADR 0087](decisions/0087-workspace-drag-sort.md)), and drag to copy a pane's text,
   done in the client from a frozen copy of its screen
   ([ADR 0022](decisions/0022-copy-selection.md)).
-- A restored pane starts with an empty screen, and only Claude resumes its
-  conversation ([ADR 0008](decisions/0008-session-restore.md)).
+- A restored pane starts with an empty screen, and only Claude and Codex resume their
+  conversation ([ADR 0008](decisions/0008-session-restore.md),
+  [ADR 0047](decisions/0047-codex-support.md)).
 - Diff, merge, update and discard run git synchronously, stalling the client that asked.
 - Merging is squash-only, into the branch the worktree started from
   ([ADR 0006](decisions/0006-review-and-merge.md)).
@@ -273,9 +227,10 @@ running until the state matches or the pane goes away
   ([ADR 0028](decisions/0028-pr-tracking.md)).
 - "Catch me up" needs a hook to have named the transcript since the pane started, and
   reads only its last 16 MiB ([ADR 0083](decisions/0083-catch-me-up.md)).
-- The diff view is a snapshot; `R` fetches it again. It has no syntax highlighting,
-  side-by-side view or wrapping: long lines are cut
-  ([ADR 0040](decisions/0040-diff-design.md)).
+- The diff view is a snapshot; `R` fetches it again. Long lines are
+  cut, never wrapped ([ADR 0072](decisions/0072-side-by-side-diff.md)). Only syntect's
+  default grammars are highlighted, and not under the `default` theme
+  ([ADR 0071](decisions/0071-diff-syntax-highlighting.md)).
 - Unsent review comments and viewed marks are lost on detach
   ([ADR 0024](decisions/0024-review-comments.md),
   [ADR 0037](decisions/0037-diff-file-panel.md)).

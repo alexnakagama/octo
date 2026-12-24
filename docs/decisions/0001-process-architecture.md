@@ -1,6 +1,6 @@
 # ADR 0001: Process architecture: client/server from day one
 
-Status: Proposed
+Status: Accepted
 Date: 2026-12-11 (revised the same day: the first draft recommended a single process
 with a daemon later; it was never accepted. The new constraints "scalable and
 maintainable" changed the outcome.)

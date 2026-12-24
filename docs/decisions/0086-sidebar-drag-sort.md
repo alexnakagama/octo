@@ -4,7 +4,7 @@ Status: Accepted
 Date: 2026-12-22
 
 Amends [ADR 0014](0014-mouse-support.md) (a new drag),
-[ADR 0017](0017-grouped-sidebar.md) and [ADR 0033](0033-compact-sidebar.md)
+[ADR 0017](0017-agent-rename-and-sidebar-order.md) and [ADR 0033](0033-slim-sidebar.md)
 (the order of the flat list).
 
 ## Context

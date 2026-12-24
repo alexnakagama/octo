@@ -3,7 +3,7 @@
 Status: Accepted
 Date: 2026-12-18
 
-Builds on [ADR 0027](0027-open-pull-request.md) (opening a pull request),
+Builds on [ADR 0027](0027-open-pr.md) (opening a pull request),
 [ADR 0028](0028-pr-tracking.md) (pull request tracking) and
 [ADR 0034](0034-new-agent-dialog.md) (the new agent form).
 

@@ -1,6 +1,6 @@
 # ADR 0003: Agent state detection
 
-Status: Proposed
+Status: Accepted
 Date: 2026-12-11
 
 ## Context

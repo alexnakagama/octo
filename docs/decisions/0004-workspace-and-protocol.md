@@ -1,6 +1,6 @@
 # ADR 0004: Workspace layout and wire protocol
 
-Status: Proposed
+Status: Accepted
 Date: 2026-12-11
 
 ## Context
