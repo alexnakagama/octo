@@ -96,7 +96,7 @@ impl App {
                 self.input.pop();
             }
             (ReplyKind::Text | ReplyKind::Queue, KeyCode::Char(c)) if plain => self.input.push(c),
-            (ReplyKind::Keys, KeyCode::Char(c @ ('1' | '2' | '3'))) if plain => {
+            (ReplyKind::Keys, KeyCode::Char(c @ ('1'..='3'))) if plain => {
                 return self.send_reply_key(c as u8);
             }
             // Deny: Esc itself only cancels the reply.
