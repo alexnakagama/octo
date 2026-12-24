@@ -55,6 +55,11 @@ The decisions behind this design are listed by area in
 | `octo-tui`      | `App` state (pure), layout/drawing, diff view, key encoding, mirrors | `src/app.rs`, `src/view.rs`, `src/diff.rs`, `src/lib.rs` (`run`) |
 | `octo`          | CLI: attach, server, new, ls, send, wait, capture, diff, hook, statusline, kill-server, proxy | `src/main.rs`, `src/hook.rs`, `src/statusline.rs`, `src/proxy.rs` |
 
+In `octo-core`, `engine.rs` holds the engine's types and what its parts share, and
+`engine/` has one `impl Engine` file per part: `workspaces.rs`, `spawn.rs`, `restore.rs`,
+`input.rs` (keys, menus, queued prompts), `reports.rs` (what hooks say), `review.rs`
+(worktree changes) and `github.rs`.
+
 In `octo-tui`, `app.rs` holds the `App` struct and `app/` has one `impl App` file per
 part of the UI (`mouse.rs`, `reviewing.rs`, …). `view.rs` holds `draw` and `view/` has
 one file per part of the screen (`sidebar.rs`, `overview.rs`, …). Shared drawing helpers
@@ -168,7 +173,9 @@ failing logs and review comments, which the client turns into a prompt, shows, a
 sends as `Input`. `CleanUpPr` removes a merged PR's pane, worktree and branch if
 nothing would be lost ([ADR 0028](decisions/0028-pr-tracking.md)).
 
-**Phone view.** `web.rs` answers `GET` requests from the engine's `panes()`,
+**Phone view.** `web.rs` turns the page on and off; in `web/`, `serve.rs` accepts
+connections, `request.rs` parses them, `routes.rs` answers them and `status.rs` builds the
+JSON. It answers `GET` requests from the engine's `panes()`,
 `workspaces()` and `capture()`. With `reply` on, `POST /api/panes/<id>/reply` types
 into a pane: text through `queue()`, a permission answer through `answer_prompt()`
 ([ADR 0052](decisions/0052-phone-reply.md)). The daemon's main loop owns the listener: a
