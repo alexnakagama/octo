@@ -5,16 +5,21 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 use octo_protocol::DiffStat;
 use octo_protocol::paths::WORKTREE_DIR;
 use tempfile::TempDir;
 
+use crate::command;
 use crate::manifest::SavedWorktree;
 
 const BRANCH_PREFIX: &str = "octo/";
 const EXCLUDE_ENTRY: &str = ".octo/";
+/// Generous, as a commit or checkout runs the user's hooks: it is there for a
+/// git that would never finish.
+const GIT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone)]
 pub(crate) struct Worktree {
@@ -627,33 +632,27 @@ pub(crate) fn git_command(dir: &Path) -> Command {
 }
 
 /// Runs a git command, feeding it `input`, and returns its stdout.
-fn output(mut command: Command, input: &[u8]) -> Result<Vec<u8>, WorktreeError> {
-    let stdin = if input.is_empty() {
-        Stdio::null()
-    } else {
-        Stdio::piped()
+fn output(command: Command, input: &[u8]) -> Result<Vec<u8>, WorktreeError> {
+    let Some(done) = command::run(command, input, GIT_TIMEOUT)? else {
+        return Err(timed_out("git", GIT_TIMEOUT));
     };
-    let mut child = command
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    // Git reads all of its input before it says much, so this can't deadlock.
-    // A failed write means git gave up, and its own error says why.
-    let written = child.stdin.take().map(|mut pipe| pipe.write_all(input));
-    let output = child.wait_with_output()?;
-    if output.status.success() {
-        written.transpose()?;
-        Ok(output.stdout)
-    } else {
-        // Some failures, merge conflicts among them, are reported on stdout.
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let message = match stderr.trim() {
-            "" => String::from_utf8_lossy(&output.stdout).trim().to_string(),
-            s => s.to_string(),
-        };
-        Err(WorktreeError::Git(message))
+    if done.status.success() {
+        return Ok(done.stdout);
     }
+    // Some failures, merge conflicts among them, are reported on stdout.
+    let stderr = String::from_utf8_lossy(&done.stderr);
+    let message = match stderr.trim() {
+        "" => String::from_utf8_lossy(&done.stdout).trim().to_string(),
+        s => s.to_string(),
+    };
+    Err(WorktreeError::Git(message))
+}
+
+pub(crate) fn timed_out(program: &str, timeout: Duration) -> WorktreeError {
+    WorktreeError::Refused(format!(
+        "`{program}` timed out after {}s",
+        timeout.as_secs()
+    ))
 }
 
 /// Reduces a pane name to something valid as both a directory and a branch.

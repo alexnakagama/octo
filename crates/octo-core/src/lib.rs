@@ -6,6 +6,7 @@
 pub mod agent;
 mod catch_up;
 pub mod claude_settings;
+mod command;
 mod engine;
 mod folder;
 mod issue;

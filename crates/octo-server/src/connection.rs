@@ -97,6 +97,7 @@ pub(crate) async fn serve(
                             Err(e) => no_thread(&e),
                         }
                     }
+                    msg if runs_git(&msg) => on_blocking_thread(&engine, msg, &shutdown).await,
                     msg => handle(&engine, msg, &shutdown),
                 };
                 write_msg(&mut wr, &reply).await?;
@@ -181,7 +182,8 @@ fn read_usage(engine: &Engine, pane: PaneId, transcript: Option<String>) {
     }
 }
 
-/// Applies a client request. `ServerMsg::Ok` means "nothing to report".
+/// Applies a client request. Blocks for those that [`runs_git`] names.
+/// `ServerMsg::Ok` means "nothing to report".
 fn handle(engine: &Engine, msg: ClientMsg, shutdown: &Notify) -> ServerMsg {
     let result = match msg {
         ClientMsg::Hello { .. } => Err("already greeted".to_owned()),
@@ -384,6 +386,52 @@ fn waits_on_network(msg: &ClientMsg) -> bool {
     }
 }
 
+/// True for the requests that run git on this machine, which can be slow in a
+/// large repository or with hooks. Spawns without a worktree don't, but clients
+/// match the answers to their spawns by order, so all of them count.
+fn runs_git(msg: &ClientMsg) -> bool {
+    matches!(
+        msg,
+        ClientMsg::Spawn(_)
+            | ClientMsg::Restart { .. }
+            | ClientMsg::Close { .. }
+            | ClientMsg::CloseWorkspace { .. }
+            | ClientMsg::Diff { .. }
+            | ClientMsg::Merge { .. }
+            | ClientMsg::Update { .. }
+            | ClientMsg::Discard { .. }
+    )
+}
+
+/// [`handle`]s a request without stalling a tokio worker. Unlike with
+/// [`off_connection`], daemon shutdown waits for it, so that a merge isn't
+/// left half done.
+async fn on_blocking_thread(engine: &Engine, msg: ClientMsg, shutdown: &Arc<Notify>) -> ServerMsg {
+    let (engine, shutdown) = (engine.clone(), Arc::clone(shutdown));
+    tokio::task::spawn_blocking(move || handle(&engine, msg, &shutdown))
+        .await
+        .unwrap_or_else(|e| ServerMsg::Error {
+            message: format!("the request failed: {e}"),
+        })
+}
+
+/// Answers `jobs` through `late`, one at a time and in order. Finishes those
+/// already asked for when the client detaches.
+async fn run_git_jobs(
+    engine: Engine,
+    shutdown: Arc<Notify>,
+    mut jobs: mpsc::UnboundedReceiver<ClientMsg>,
+    late: mpsc::Sender<ServerMsg>,
+) {
+    while let Some(msg) = jobs.recv().await {
+        let reply = on_blocking_thread(&engine, msg, &shutdown).await;
+        if reply != ServerMsg::Ok {
+            // Fails only if the connection is gone.
+            let _ = late.send(reply).await;
+        }
+    }
+}
+
 /// Answers a request on a thread of its own: it waits on the network, on git
 /// or on a large file, which must stall neither the client nor a tokio worker. Unlike `spawn_blocking`,
 /// the thread does not hold up daemon shutdown.
@@ -500,6 +548,14 @@ impl Attached {
         self.send_web().await?;
         // Replies that arrive after later requests have been answered.
         let (late, mut replies) = mpsc::channel(8);
+        // Unbounded, as waiting for a place would stall the client's input.
+        let (git_jobs, queued) = mpsc::unbounded_channel();
+        tokio::spawn(run_git_jobs(
+            self.engine.clone(),
+            Arc::clone(&self.shutdown),
+            queued,
+            late.clone(),
+        ));
 
         loop {
             tokio::select! {
@@ -525,6 +581,11 @@ impl Attached {
                                 let _ = late.blocking_send(reply);
                             });
                             started.map_or_else(|e| no_thread(&e), |()| ServerMsg::Ok)
+                        }
+                        msg if runs_git(&msg) => {
+                            // Fails only if the runtime is shutting down.
+                            let _ = git_jobs.send(msg);
+                            ServerMsg::Ok
                         }
                         msg => handle(&self.engine, msg, &self.shutdown),
                     };

@@ -83,7 +83,6 @@ worktree, with a notice.
 - A merge that fails after step 1 leaves that commit on the agent's branch.
 - Discard closes the pane before deleting, so if git then fails, the worktree stays
   on disk with no pane attached to it.
-- `git` runs synchronously in the client's connection task for diff, merge and
-  discard, so a large repository stalls that client.
-- Revisit if: that stall is noticeable (move git off the request path), or users need
-  to keep the commits or pick the merge target.
+- `git` runs off the client's connection task, on a blocking thread, one request of a
+  client at a time. (At first it ran in the task, and stalled the client.)
+- Revisit if: users need to keep the commits or pick the merge target.

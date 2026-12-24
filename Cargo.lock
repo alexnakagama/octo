@@ -1164,6 +1164,7 @@ dependencies = [
 name = "octo-core"
 version = "0.22.0"
 dependencies = [
+ "nix 0.32.0",
  "octo-protocol",
  "portable-pty",
  "serde",

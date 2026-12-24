@@ -70,6 +70,9 @@ pane lock. Each attached connection forwards events in order and skips output wh
 its own mirror and redraws, at most 60 times a second for server messages; input, the
 100 ms tick and connection changes redraw at once (`frame_gate.rs`).
 
+**Pane updates.** Every `PaneUpdated` carries the whole `PaneInfo` and is sent through
+`pane::publish` under the pane lock, so the last one a client gets is the current one.
+
 **Attach and resync.** A connection subscribes to engine events *before* reading
 pane state, then sends `Welcome` and one `Snapshot` per pane (scrollback history,
 then the visible screen). If it falls behind the
@@ -192,6 +195,9 @@ running until the state matches or the pane goes away
   it fresh if resuming fails. Each `OpenPr`, `PrFeedback` and `CleanUpPr` gets a thread
   of its own, as do `ListIssues`, a `Spawn` from an issue, `RepoInfo`, `GithubInfo` and `CatchUp`.
   Shutdown doesn't wait for these threads.
+- Requests that run local git (`runs_git` in `connection.rs`, and the phone view's diff and
+  close) run on tokio's blocking threads, which shutdown does wait for, so a merge isn't
+  cut short. Each attached connection has a task that runs its own in order.
 - Client: one input thread (crossterm `read`), one server-reader task, and the main
   `select!` loop, which also wakes to make a redraw that the frame cap held back.
 
@@ -216,7 +222,9 @@ running until the state matches or the pane goes away
 - A restored pane starts with an empty screen, and only Claude and Codex resume their
   conversation ([ADR 0008](decisions/0008-session-restore.md),
   [ADR 0047](decisions/0047-codex-support.md)).
-- Diff, merge, update and discard run git synchronously, stalling the client that asked.
+- A client's requests that run git (spawn, restart, close, diff, merge, update, discard)
+  are answered one at a time, so a slow one delays the next. A local git command is
+  stopped after 5 minutes, hooks included.
 - Merging is squash-only, into the branch the worktree started from
   ([ADR 0006](decisions/0006-review-and-merge.md)).
 - Updating is manual, uses the local base branch (no fetch) and has no abort key

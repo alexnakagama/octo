@@ -474,6 +474,13 @@ async fn serve(
                 );
                 match answered {
                     Answer::Full(response) => response,
+                    Answer::Git(job) => {
+                        let engine = engine.clone();
+                        // Goes on if the phone gives up or time runs out.
+                        tokio::task::spawn_blocking(move || job.run(&engine))
+                            .await
+                            .unwrap_or_else(|_| refusal(500))
+                    }
                     Answer::Events { cookie, gates } => match streams.try_acquire_owned() {
                         Ok(slot) => return Ok(Some((slot, cookie, gates))),
                         Err(_) => refusal(503),
@@ -1193,8 +1200,26 @@ Scan the QR code in octo again.";
 enum Answer {
     /// A whole response, after which the connection is closed.
     Full(Vec<u8>),
+    /// The response comes from running git, which must not stall a tokio worker.
+    Git(GitJob),
     /// A stream of status events for the device holding `cookie`.
     Events { cookie: String, gates: Gates },
+}
+
+/// An allowed request that runs git.
+enum GitJob {
+    Diff(PaneId),
+    Close(PaneId),
+}
+
+impl GitJob {
+    /// Blocks until git is done.
+    fn run(self, engine: &Engine) -> Vec<u8> {
+        match self {
+            GitJob::Diff(pane) => diff_json(engine, pane),
+            GitJob::Close(pane) => close_pane(engine, pane),
+        }
+    }
 }
 
 /// The answer to the request starting with `head`. Everything but the page
@@ -1260,13 +1285,13 @@ fn answer(
             Some(body) => response(200, "application/json", "", body.to_string().as_bytes()),
             None => refusal(404),
         },
-        Route::Diff(pane) => diff_json(engine, pane),
+        Route::Diff(pane) => return Answer::Git(GitJob::Diff(pane)),
         Route::Reply(_) if !gates.reply => refusal(404),
         Route::Reply(_) if !device_reply || !req.reply_header => refusal(403),
         Route::Reply(pane) => reply_to(engine, pane, body),
         Route::Close(_) if !gates.reply => refusal(404),
         Route::Close(_) if !device_reply || !req.reply_header => refusal(403),
-        Route::Close(pane) => close_pane(engine, pane),
+        Route::Close(pane) => return Answer::Git(GitJob::Close(pane)),
         Route::Spawn if gates.spawn.is_err() => refusal(404),
         Route::Spawn if !device_reply || !req.reply_header => refusal(403),
         Route::Spawn => spawn_agent(engine, body),
@@ -2063,8 +2088,10 @@ mod tests {
                 &[],
                 now_ms(),
             );
-            let Answer::Full(out) = answered else {
-                panic!("expected a whole response");
+            let out = match answered {
+                Answer::Full(out) => out,
+                Answer::Git(job) => job.run(&self.engine),
+                Answer::Events { .. } => panic!("expected a whole response"),
             };
             String::from_utf8(out).unwrap()
         }

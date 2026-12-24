@@ -102,6 +102,13 @@ pub(crate) fn progress(items: &[TodoItem]) -> Option<TodoProgress> {
     })
 }
 
+/// Announces the pane's current `info`. Call it while still holding the lock
+/// that `st` was changed under: sent after unlocking, an older `info` could
+/// arrive last and leave clients with a stale one.
+pub(crate) fn publish(events: &broadcast::Sender<EngineEvent>, st: &PaneState) {
+    let _ = events.send(EngineEvent::PaneUpdated(st.info.clone()));
+}
+
 impl PaneState {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
@@ -348,13 +355,11 @@ fn read_loop(
             st.info.title = Some(title);
             changed = Some(st.info.clone());
         }
+        if changed.is_some() && !pane.closed.load(Ordering::SeqCst) {
+            publish(&events, &st);
+        }
         drop(st);
 
-        if let Some(info) = changed
-            && !pane.closed.load(Ordering::SeqCst)
-        {
-            let _ = events.send(EngineEvent::PaneUpdated(info));
-        }
         if !signals.responses.is_empty() {
             pane.send_input(signals.responses);
         }
@@ -382,11 +387,8 @@ fn read_loop(
         st.info.subagents.clear();
         changed = Some(st.info.clone());
     }
-    drop(st);
-    if let Some(info) = changed
-        && !pane.closed.load(Ordering::SeqCst)
-    {
-        let _ = events.send(EngineEvent::PaneUpdated(info));
+    if changed.is_some() && !pane.closed.load(Ordering::SeqCst) {
+        publish(&events, &st);
     }
 }
 

@@ -2,17 +2,17 @@
 //! `git` and the `gh` CLI. [`prepare`] is the local step; [`publish`] and
 //! [`push_again`] use the network and can take minutes.
 
-use std::fs::File;
-use std::io::{self, Read, Seek, Write};
+use std::io;
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use octo_protocol::{
     CheckFailure, PrChecks, PrFeedback, PrState, PrStatus, PullRequest, ReviewNote,
 };
 use serde::Deserialize;
 
+use crate::command;
 use crate::worktree::{self, Worktree, WorktreeError, git};
 
 const PUSH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -22,8 +22,6 @@ const MAX_FAILURES: usize = 5;
 const MAX_LOG_LINES: usize = 150;
 const MAX_LOG_BYTES: usize = 12 * 1024;
 const MAX_THREADS: usize = 50;
-/// How often a running command is checked on.
-const POLL: Duration = Duration::from_millis(10);
 /// Most names tried for the branch on the remote.
 const MAX_BRANCH_NAMES: u32 = 100;
 /// `gh pr view --json` leaves out the commit a review was made on.
@@ -662,64 +660,38 @@ fn unexpected(output: &str) -> WorktreeError {
     WorktreeError::Refused(format!("unexpected output from gh: {output}"))
 }
 
-/// Runs a command that must not wait for anyone, killing it after `timeout`,
-/// and returns its trimmed stdout. Input and output go through temporary files:
-/// a killed command can leave children holding its pipes open.
+/// Runs a command that must not wait for anyone, stopping it after `timeout`,
+/// and returns its trimmed stdout.
 fn run(mut command: Command, input: &str, timeout: Duration) -> Result<String, WorktreeError> {
-    let mut stdin = tempfile::tempfile()?;
-    stdin.write_all(input.as_bytes())?;
-    stdin.rewind()?;
-    let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::from(stdin))
-        .stdout(Stdio::from(stdout.try_clone()?))
-        .stderr(Stdio::from(stderr.try_clone()?));
+        .env("NO_COLOR", "1");
     let program = Path::new(command.get_program())
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let mut child = command.spawn().map_err(|e| {
-        // A missing working directory reads the same as a missing program.
-        let directory_exists = command.get_current_dir().is_none_or(Path::is_dir);
+    // A missing working directory reads the same as a missing program.
+    let directory_exists = command.get_current_dir().is_none_or(Path::is_dir);
+    let finished = command::run(command, input.as_bytes(), timeout).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound && directory_exists {
             WorktreeError::Refused(format!("`{program}` is not installed"))
         } else {
             WorktreeError::Io(e)
         }
     })?;
-    let deadline = Instant::now() + timeout;
-    let status: ExitStatus = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(WorktreeError::Refused(format!(
-                "`{program}` timed out after {}s",
-                timeout.as_secs()
-            )));
-        }
-        std::thread::sleep(POLL);
+    let Some(done) = finished else {
+        return Err(worktree::timed_out(&program, timeout));
     };
-    let read = |file: &mut File| -> io::Result<String> {
-        let mut bytes = Vec::new();
-        file.rewind()?;
-        file.read_to_end(&mut bytes)?;
-        Ok(String::from_utf8_lossy(&bytes).trim().to_string())
-    };
-    if status.success() {
-        return Ok(read(&mut stdout)?);
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+    if done.status.success() {
+        return Ok(text(&done.stdout));
     }
-    let message = match read(&mut stderr)? {
-        s if s.is_empty() => match read(&mut stdout)? {
-            s if s.is_empty() => format!("`{program}` failed: {status}"),
+    let message = match text(&done.stderr) {
+        s if s.is_empty() => match text(&done.stdout) {
+            s if s.is_empty() => format!("`{program}` failed: {}", done.status),
             s => s,
         },
         s => s,
@@ -730,6 +702,7 @@ fn run(mut command: Command, input: &str, timeout: Duration) -> Result<String, W
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::PathBuf;
+    use std::time::Instant;
 
     use tempfile::TempDir;
 

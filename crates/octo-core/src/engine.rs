@@ -21,7 +21,7 @@ use crate::issue;
 use crate::launch;
 use crate::manifest::{SavedPane, SavedWorkspace, SavedWorktree};
 use crate::overlap::{self, Work};
-use crate::pane::{Pane, PaneParts, PaneState, progress};
+use crate::pane::{self, Pane, PaneParts, PaneState, progress};
 use crate::pr;
 use crate::profile::{self, AgentHooks, AgentProfile, PromptMode};
 use crate::prompt::{self, Menu};
@@ -260,6 +260,9 @@ struct Inner {
     next_id: AtomicU32,
     size: Mutex<Size>,
     events: broadcast::Sender<EngineEvent>,
+    /// Held while a worktree is created, so that two don't pick the same name.
+    /// Not held together with any other lock.
+    creating: Mutex<()>,
     /// Held while merging or updating: two merges into one checkout would undo
     /// each other.
     merging: Mutex<()>,
@@ -289,6 +292,7 @@ impl Engine {
                 next_id: AtomicU32::new(1),
                 size: Mutex::new(Size::DEFAULT),
                 events,
+                creating: Mutex::new(()),
                 merging: Mutex::new(()),
                 publishing: Mutex::new(BTreeSet::new()),
                 usage: Mutex::new(HashMap::new()),
@@ -365,9 +369,7 @@ impl Engine {
             return Ok(());
         }
         st.info.name = name.to_string();
-        let info = st.info.clone();
-        drop(st);
-        let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
+        self.publish(&st);
         Ok(())
     }
 
@@ -379,9 +381,7 @@ impl Engine {
             return Ok(());
         }
         st.info.pinned = pinned;
-        let info = st.info.clone();
-        drop(st);
-        let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
+        self.publish(&st);
         Ok(())
     }
 
@@ -423,10 +423,7 @@ impl Engine {
             let mut st = lock(&found.state);
             if st.info.order != order {
                 st.info.order = order;
-                let _ = self
-                    .inner
-                    .events
-                    .send(EngineEvent::PaneUpdated(st.info.clone()));
+                self.publish(&st);
             }
         }
         Ok(())
@@ -636,9 +633,7 @@ impl Engine {
         } = resolve_command(&req, &config.profiles, config.agent_hooks.as_deref())?;
         let name = req.name.clone().unwrap_or_else(|| req.profile.clone());
 
-        // Held until the pane is registered, so the workspace can't vanish.
-        let workspaces = lock(&self.inner.workspaces);
-        let (workspace, cwd) = Self::resolve_workspace(&workspaces, &req)?;
+        let (workspace, cwd) = Self::resolve_workspace(&lock(&self.inner.workspaces), &req)?;
         // The PTY library would silently start in the home directory instead.
         if let Some(cwd) = &cwd
             && !Path::new(cwd).is_dir()
@@ -656,6 +651,8 @@ impl Engine {
                 Some(cwd) => PathBuf::from(cwd),
                 None => std::env::current_dir()?,
             };
+            // Git can take long, so the workspaces aren't locked meanwhile.
+            let _creating = lock(&self.inner.creating);
             let wt =
                 worktree::create(&cwd, &name).map_err(|e| CoreError::Worktree(e.to_string()))?;
             Some(wt)
@@ -664,7 +661,6 @@ impl Engine {
         };
 
         let result = self.start_pane(&req, command, env, name, worktree.clone(), None, None);
-        drop(workspaces);
         if result.is_ok()
             && let Some(cwd) = &req.cwd
         {
@@ -746,6 +742,11 @@ impl Engine {
         }
         match self.restore_into(&saved, workspace, Some(reuse)) {
             Ok(_) => Ok(()),
+            // Its workspace was closed meanwhile, which would have closed it too.
+            Err(e @ CoreError::NoSuchWorkspace(_)) => {
+                let _ = self.inner.events.send(EngineEvent::PaneRemoved(pane));
+                Err(e)
+            }
             Err(e) => {
                 old.closed.store(false, Ordering::SeqCst);
                 lock(&self.inner.panes).entry(pane).or_insert(old);
@@ -807,8 +808,7 @@ impl Engine {
             cwd: saved.cwd.clone(),
             ..SpawnRequest::profile(&saved.profile)
         };
-        let workspaces = lock(&self.inner.workspaces);
-        let (workspace, cwd) = Self::resolve_workspace(&workspaces, &req)?;
+        let (workspace, cwd) = Self::resolve_workspace(&lock(&self.inner.workspaces), &req)?;
         let req = SpawnRequest {
             cwd,
             workspace: Some(workspace),
@@ -822,6 +822,7 @@ impl Engine {
         let resumed = !resume.is_empty();
         command.extend(resume);
 
+        // Runs git, so the workspaces aren't locked.
         let worktree = saved
             .worktree
             .as_ref()
@@ -831,7 +832,6 @@ impl Engine {
         // A failure leaves the worktree alone: it may hold work.
         let name = saved.name.clone();
         let id = self.start_pane(&req, command, env, name, worktree, Some(saved), reuse)?;
-        drop(workspaces);
         if resumed {
             self.watch_resume(id)?;
         }
@@ -898,7 +898,8 @@ impl Engine {
 
     /// Starts `command` on a new PTY, inside `worktree` if there is one.
     /// `restoring` is the saved pane this one brings back, if any. The pane
-    /// gets a new id unless `reuse` gives it one.
+    /// gets a new id unless `reuse` gives it one. `req` has to name a workspace.
+    /// Must not be called with the workspaces locked.
     #[allow(clippy::too_many_arguments)]
     fn start_pane(
         &self,
@@ -911,10 +912,15 @@ impl Engine {
         reuse: Option<Reuse>,
     ) -> Result<PaneId, CoreError> {
         let (program, args) = command.split_first().ok_or(CoreError::EmptyCommand)?;
-        // Callers resolve the workspace under its lock; see `resolve_workspace`.
         let workspace = req
             .workspace
             .ok_or(CoreError::NoSuchWorkspace(WorkspaceId(0)))?;
+        // Held until the pane is registered, so the workspace can't vanish. It
+        // may have since the caller resolved it.
+        let workspaces = lock(&self.inner.workspaces);
+        if !workspaces.contains_key(&workspace) {
+            return Err(CoreError::NoSuchWorkspace(workspace));
+        }
         let cwd = match &worktree {
             Some(wt) => Some(wt.path.to_string_lossy().into_owned()),
             None => req.cwd.clone(),
@@ -1056,6 +1062,7 @@ impl Engine {
         )?;
         panes.insert(id, pane);
         drop(panes);
+        drop(workspaces);
 
         tracing::info!(pane = %id, ?command, "spawned");
         Ok(id)
@@ -1243,9 +1250,8 @@ impl Engine {
         }
         st.tracker.on_input(now);
         let changed = st.refresh(now);
-        drop(st);
-        if let Some(info) = changed {
-            let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
+        if changed.is_some() {
+            self.publish(&st);
         }
     }
 
@@ -1427,10 +1433,7 @@ impl Engine {
         let outdated = st.info.pr_status.take().is_some();
         if outdated || st.info.pr != pr {
             st.info.pr = pr;
-            let _ = self
-                .inner
-                .events
-                .send(EngineEvent::PaneUpdated(st.info.clone()));
+            self.publish(&st);
         }
     }
 
@@ -1543,10 +1546,7 @@ impl Engine {
         let mut st = lock(&pane.state);
         if st.pr_generation == generation && st.info.pr_status != Some(status) {
             st.info.pr_status = Some(status);
-            let _ = self
-                .inner
-                .events
-                .send(EngineEvent::PaneUpdated(st.info.clone()));
+            self.publish(&st);
         }
     }
 
@@ -1595,10 +1595,7 @@ impl Engine {
             let mut st = lock(&pane.state);
             if st.info.overlaps != overlaps {
                 st.info.overlaps = overlaps;
-                let _ = self
-                    .inner
-                    .events
-                    .send(EngineEvent::PaneUpdated(st.info.clone()));
+                self.publish(&st);
             }
         }
     }
@@ -1639,10 +1636,7 @@ impl Engine {
             changed = true;
         }
         if changed {
-            let _ = self
-                .inner
-                .events
-                .send(EngineEvent::PaneUpdated(st.info.clone()));
+            self.publish(&st);
         }
     }
 
@@ -1697,12 +1691,12 @@ impl Engine {
         if deliver(&pane, &mut st, Instant::now()) {
             changed = Some(st.info.clone());
         }
+        if changed.is_some() {
+            self.publish(&st);
+        }
         drop(st);
         if new_session && let Some(reader) = lock(&self.inner.usage).get_mut(&pane.id) {
             reader.restart();
-        }
-        if let Some(info) = changed {
-            let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
         }
         Ok(())
     }
@@ -1732,9 +1726,7 @@ impl Engine {
             return Ok(());
         }
         st.info.usage = Some(usage);
-        let info = st.info.clone();
-        drop(st);
-        let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
+        self.publish(&st);
         Ok(())
     }
 
@@ -1783,9 +1775,7 @@ impl Engine {
             return Ok(());
         }
         st.info.usage = Some(usage);
-        let info = st.info.clone();
-        drop(st);
-        let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
+        self.publish(&st);
         Ok(())
     }
 
@@ -1806,9 +1796,7 @@ impl Engine {
         st.queue.push_back(text);
         st.info.queued = st.queue.iter().cloned().collect();
         deliver(&pane, &mut st, Instant::now());
-        let info = st.info.clone();
-        drop(st);
-        let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
+        self.publish(&st);
         Ok(())
     }
 
@@ -1824,9 +1812,7 @@ impl Engine {
         }
         st.queue.clear();
         st.info.queued.clear();
-        let info = st.info.clone();
-        drop(st);
-        let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
+        self.publish(&st);
         Ok(())
     }
 
@@ -1838,9 +1824,7 @@ impl Engine {
         if !apply_subagent(&mut st.info.subagents, op) {
             return Ok(());
         }
-        let info = st.info.clone();
-        drop(st);
-        let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
+        self.publish(&st);
         Ok(())
     }
 
@@ -1855,9 +1839,7 @@ impl Engine {
             return Ok(());
         }
         st.info.todos = todos;
-        let info = st.info.clone();
-        drop(st);
-        let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
+        self.publish(&st);
         Ok(())
     }
 
@@ -1874,10 +1856,7 @@ impl Engine {
         let path = touch::relative(path, &roots);
         let mut st = lock(&pane.state);
         touch::record(&mut st.info.touched, path, octo_protocol::now_ms());
-        let _ = self
-            .inner
-            .events
-            .send(EngineEvent::PaneUpdated(st.info.clone()));
+        self.publish(&st);
         Ok(())
     }
 
@@ -1894,9 +1873,8 @@ impl Engine {
             if deliver(&pane, &mut st, now) {
                 changed = Some(st.info.clone());
             }
-            drop(st);
-            if let Some(info) = changed {
-                let _ = self.inner.events.send(EngineEvent::PaneUpdated(info));
+            if changed.is_some() {
+                self.publish(&st);
             }
         }
         if !exited.is_empty() {
@@ -1941,10 +1919,7 @@ impl Engine {
             let mut st = lock(&pane.state);
             st.info.cwd = Some(cwd.to_string());
             let workspace = st.info.workspace;
-            let _ = self
-                .inner
-                .events
-                .send(EngineEvent::PaneUpdated(st.info.clone()));
+            self.publish(&st);
             drop(st);
             drop(panes);
             self.name_workspace(workspace, &dir, false);
@@ -1957,6 +1932,10 @@ impl Engine {
         for id in ids {
             let _ = self.remove(id);
         }
+    }
+
+    fn publish(&self, st: &PaneState) {
+        pane::publish(&self.inner.events, st);
     }
 
     fn pane(&self, id: PaneId) -> Result<Arc<Pane>, CoreError> {
@@ -2412,6 +2391,35 @@ mod tests {
         let resolved = resolve_command(&req, &profile::builtin(), None).unwrap();
         assert_eq!(resolved.command, ["claude"]);
         assert_eq!(resolved.typed, None);
+    }
+
+    #[test]
+    fn concurrent_changes_are_published_in_order() {
+        const THREADS: usize = 8;
+        const PROMPTS: usize = 50;
+        let engine = Engine::new(EngineConfig::default());
+        // It never accepts a paste, so the queue only grows.
+        let pane = engine.spawn(sh("sleep 30")).unwrap();
+        let mut events = engine.subscribe();
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    for _ in 0..PROMPTS {
+                        engine.queue(pane, "hi".to_owned()).unwrap();
+                    }
+                });
+            }
+        });
+        let mut last = 0;
+        while let Ok(event) = events.try_recv() {
+            if let EngineEvent::PaneUpdated(info) = event {
+                let queued = info.queued.len();
+                assert!(queued >= last, "{queued} prompts published after {last}");
+                last = queued;
+            }
+        }
+        assert_eq!(last, THREADS * PROMPTS);
+        engine.shutdown();
     }
 
     #[test]
@@ -4163,6 +4171,88 @@ mod tests {
 
         assert!(matches!(engine.spawn(req), Err(CoreError::Pty(_))));
 
+        assert!(!repo.path().join(".octo/worktrees/test").exists());
+        let branches = crate::worktree::tests::run(repo.path(), &["branch", "--list", "octo/*"])?;
+        assert_eq!(branches, "");
+        Ok(())
+    }
+
+    /// A repository whose checkouts take until the file `go` appears next to
+    /// `started`, which says that one has begun.
+    fn slow_repo() -> Result<(tempfile::TempDir, PathBuf, PathBuf), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = crate::worktree::tests::repo()?;
+        let git_dir = repo.path().join(".git");
+        let (started, go) = (git_dir.join("started"), git_dir.join("go"));
+        let hook = git_dir.join("hooks/post-checkout");
+        std::fs::create_dir_all(git_dir.join("hooks"))?;
+        let script = format!(
+            "#!/bin/sh\ntouch '{}'\nn=0\n\
+             while [ ! -e '{}' ] && [ $n -lt 1000 ]; do sleep 0.01; n=$((n + 1)); done\n",
+            started.display(),
+            go.display()
+        );
+        std::fs::write(&hook, script)?;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+        Ok((repo, started, go))
+    }
+
+    fn wait_for_file(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "no {}", path.display());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_slow_checkout_does_not_lock_the_workspaces() -> TestResult {
+        let (repo, started, go) = slow_repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        let spawning = {
+            let (engine, req) = (engine.clone(), in_worktree(repo.path(), "sleep 5"));
+            std::thread::spawn(move || engine.spawn(req))
+        };
+        wait_for_file(&started);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = engine.clone();
+        std::thread::spawn(move || {
+            other.create_workspace(None, None);
+            tx.send((other.workspaces().len(), other.spawn(sh("sleep 5"))))
+        });
+        let (workspaces, spawned) = rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(workspaces, 2);
+        spawned?;
+        assert!(!spawning.is_finished());
+
+        std::fs::write(&go, "")?;
+        spawning.join().unwrap()?;
+        assert_eq!(engine.panes().len(), 2);
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn a_workspace_closed_during_the_checkout_leaves_nothing_behind() -> TestResult {
+        let (repo, started, go) = slow_repo()?;
+        let engine = Engine::new(EngineConfig::default());
+        let workspace = engine.create_workspace(None, None);
+        let spawning = {
+            let engine = engine.clone();
+            let req = SpawnRequest {
+                workspace: Some(workspace),
+                ..in_worktree(repo.path(), "sleep 5")
+            };
+            std::thread::spawn(move || engine.spawn(req))
+        };
+        wait_for_file(&started);
+        engine.close_workspace(workspace)?;
+        std::fs::write(&go, "")?;
+
+        let result = spawning.join().unwrap();
+        assert!(matches!(result, Err(CoreError::NoSuchWorkspace(_))));
+        assert!(engine.panes().is_empty());
         assert!(!repo.path().join(".octo/worktrees/test").exists());
         let branches = crate::worktree::tests::run(repo.path(), &["branch", "--list", "octo/*"])?;
         assert_eq!(branches, "");

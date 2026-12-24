@@ -110,15 +110,17 @@ async fn attach_receives_spawned_pane_output() {
         .await
         .unwrap();
     let mut text = String::new();
+    // The reply can arrive after the pane's first output.
+    let mut spawned = false;
     let msgs = recv_until(&mut attach, |m| {
+        spawned |= matches!(m, ServerMsg::Spawned { .. });
         // Early output may already be part of the first snapshot.
         if let ServerMsg::Output { data, .. } | ServerMsg::Snapshot { data, .. } = m {
             text.push_str(&String::from_utf8_lossy(data));
         }
-        text.contains("hi-from-octo")
+        spawned && text.contains("hi-from-octo")
     })
     .await;
-    assert!(msgs.iter().any(|m| matches!(m, ServerMsg::Spawned { .. })));
     assert!(msgs.iter().any(|m| matches!(m, ServerMsg::PaneAdded(_))));
     assert!(msgs.iter().any(|m| matches!(m, ServerMsg::Snapshot { .. })));
 }
@@ -696,6 +698,63 @@ async fn worktree_changes_are_reported_reviewed_and_merged() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "2");
+}
+
+/// One worker thread, so that a request blocking it would stop everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn slow_git_stalls_neither_its_client_nor_the_daemon() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, socket) = start_server().await;
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    git(
+        repo.path(),
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+    );
+    // Checking out a worktree takes until `go` appears.
+    let go = repo.path().join(".git/go");
+    let hooks = repo.path().join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("post-checkout");
+    let script = format!(
+        "#!/bin/sh\nn=0\n\
+         while [ ! -e '{}' ] && [ $n -lt 1000 ]; do sleep 0.01; n=$((n + 1)); done\n",
+        go.display()
+    );
+    std::fs::write(&hook, script).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (mut attach, _) = connect(&socket, ClientKind::Attach).await.unwrap();
+    let slow = ClientMsg::Spawn(SpawnRequest {
+        command: vec!["sh".into(), "-c".into(), "sleep 5".into()],
+        cwd: Some(repo.path().to_str().unwrap().to_owned()),
+        worktree: true,
+        name: Some("slow".into()),
+        ..SpawnRequest::profile("test")
+    });
+    attach.send(&slow).await.unwrap();
+    attach.send(&sh("sleep 5")).await.unwrap();
+    attach.send(&ClientMsg::ListPanes).await.unwrap();
+    // Answered before the spawns, which keep their order.
+    let msgs = recv_until(&mut attach, |m| matches!(m, ServerMsg::Panes(_))).await;
+    assert_eq!(msgs.last(), Some(&ServerMsg::Panes(Vec::new())));
+    let other = tokio::time::timeout(Duration::from_secs(5), control(&socket)).await;
+    let mut other = other.expect("the daemon is stalled");
+
+    std::fs::write(&go, "").unwrap();
+    let mut spawned = Vec::new();
+    recv_until(&mut attach, |m| {
+        if let ServerMsg::Spawned { pane } = m {
+            spawned.push(*pane);
+        }
+        spawned.len() == 2
+    })
+    .await;
+    let ServerMsg::Panes(panes) = other.request(&ClientMsg::ListPanes).await.unwrap() else {
+        panic!("expected Panes")
+    };
+    let first = panes.iter().find(|p| p.id == spawned[0]).unwrap();
+    assert_eq!(first.name, "slow");
 }
 
 #[tokio::test(flavor = "multi_thread")]
