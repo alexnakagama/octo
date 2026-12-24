@@ -1,3 +1,4 @@
+Status: done 2026-12-24
 # More themes
 **Goal:** Add five presets to the theme picker: `rose-pine`, `rose-pine-dawn` (light), `nord`, `kanagawa`, `everforest-dark`.   **ADR:** none new; follows [0019](../../decisions/0019-themes.md) (built-in presets) and [0020](../../decisions/0020-theme-picker.md) (picker).
 ## Decisions

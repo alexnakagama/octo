@@ -6954,9 +6954,10 @@ mod tests {
     fn theme_menu_lists_every_preset_with_its_swatches() {
         let mut app = worktree_app(AgentState::Idle, 1);
         command(&mut app, 't');
-        let mut term = Terminal::new(TestBackend::new(110, 12)).unwrap();
+        let height = Theme::presets().count() as u16 + 3;
+        let mut term = Terminal::new(TestBackend::new(110, height)).unwrap();
         term.draw(|f| draw(f, &app)).unwrap();
-        let area = theme_area(Rect::new(0, 0, 110, 12));
+        let area = theme_area(Rect::new(0, 0, 110, height));
         for (i, (name, preset)) in Theme::presets().enumerate() {
             let y = area.y + 1 + i as u16;
             let row = row_text(&term, y);
@@ -6975,7 +6976,7 @@ mod tests {
             ];
             assert_eq!(swatches, colors.map(|c| (c, preset.base)), "{name}");
         }
-        assert!(row_text(&term, 11).contains("enter save"));
+        assert!(row_text(&term, height - 1).contains("enter save"));
     }
 
     #[test]

@@ -100,7 +100,7 @@ so they don't overwrite each other's files.
 
 - Mouse support, scrollback search and copy over SSH (OSC 52).
 - [Remote sessions](#remote-sessions): the UI here, the agents on another machine.
-- Command palette and six themes.
+- Command palette and eleven themes.
 - A scriptable CLI: `new`, `send`, `wait`, `capture`, `diff`, `ls --json`.
 
 ## Install
@@ -328,7 +328,9 @@ Optional, in `~/.config/octo/config.toml` (or under `$XDG_CONFIG_HOME`):
 ```toml
 prefix = "C-a"                # C-<char> or C-Space (default: C-b)
 theme = "tokyo-night"         # default, octo, catppuccin-mocha,
-                              # catppuccin-latte, tokyo-night or gruvbox-dark
+                              # catppuccin-latte, tokyo-night, gruvbox-dark,
+                              # rose-pine, rose-pine-dawn (light), nord,
+                              # kanagawa or everforest-dark
 sidebar_order = "attention"   # default: grouped by state; or "created",
                               # a flat list you can drag to reorder
 sidebar_width = 30            # 20 to 80; dragging the sidebar's edge saves it

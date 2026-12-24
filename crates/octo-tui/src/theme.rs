@@ -87,13 +87,18 @@ pub const WORD_TINT: f32 = 0.25;
 type Preset = (&'static str, fn() -> Theme);
 
 /// Every theme by the name used to pick it.
-const PRESETS: [Preset; 6] = [
+const PRESETS: [Preset; 11] = [
     ("default", Theme::default),
     ("octo", Theme::octo),
     ("catppuccin-mocha", Theme::catppuccin_mocha),
     ("catppuccin-latte", Theme::catppuccin_latte),
     ("tokyo-night", Theme::tokyo_night),
     ("gruvbox-dark", Theme::gruvbox_dark),
+    ("rose-pine", Theme::rose_pine),
+    ("rose-pine-dawn", Theme::rose_pine_dawn),
+    ("nord", Theme::nord),
+    ("kanagawa", Theme::kanagawa),
+    ("everforest-dark", Theme::everforest_dark),
 ];
 
 const fn rgb(hex: u32) -> Color {
@@ -329,6 +334,161 @@ impl Theme {
                 number: rgb(0xe2aebc),
                 kind: rgb(0xfabd2f),
                 function: rgb(0xa9c1b8),
+            }),
+        }
+    }
+
+    fn rose_pine() -> Theme {
+        Theme {
+            base: rgb(0x191724),
+            text: rgb(0xe0def4),
+            muted: rgb(0x6e6a86),
+            tab: rgb(0x908caa),
+            border: rgb(0x403d52),
+            accent: rgb(0xc4a7e7),
+            on_accent: rgb(0x191724),
+            status_bg: rgb(0x12101a),
+            surface: rgb(0x1f1d2e),
+            selection: rgb(0x26233a),
+            surface_focused: rgb(0x403d52),
+            starting: rgb(0x31748f),
+            working: rgb(0xf6c177),
+            waiting: rgb(0xebbcba),
+            idle: rgb(0x6e6a86),
+            ok: rgb(0x9ccfd8),
+            error: rgb(0xeb6f92),
+            warn: rgb(0xf6c177),
+            syntax: Some(SyntaxColors {
+                keyword: rgb(0xc4a7e7),
+                string: rgb(0xf6c177),
+                comment: rgb(0xb2b0c4),
+                number: rgb(0xebbcba),
+                kind: rgb(0x9ccfd8),
+                function: rgb(0xebbcba),
+            }),
+        }
+    }
+
+    fn nord() -> Theme {
+        Theme {
+            base: rgb(0x2e3440),
+            text: rgb(0xd8dee9),
+            muted: rgb(0x7b88a1),
+            tab: rgb(0xaeb7c7),
+            border: rgb(0x4c566a),
+            accent: rgb(0x88c0d0),
+            on_accent: rgb(0x242933),
+            status_bg: rgb(0x242933),
+            surface: rgb(0x292e39),
+            selection: rgb(0x3b4252),
+            surface_focused: rgb(0x434c5e),
+            starting: rgb(0x81a1c1),
+            working: rgb(0xebcb8b),
+            waiting: rgb(0xb48ead),
+            idle: rgb(0x616e88),
+            ok: rgb(0xa3be8c),
+            error: rgb(0xbf616a),
+            warn: rgb(0xd08770),
+            syntax: Some(SyntaxColors {
+                keyword: rgb(0xbccdde),
+                string: rgb(0xbed1ad),
+                comment: rgb(0xc6cbd7),
+                number: rgb(0xd9c5d5),
+                kind: rgb(0xb2d1d0),
+                function: rgb(0xa8d1dd),
+            }),
+        }
+    }
+
+    fn kanagawa() -> Theme {
+        Theme {
+            base: rgb(0x1f1f28),
+            text: rgb(0xdcd7ba),
+            muted: rgb(0x727169),
+            tab: rgb(0xc8c093),
+            border: rgb(0x54546d),
+            accent: rgb(0x7e9cd8),
+            on_accent: rgb(0x16161d),
+            status_bg: rgb(0x16161d),
+            surface: rgb(0x1a1a22),
+            selection: rgb(0x2a2a37),
+            surface_focused: rgb(0x363646),
+            starting: rgb(0x7fb4ca),
+            working: rgb(0xe6c384),
+            waiting: rgb(0x957fb8),
+            idle: rgb(0x727169),
+            ok: rgb(0x98bb6c),
+            error: rgb(0xe46876),
+            warn: rgb(0xffa066),
+            syntax: Some(SyntaxColors {
+                keyword: rgb(0xbaacd1),
+                string: rgb(0x9bbd70),
+                comment: rgb(0xb3b2ae),
+                number: rgb(0xdea1b5),
+                kind: rgb(0x93b9b1),
+                function: rgb(0x9ab2e1),
+            }),
+        }
+    }
+
+    fn everforest_dark() -> Theme {
+        Theme {
+            base: rgb(0x2d353b),
+            text: rgb(0xd6cab0),
+            muted: rgb(0x859289),
+            tab: rgb(0x9da9a0),
+            border: rgb(0x475258),
+            accent: rgb(0xa7c080),
+            on_accent: rgb(0x232a2e),
+            status_bg: rgb(0x232a2e),
+            surface: rgb(0x272e33),
+            selection: rgb(0x3d484d),
+            surface_focused: rgb(0x475258),
+            starting: rgb(0x7fbbb3),
+            working: rgb(0xdbbc7f),
+            waiting: rgb(0xd699b6),
+            idle: rgb(0x7a8478),
+            ok: rgb(0xa7c080),
+            error: rgb(0xe67e80),
+            warn: rgb(0xe69875),
+            syntax: Some(SyntaxColors {
+                keyword: rgb(0xf3bfc0),
+                string: rgb(0xc0d2a4),
+                comment: rgb(0xc7cdc9),
+                number: rgb(0xe6c1d2),
+                kind: rgb(0xe2c997),
+                function: rgb(0xacd5b6),
+            }),
+        }
+    }
+
+    fn rose_pine_dawn() -> Theme {
+        Theme {
+            base: rgb(0xfaf4ed),
+            text: rgb(0x575279),
+            muted: rgb(0x797593),
+            tab: rgb(0x797593),
+            border: rgb(0xcecacd),
+            accent: rgb(0x907aa9),
+            on_accent: rgb(0xfaf4ed),
+            status_bg: rgb(0xebe3da),
+            surface: rgb(0xf2e9e1),
+            selection: rgb(0xdfdad9),
+            surface_focused: rgb(0xcecacd),
+            starting: rgb(0x286983),
+            working: rgb(0xb8761a),
+            waiting: rgb(0xc0645f),
+            idle: rgb(0x9893a5),
+            ok: rgb(0x56949f),
+            error: rgb(0xb4637a),
+            warn: rgb(0xb8761a),
+            syntax: Some(SyntaxColors {
+                keyword: rgb(0x655576),
+                string: rgb(0x7c531c),
+                comment: rgb(0x5c5970),
+                number: rgb(0x814e4c),
+                kind: rgb(0x396269),
+                function: rgb(0x25627a),
             }),
         }
     }

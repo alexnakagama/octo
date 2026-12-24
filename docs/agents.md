@@ -657,7 +657,8 @@ spawn = false               # default; true (with reply) lets the page start age
   If saving fails, a toast says why and the theme lasts until you detach
   ([ADR 0020](decisions/0020-theme-picker.md)).
 - `theme` is one of `default`, `octo`, `catppuccin-mocha`, `catppuccin-latte` (light),
-  `tokyo-night` or `gruvbox-dark`. It colors octo's bars, sidebar, headers, menus
+  `tokyo-night`, `gruvbox-dark`, `rose-pine`, `rose-pine-dawn` (light), `nord`,
+  `kanagawa` or `everforest-dark`. It colors octo's bars, sidebar, headers, menus
   and diff view, not what the agents print. All but `default` need a truecolor
   terminal; without one their colors are approximated or wrong.
 - `overlap_ignore` lists files that don't count as
