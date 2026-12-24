@@ -90,7 +90,6 @@ fn mode_badge(app: &App) -> (String, Style) {
         Mode::Files { .. } => ("FILES", typing),
         Mode::Away { .. } => ("AWAY", typing),
         Mode::Navigator { .. } => ("GO TO", typing),
-        Mode::WorkspaceCards { .. } => ("WORKSPACES", typing),
         Mode::Prompt(PromptFor::Rename(_) | PromptFor::RenamePane(_)) => ("RENAME", typing),
         Mode::Prompt(PromptFor::Comment) => ("COMMENT", typing),
         Mode::Prompt(PromptFor::PullRequest(_)) => ("PR TITLE", typing),
@@ -432,22 +431,10 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
             ];
             if overview {
                 spans.extend([key("r"), Span::raw(" reply  ")]);
-            } else if app.has_workspace_cards() {
-                spans.extend([key("tab"), Span::raw(" cards  ")]);
             }
             spans.extend([key("esc"), Span::raw(" close")]);
             spans
         }
-        Mode::WorkspaceCards { .. } => hints(
-            theme,
-            &[
-                ("←↑↓→", "choose"),
-                ("enter", "open"),
-                ("1-9", "jump"),
-                ("tab", "list"),
-                ("esc", "close"),
-            ],
-        ),
         Mode::Board { .. } => hints(
             theme,
             &[

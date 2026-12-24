@@ -1,6 +1,7 @@
 # ADR 0097: Workspace cards
 
-Status: Accepted
+Status: Withdrawn 2026-12-24 (the cards were removed; `Ctrl-B g` opens the list again, as in
+[ADR 0015](0015-workspaces.md))
 Date: 2026-12-23
 
 Amends [ADR 0015](0015-workspaces.md) (what `Ctrl-B g` opens). Reuses the card grid of

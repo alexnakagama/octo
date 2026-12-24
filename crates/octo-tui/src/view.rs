@@ -20,7 +20,7 @@ use ratatui::widgets::{
 use crate::age::age_label;
 use crate::app::{
     App, DiffView, FLASH_FOR, MenuFor, Mode, NavRow, PaneEntry, Pending, Prefix, PromptFor,
-    ReplyKind, SIDEBAR_MAX, SIDEBAR_WIDTH, SidebarGroup, SidebarOrder, SplitChoice,
+    ReplyKind, SIDEBAR_MAX, SIDEBAR_WIDTH, SidebarGroup, SidebarOrder, SplitChoice, is_shell,
 };
 use crate::board::{self, Column};
 use crate::cards::{self, Grid};
@@ -197,8 +197,6 @@ pub enum Target {
     NavigatorRow(NavRow),
     /// Outside the navigator, while it is open.
     NavigatorOutside,
-    /// A card of the workspace switcher.
-    WorkspaceCard(WorkspaceId),
     /// An entry of the open menu, indexing [`App::menu_items`].
     MenuItem(usize),
     /// Outside the menu, while it is open.
@@ -254,12 +252,6 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
         return rows
             .get(offset + usize::from(row - inner.y))
             .map(|&r| Target::NavigatorRow(r));
-    }
-    if let Mode::WorkspaceCards { selected } = app.mode {
-        let at = app.workspaces.iter().position(|w| w.id == selected);
-        let cards = workspace_grid(app, screen)?.cards(at.unwrap_or(0));
-        let (i, _) = cards.into_iter().find(|c| c.1.contains(pos))?;
-        return app.workspaces.get(i).map(|w| Target::WorkspaceCard(w.id));
     }
     if let Mode::Menu { on, .. } = app.mode {
         let Some(area) = menu_area(app, screen, on) else {
@@ -730,9 +722,6 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Mode::Navigator { selected } = app.mode {
         draw_navigator(f, app, selected);
     }
-    if let Mode::WorkspaceCards { selected } = app.mode {
-        draw_workspace_cards(f, app, selected);
-    }
     if let Mode::Menu { on, selected } = app.mode {
         draw_menu(f, app, on, selected);
     }
@@ -913,7 +902,6 @@ fn fades_background(app: &App, screen: Rect) -> bool {
         | Mode::Files { .. }
         | Mode::Away { .. }
         | Mode::Navigator { .. }
-        | Mode::WorkspaceCards { .. }
         | Mode::PrPreview
         | Mode::CatchUp
         | Mode::PhoneView
@@ -1441,40 +1429,14 @@ fn list_rows(
     rows
 }
 
-/// The height of an entry of a pane whose state puts it in `group`. It never depends
-/// on what the agent says, so rows hold still. With `expand`, the focused agent
-/// keeps its lines when it goes quiet, as it does while the user types to it.
-fn grouped_height(app: &App, group: SidebarGroup, pane: PaneId, expand: bool) -> u16 {
-    let worktree = || {
-        app.panes
-            .iter()
-            .any(|p| p.info.id == pane && p.info.branch.is_some())
-    };
-    match group {
-        SidebarGroup::Quiet if !expand || app.focused() != Some(pane) => 1,
-        SidebarGroup::NeedsYou | SidebarGroup::Quiet if worktree() => 3,
-        SidebarGroup::Pinned
-        | SidebarGroup::NeedsYou
-        | SidebarGroup::Working
-        | SidebarGroup::Quiet => 2,
-    }
-}
-
-/// The grouped sidebar, in the roomiest layout that fits: full entries with a
-/// blank row between groups, then without; the same two with a focused quiet
-/// agent on one line, so focusing it never shrinks the others; then one line
-/// each; with no room for the headings either, a plain list.
+/// The grouped sidebar, in the roomiest layout that fits: two-line entries with
+/// a blank row between groups, then without; then one line each; with no room
+/// for the headings either, a plain list. Entries are all as tall as each other,
+/// so neither a state nor the focus resizes one.
 fn grouped_rows(app: &App, inner: Rect) -> Vec<(SidebarRow, Rect)> {
     let groups = app.sidebar_groups();
-    // The blank rows between groups, whether a focused quiet agent is expanded,
-    // and whether entries take one line.
-    for (gap, expand, compact) in [
-        (1, true, false),
-        (0, true, false),
-        (1, false, false),
-        (0, false, false),
-        (0, false, true),
-    ] {
+    // The blank rows between groups and the height of the entries.
+    for (gap, height) in [(1, 2), (0, 2), (0, 1)] {
         let mut rows = Vec::new();
         let mut y = 0;
         for (i, (group, ids)) in groups.iter().enumerate() {
@@ -1484,13 +1446,6 @@ fn grouped_rows(app: &App, inner: Rect) -> Vec<(SidebarRow, Rect)> {
             rows.push((SidebarRow::Heading(*group, ids.len()), y, 1));
             y += 1;
             for &id in ids {
-                let height = if compact {
-                    1
-                } else {
-                    // A pinned pane is as tall as its state's group.
-                    let state = app.panes.iter().find(|p| p.info.id == id);
-                    grouped_height(app, state.map_or(*group, |p| p.group), id, expand)
-                };
                 rows.push((SidebarRow::Pane(id), y, height));
                 y += height;
             }
@@ -1775,9 +1730,9 @@ fn sidebar_entry(
 }
 
 /// An entry of the grouped sidebar. Its heading says the state, so there is no
-/// state word; nor a number. `height` picks the lines: the name, what
-/// the agent is doing, then its work against the base. The context gauge is on
-/// the second line; an entry without one ends with the percentage instead.
+/// state word; nor a number. The name and the badges, then with a `height` of 2
+/// what the agent is doing. The context gauge is on the second line; an entry
+/// without one ends with the percentage instead.
 fn grouped_entry(
     app: &App,
     p: &PaneEntry,
@@ -1808,12 +1763,7 @@ fn grouped_entry(
         let name_width = total.saturating_sub(3 + icon_width + context_width);
         let name = truncate(&display_name(&p.info), name_width);
         let pad = name_width.saturating_sub(width(&name));
-        // With a line of their own, the badges stay off this one.
-        let (badges, used) = if height < 3 {
-            sidebar_badges(app, &p.info, pad, tree)
-        } else {
-            (Vec::new(), 0)
-        };
+        let (badges, used) = sidebar_badges(app, &p.info, pad, tree);
         let mut name = Span::raw(name);
         if p.group == SidebarGroup::Quiet && app.focused() != Some(p.info.id) {
             name = name.fg(theme.muted);
@@ -1832,22 +1782,22 @@ fn grouped_entry(
     let mut lines = vec![first];
     if height > 1 {
         // Under the name.
-        lines.push(sidebar_line2(app, &p.info, bar.clone(), 2, total));
-    }
-    if height > 2 {
-        // Each badge brings its own leading space.
-        let (badges, _) = sidebar_badges(app, &p.info, total.saturating_sub(2), tree);
-        let mut spans = vec![bar, Span::raw(" ")];
-        spans.extend(badges);
-        lines.push(Line::from(spans));
+        lines.push(sidebar_line2(app, &p.info, bar, 2, total));
     }
     lines
 }
 
-/// What the agent is doing, else its title.
-fn sidebar_status(info: &PaneInfo) -> &str {
-    let activity = info.activity.as_ref().map(|a| a.text.as_str());
-    activity.or(info.title.as_deref()).unwrap_or_default()
+/// What the agent is doing, else the folder a shell is in, else the title, in
+/// `room` columns.
+fn sidebar_status(app: &App, info: &PaneInfo, room: usize) -> String {
+    if let Some(activity) = &info.activity {
+        return truncate(&activity.text, room);
+    }
+    if let Some(cwd) = info.cwd.as_deref().filter(|_| is_shell(info)) {
+        // The end of a path says the most.
+        return truncate_start(&printable(&tilde(app.home.as_deref(), cwd)), room);
+    }
+    truncate(info.title.as_deref().unwrap_or_default(), room)
 }
 
 /// An entry's second line, `indent` columns after the bar: the progress of an
@@ -1877,7 +1827,7 @@ fn sidebar_line2(
         .map_or_else(Vec::new, |u| usage::gauge(u, room, &theme));
     let used: usize = usage.iter().map(Span::width).sum();
     let gap = usize::from(used > 0);
-    let status = truncate(sidebar_status(info), room.saturating_sub(used + gap));
+    let status = sidebar_status(app, info, room.saturating_sub(used + gap));
     let pad = room.saturating_sub(width(&status) + used);
     spans.push(Span::raw(status).fg(theme.muted));
     if used > 0 {
@@ -3529,221 +3479,6 @@ fn draw_overview_list(f: &mut Frame, app: &App, order: &[PaneId], selected: usiz
     f.render_stateful_widget(list, area, &mut state);
 }
 
-/// Largest workspace card, border included.
-const WORKSPACE_CARD_MAX: (u16, u16) = (60, 16);
-
-/// The cards of the workspace switcher; `None` when there are fewer than 2
-/// workspaces or the cards don't fit.
-fn workspace_grid(app: &App, screen: Rect) -> Option<Grid> {
-    let n = app.workspaces.len();
-    if n < 2 {
-        return None;
-    }
-    let (max_w, max_h) = WORKSPACE_CARD_MAX;
-    Grid::capped(board_area(app, screen), n, max_w, max_h)
-}
-
-/// How many workspace cards sit side by side; 0 when they can't be shown.
-pub fn workspace_cols(app: &App, screen: Rect) -> usize {
-    workspace_grid(app, screen).map_or(0, |grid| grid.cols())
-}
-
-/// A card per workspace, above the status line.
-fn draw_workspace_cards(f: &mut Frame, app: &App, selected: WorkspaceId) {
-    let Some(grid) = workspace_grid(app, f.area()) else {
-        return;
-    };
-    f.render_widget(Clear, board_area(app, f.area()));
-    let at = app.workspaces.iter().position(|w| w.id == selected);
-    for (i, area) in grid.cards(at.unwrap_or(0)) {
-        draw_workspace_card(f, app, i, Some(i) == at, area);
-    }
-}
-
-/// The card of `app.workspaces[index]`: its name, agents by state, mini-map,
-/// folder and changes.
-fn draw_workspace_card(f: &mut Frame, app: &App, index: usize, selected: bool, area: Rect) {
-    let Some(ws) = app.workspaces.get(index) else {
-        return;
-    };
-    let theme = app.theme();
-    let border = if selected {
-        theme.accent
-    } else if app.waiting_in(ws.id) > 0 {
-        theme.waiting
-    } else {
-        theme.muted
-    };
-    // What a border line holds between its corners.
-    let room = usize::from(area.width.saturating_sub(2));
-    let mark = if ws.id == app.current {
-        " (current)"
-    } else {
-        ""
-    };
-    let name = format!(" {} {}", index + 1, ws.name);
-    let name = truncate(&name, room.saturating_sub(width(mark) + 1));
-    let title = Line::from(vec![
-        Span::raw(name).fg(theme.text).bold(),
-        Span::raw(mark).fg(theme.muted),
-        Span::raw(" "),
-    ]);
-    let kinds: Vec<summary::Kind> = app
-        .panes
-        .iter()
-        .filter(|p| p.info.workspace == ws.id)
-        .map(|p| summary::kind(p.info.state, p.info.needs_attention()))
-        .collect();
-    // The name wins: the counts get what it leaves, but for the space after
-    // them and one column of border between the two.
-    let counts_room = room.saturating_sub(title.width() + 2);
-    let counts =
-        summary::line(&kinds, counts_room, &theme).filter(|line| line.width() <= counts_room);
-    let mut block = Block::bordered()
-        .border_type(if selected {
-            BorderType::Thick
-        } else {
-            BorderType::Plain
-        })
-        .border_style(Style::default().fg(border))
-        .title_top(title);
-    if let Some(mut counts) = counts {
-        counts.push_span(Span::raw(" "));
-        block = block.title_top(counts.right_aligned());
-    }
-
-    let mut left = room;
-    let (added, removed) = app.workspace_changes(ws.id);
-    if added > 0 || removed > 0 {
-        let stats = Line::from(vec![
-            Span::raw(format!(" +{added}")).fg(theme.ok),
-            Span::raw(format!(" −{removed} ")).fg(theme.error),
-        ]);
-        left = room.saturating_sub(stats.width() + 1);
-        block = block.title_bottom(stats.right_aligned());
-    }
-    let folder = ws.cwd.as_deref().or_else(|| {
-        let first = app.panes.iter().find(|p| p.info.workspace == ws.id)?;
-        first.info.cwd.as_deref()
-    });
-    if let Some(folder) = folder
-        && left > 2
-    {
-        let folder = truncate_start(&tilde(app.home.as_deref(), folder), left - 2);
-        block = block.title_bottom(Line::from(format!(" {folder} ")).fg(theme.muted));
-    }
-
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    draw_minimap(f, app, ws.id, inner);
-}
-
-/// Narrowest mini-map tile that says what its agent is doing.
-const MIN_DOING_WIDTH: u16 = 8;
-
-/// What a mini-map tile says its agent is doing: its activity, else the last
-/// line of its output above the input box. `None` when there is nothing to say.
-fn tile_doing(entry: &PaneEntry, columns: u16, theme: &Theme) -> Option<Line<'static>> {
-    let info = &entry.info;
-    let (text, color) = match &info.activity {
-        Some(a) => {
-            let asks = matches!(a.kind, ActivityKind::Permission | ActivityKind::Question);
-            let color = if asks && info.state == AgentState::Waiting {
-                theme.waiting
-            } else {
-                theme.muted
-            };
-            (a.text.clone(), color)
-        }
-        None => {
-            let screen = entry.mirror.live();
-            let row = *cards::preview_rows(&screen, 1).first()?;
-            let (_, cols) = screen.size();
-            let text = screen.rows(0, cols.get()).nth(usize::from(row))?;
-            (text, theme.muted)
-        }
-    };
-    let text = printable(&text.replace('\n', " "));
-    let text = truncate(text.trim(), usize::from(columns));
-    (!text.is_empty()).then(|| Line::from(text).fg(color))
-}
-
-/// Workspace `id`'s splits at the size of `area`, a tile per pane shown, and
-/// under them the glyphs of the panes in no tile.
-fn draw_minimap(f: &mut Frame, app: &App, id: WorkspaceId, area: Rect) {
-    let theme = app.theme();
-    let Some(splits) = app.workspace_splits(id) else {
-        let row = Rect {
-            y: area.y + area.height / 2,
-            height: area.height.min(1),
-            ..area
-        };
-        let text = Line::from("no agents yet").fg(theme.muted).centered();
-        f.render_widget(text, row);
-        return;
-    };
-    let pane = |id| app.panes.iter().find(|p| p.info.id == id);
-
-    let mut map = area;
-    let hidden = app.workspace_hidden(id);
-    if !hidden.is_empty() && area.height > 1 {
-        map.height -= 1;
-        let mut line = Line::from(Span::raw("+").fg(theme.muted));
-        for info in hidden.iter().filter_map(|&p| pane(p)).map(|p| &p.info) {
-            let (glyph, color) = sidebar_glyph(app, info);
-            line.push_span(Span::raw(" "));
-            line.push_span(Span::raw(glyph).fg(color));
-        }
-        let row = Rect {
-            y: map.bottom(),
-            height: 1,
-            ..area
-        };
-        f.render_widget(line, row);
-    }
-
-    for (id, tile) in splits.areas(map) {
-        let Some(entry) = pane(id).filter(|_| !tile.is_empty()) else {
-            continue;
-        };
-        let (glyph, color) = sidebar_glyph(app, &entry.info);
-        let mut line = Line::from(Span::raw(glyph).fg(color));
-        let inner = if tile.width >= 3 && tile.height >= 3 {
-            let block = Block::bordered().border_style(Style::default().fg(color));
-            let inner = block.inner(tile);
-            f.render_widget(block, tile);
-            inner
-        } else {
-            tile
-        };
-        let name = format!(" {}", display_name(&entry.info));
-        if line.width() + width(&name) <= usize::from(inner.width) {
-            line.push_span(Span::raw(name).fg(theme.text));
-        }
-        let doing = Some(inner)
-            .filter(|r| r.height >= 2 && r.width >= MIN_DOING_WIDTH)
-            .and_then(|r| tile_doing(entry, r.width, &theme));
-        let above = if doing.is_some() {
-            (inner.height - 2) / 2
-        } else {
-            inner.height / 2
-        };
-        let row = Rect {
-            y: inner.y + above,
-            height: 1,
-            ..inner
-        };
-        f.render_widget(line.centered(), row);
-        if let Some(doing) = doing {
-            let row = Rect {
-                y: row.y + 1,
-                ..row
-            };
-            f.render_widget(doing.centered(), row);
-        }
-    }
-}
-
 /// Whether the file view heads each workspace's rows with its name.
 fn files_sectioned(rows: &[files::FileRow]) -> bool {
     rows.first().map(|r| r.workspace) != rows.last().map(|r| r.workspace)
@@ -4674,7 +4409,6 @@ mod tests {
 
     use super::*;
     use crate::app::{Action, CatchUpView, Launch, PrPreview, SIDEBAR_MAX, SIDEBAR_MIN};
-    use crate::split::Splits;
     use octo_protocol::CatchUp;
     use octo_protocol::{RepoInfo, WebStatus};
     use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -5851,8 +5585,7 @@ mod tests {
         let rows = sidebar_text(&crowded_app(SidebarOrder::Attention, SIDEBAR_MIN));
         assert_eq!(rows[2], "▌● ✻ a-rather-long…");
         assert_eq!(rows[3], "▌  ▰▱▱ 3/5 Edi… 62%");
-        // The pull request is the badge that doesn't fit.
-        assert_eq!(rows[4], "▌  ↓12 ⚠2 +1234 −3");
+        assert_eq!(rows[4], "");
     }
 
     #[test]
@@ -5866,9 +5599,9 @@ mod tests {
         assert_eq!(width(&rows[2]), usize::from(SIDEBAR_MAX - 1));
 
         let rows = sidebar_text(&crowded_app(SidebarOrder::Attention, SIDEBAR_MAX));
-        assert_eq!(rows[2], "▌● ✻ a-rather-long-agent-name");
+        assert_eq!(rows[2], format!("▌● ✻ a-rather-long-agent-name {badges}"));
         assert!(rows[3].ends_with(gauge), "{rows:?}");
-        assert_eq!(rows[4], format!("▌  {badges}"));
+        assert_eq!(rows[4], "");
     }
 
     #[test]
@@ -7540,7 +7273,7 @@ mod tests {
     }
 
     #[test]
-    fn grouped_entries_say_more_the_more_they_need_you() {
+    fn grouped_entries_have_two_lines_in_any_state() {
         let mut app = many(4);
         let waiting = &mut app.panes[1].info;
         waiting.state = AgentState::Waiting;
@@ -7556,24 +7289,22 @@ mod tests {
         let term = drawn(&app);
         let line = |y| sidebar_line(&term, y).trim_end().to_owned();
         assert!(line(1).starts_with(" NEEDS YOU"));
-        assert_eq!(line(2), " ! $ agent-2");
+        assert_eq!(line(2), " ! $ agent-2 ↓3");
         assert_eq!(line(3), "   Run cargo publish");
-        assert_eq!(line(4), "   ↓3");
-        assert_eq!(line(5), "");
-        assert!(line(6).starts_with(" WORKING"));
+        assert_eq!(line(4), "");
+        assert!(line(5).starts_with(" WORKING"));
         assert_eq!(line(8), "");
-        assert!(line(10).starts_with(" QUIET"));
-        assert_eq!(line(11), "▌○ $ agent-1");
-        // Quiet, but focused: it keeps its second line.
-        assert_eq!(line(12), "▌");
-        assert_eq!(line(13), " ○ $ agent-4");
-        assert_eq!(line(14), "");
+        assert!(line(9).starts_with(" QUIET"));
+        assert_eq!(line(10), "▌○ $ agent-1");
+        assert_eq!(line(11), "▌");
+        assert_eq!(line(12), " ○ $ agent-4");
+        assert_eq!(line(13), "");
         let buf = term.backend().buffer();
         let theme = app.theme();
         assert_eq!(buf[(1, 1)].fg, theme.waiting);
         assert_eq!(buf[(3, 3)].fg, theme.muted);
-        assert_eq!(buf[(5, 13)].fg, theme.muted);
-        assert_ne!(buf[(5, 11)].fg, theme.muted);
+        assert_eq!(buf[(5, 12)].fg, theme.muted);
+        assert_ne!(buf[(5, 10)].fg, theme.muted);
     }
 
     #[test]
@@ -7584,14 +7315,13 @@ mod tests {
         app.tick();
         let term = drawn(&app);
         let buf = term.backend().buffer();
-        for y in 2..=4 {
+        for y in 2..=3 {
             assert_eq!(buf[(0, y)].symbol(), "▌");
         }
-        assert!(sidebar_line(&term, 4).contains("+12 −3"));
     }
 
     #[test]
-    fn grouped_entry_without_a_third_line_puts_badges_by_the_name() {
+    fn grouped_entry_puts_badges_by_the_name() {
         let mut app = worktree_app(AgentState::Working, 12);
         app.panes[0].info.base = base(2, &[]);
         app.panes[0].info.pr = pull_request(7);
@@ -7624,18 +7354,20 @@ mod tests {
         app.tick();
         let entry = |app: &App| {
             let term = drawn(app);
-            [2, 3, 4].map(|y| sidebar_line(&term, y))
+            [2, 3].map(|y| sidebar_line(&term, y))
         };
         let waiting = entry(&app);
         assert!(waiting[1].contains("3/5"), "{waiting:?}");
         assert!(waiting[1].contains("62%"), "{waiting:?}");
-        assert!(waiting[2].contains("+12 −3"), "{waiting:?}");
+        assert!(waiting[0].contains("+12 −3"), "{waiting:?}");
 
         // The first key makes it idle, and it moves to QUIET.
         app.panes[0].info.state = AgentState::Idle;
         app.tick();
         assert_eq!(app.panes[0].group, SidebarGroup::Quiet);
-        assert_eq!(entry(&app)[1..], waiting[1..]);
+        let quiet = entry(&app);
+        assert_eq!(quiet[1], waiting[1]);
+        assert!(quiet[0].contains("+12 −3"), "{quiet:?}");
     }
 
     #[test]
@@ -8580,8 +8312,7 @@ mod tests {
         let rows = sidebar_rows(&app, Rect::new(0, 0, 29, 20));
         assert_eq!(rows[0].0, Heading(SidebarGroup::Pinned, 1));
         assert_eq!(rows[1].0, Pane(PaneId(2)));
-        // As tall as among the agents that need the user.
-        assert_eq!(rows[1].1.height, 3);
+        assert_eq!(rows[1].1.height, 2);
         assert!(
             !rows
                 .iter()
@@ -8646,22 +8377,19 @@ mod tests {
                 .map(|(row, r)| (row, r.y, r.height))
                 .collect::<Vec<_>>()
         };
-        // `quiet` is the height of the focused quiet agent.
-        let full = |blank: u16, quiet: u16| {
+        let full = |blank: u16| {
             vec![
                 (Heading(NeedsYou, 1), 0, 1),
-                (Pane(PaneId(2)), 1, 3),
-                (Heading(Working, 1), 4 + blank, 1),
-                (Pane(PaneId(3)), 5 + blank, 2),
-                (Heading(Quiet, 1), 7 + 2 * blank, 1),
-                (Pane(PaneId(1)), 8 + 2 * blank, quiet),
+                (Pane(PaneId(2)), 1, 2),
+                (Heading(Working, 1), 3 + blank, 1),
+                (Pane(PaneId(3)), 4 + blank, 2),
+                (Heading(Quiet, 1), 6 + 2 * blank, 1),
+                (Pane(PaneId(1)), 7 + 2 * blank, 2),
             ]
         };
-        assert_eq!(rows(12), full(1, 2));
-        assert_eq!(rows(11), full(0, 2));
-        assert_eq!(rows(10), full(0, 2));
-        // It gives up its second line before the others lose theirs.
-        assert_eq!(rows(9), full(0, 1));
+        assert_eq!(rows(11), full(1));
+        assert_eq!(rows(10), full(0));
+        assert_eq!(rows(9), full(0));
         let lines = [
             Heading(NeedsYou, 1),
             Pane(PaneId(2)),
@@ -8685,6 +8413,49 @@ mod tests {
         // The focused pane is last in the list.
         assert_eq!(app.focused(), Some(PaneId(1)));
         assert_eq!(rows(2), one_each(&[Pane(PaneId(3)), Pane(PaneId(1))]));
+    }
+
+    #[test]
+    fn focusing_an_agent_moves_no_sidebar_rows() {
+        let mut app = many(4);
+        app.panes[3].info.branch = Some("fix".into());
+        app.sidebar_order = SidebarOrder::Attention;
+        app.tick();
+        let select = |app: &mut App, id| {
+            while app.focused() != Some(PaneId(id)) {
+                app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+                app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+            }
+        };
+        for height in [20, 9, 8, 5] {
+            let inner = Rect::new(0, 0, 29, height);
+            select(&mut app, 1);
+            let before = sidebar_rows(&app, inner);
+            select(&mut app, 4);
+            assert_eq!(sidebar_rows(&app, inner), before);
+        }
+    }
+
+    #[test]
+    fn sidebar_shows_the_folder_of_a_shell() {
+        let mut app = many(1);
+        app.home = Some("/home/u".into());
+        app.panes[0].info.cwd = Some("/home/u/code/octo".into());
+        app.panes[0].info.title = Some("u@host".into());
+        let line = |app: &App, total| {
+            let line = sidebar_line2(app, &app.panes[0].info, Span::raw(" "), 2, total);
+            line.to_string().trim().to_owned()
+        };
+        assert_eq!(line(&app, 29), "~/code/octo");
+        // A long path keeps its end.
+        assert_eq!(line(&app, 9), "…/octo");
+        // An agent started by hand in the shell reports what it does.
+        set_activity(&mut app, octo_protocol::ActivityKind::Tool, "Edit a.rs");
+        assert_eq!(line(&app, 29), "Edit a.rs");
+        // An agent shows its title.
+        app.panes[0].info.activity = None;
+        app.panes[0].info.command = vec!["claude".into()];
+        assert_eq!(line(&app, 29), "u@host");
     }
 
     #[test]
@@ -8949,187 +8720,5 @@ mod tests {
         assert!(out.contains("1a2b3c4d"), "{out}");
         assert!(out.contains("reply"), "{out}");
         assert!(out.contains("just now"), "{out}");
-    }
-
-    fn workspace(id: u32, name: &str) -> octo_protocol::WorkspaceInfo {
-        octo_protocol::WorkspaceInfo {
-            id: WorkspaceId(id),
-            name: name.into(),
-            cwd: None,
-            order: id,
-        }
-    }
-
-    #[test]
-    fn workspace_cards_layout() {
-        let mut app = many(2);
-        let screen = Rect::new(0, 0, 200, 50);
-        assert_eq!(workspace_cols(&app, screen), 0);
-
-        app.on_server(ServerMsg::WorkspaceAdded(workspace(2, "api")));
-        assert_eq!(workspace_cols(&app, screen), 2);
-        let cards = workspace_grid(&app, screen).unwrap().cards(0);
-        let above = board_area(&app, screen);
-        for (_, card) in cards {
-            assert_eq!((card.width, card.height), WORKSPACE_CARD_MAX);
-            assert_eq!(above.intersection(card), card);
-        }
-        // Too small for even one card.
-        assert_eq!(workspace_cols(&app, Rect::new(0, 0, 30, 20)), 0);
-    }
-
-    #[test]
-    fn workspace_cards_draw() {
-        let mut app = many(4);
-        app.home = Some("/home/me".into());
-        app.panes[2].info.cwd = Some("/elsewhere".into());
-        for pane in &mut app.panes[..2] {
-            pane.info.changes = Some(DiffStat {
-                files: 1,
-                insertions: 3,
-                deletions: 1,
-            });
-        }
-        let mut ws = workspace(2, "api");
-        ws.cwd = Some("/home/me/code/api".into());
-        app.on_server(ServerMsg::WorkspaceAdded(ws));
-        assert!(
-            app.splits
-                .as_mut()
-                .unwrap()
-                .split(PaneId(1), Dir::Right, PaneId(2))
-        );
-        app.workspace_cols = 2;
-        app.mode = Mode::WorkspaceCards {
-            selected: WorkspaceId(1),
-        };
-
-        let text = screen(&app, 140, 30);
-        let row = |what: &str| {
-            text.lines()
-                .find(|l| l.contains(what))
-                .unwrap_or_else(|| panic!("no {what:?} in\n{text}"))
-        };
-        assert!(row("1 main").contains("(current)"), "{text}");
-        assert!(row("1 main").contains("2 api"), "{text}");
-        // Both splits side by side, the other two panes under them.
-        assert!(row("agent-1").contains("agent-2"), "{text}");
-        row("+ ○ ○");
-        row("no agents yet");
-        assert!(row("+6 −2").contains("~/code/api"), "{text}");
-
-        // The smallest card: tiles too low for a border still show.
-        app.splits = Some(Splits::new(PaneId(1)));
-        assert!(
-            app.splits
-                .as_mut()
-                .unwrap()
-                .split(PaneId(1), Dir::Down, PaneId(2))
-        );
-        let text = screen(&app, 72, 8);
-        assert!(text.contains("○ agent-1"), "{text}");
-        assert!(text.contains("○ agent-2"), "{text}");
-        assert!(text.contains("+ ○ ○"), "{text}");
-        assert!(text.contains("+6 −2"), "{text}");
-    }
-
-    #[test]
-    fn workspace_cards_show_what_agents_do() {
-        let mut app = many(2);
-        app.on_server(ServerMsg::WorkspaceAdded(workspace(2, "api")));
-        assert!(
-            app.splits
-                .as_mut()
-                .unwrap()
-                .split(PaneId(1), Dir::Right, PaneId(2))
-        );
-        app.panes[0].info.state = AgentState::Waiting;
-        set_activity(&mut app, ActivityKind::Permission, "Allow Bash: ls");
-        app.on_server(ServerMsg::Output {
-            pane: PaneId(2),
-            seq: 1,
-            data: b"tests green\r\n".to_vec(),
-        });
-        app.workspace_cols = 2;
-        app.mode = Mode::WorkspaceCards {
-            selected: WorkspaceId(1),
-        };
-
-        // Under the names, side by side: the activity, else the last line.
-        let text = screen(&app, 140, 30);
-        let lines: Vec<&str> = text.lines().collect();
-        let names = lines.iter().position(|l| l.contains("agent-1")).unwrap();
-        assert!(lines[names + 1].contains("Allow Bash: ls"), "{text}");
-        assert!(lines[names + 1].contains("tests green"), "{text}");
-    }
-
-    #[test]
-    fn workspace_cards_count_states() {
-        let mut app = many(3);
-        app.on_server(ServerMsg::WorkspaceAdded(workspace(2, "api")));
-        app.panes[0].info.state = AgentState::Working;
-        app.panes[1].info.state = AgentState::Waiting;
-        app.workspace_cols = 2;
-        app.mode = Mode::WorkspaceCards {
-            selected: WorkspaceId(1),
-        };
-        // Agents in no tile count too.
-        let text = screen(&app, 140, 30);
-        let title = text.lines().find(|l| l.contains("1 main")).unwrap();
-        assert!(
-            title.contains("● 1 waiting  ● 1 working  ● 1 idle"),
-            "{text}"
-        );
-
-        // The name wins when there is no room for both.
-        app.workspaces[0].name = "a-really-long-workspace-name-to-show".into();
-        let text = screen(&app, 72, 8);
-        let title = text.lines().find(|l| l.contains("1 a-really")).unwrap();
-        assert!(title.contains("(current)"), "{text}");
-        assert!(!title.contains("● 1"), "{text}");
-    }
-
-    #[test]
-    fn workspace_cards_mouse() {
-        let mut app = many(1);
-        for (id, name) in [(2, "api"), (3, "web"), (4, "docs")] {
-            app.on_server(ServerMsg::WorkspaceAdded(workspace(id, name)));
-        }
-        let screen = Rect::new(0, 0, 200, 50);
-        app.workspace_cols = workspace_cols(&app, screen);
-        assert_eq!(app.workspace_cols, 2);
-        let cards = |id| Mode::WorkspaceCards {
-            selected: WorkspaceId(id),
-        };
-        let mouse = |app: &mut App, kind, col, row| {
-            let ev = MouseEvent {
-                kind,
-                column: col,
-                row,
-                modifiers: KeyModifiers::NONE,
-            };
-            let target = hit(app, screen, col, row);
-            app.on_mouse(ev, target);
-        };
-        let click = MouseEventKind::Down(MouseButton::Left);
-        app.mode = cards(1);
-
-        mouse(&mut app, MouseEventKind::ScrollDown, 0, 0);
-        assert_eq!(app.mode, cards(3));
-        mouse(&mut app, MouseEventKind::ScrollUp, 0, 0);
-        assert_eq!(app.mode, cards(1));
-
-        let grid = workspace_grid(&app, screen).unwrap();
-        let (_, second) = grid.cards(0)[1];
-        assert_eq!(
-            hit(&app, screen, second.x, second.y),
-            Some(Target::WorkspaceCard(WorkspaceId(2)))
-        );
-        mouse(&mut app, click, second.x, second.y);
-        assert_eq!((&app.mode, app.current), (&Mode::Normal, WorkspaceId(2)));
-
-        app.mode = cards(2);
-        mouse(&mut app, click, 0, 0);
-        assert_eq!((&app.mode, app.current), (&Mode::Normal, WorkspaceId(2)));
     }
 }

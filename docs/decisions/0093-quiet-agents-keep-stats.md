@@ -1,6 +1,7 @@
 # ADR 0093: Quiet agents keep their stats
 
-Status: Accepted
+Status: Superseded by [ADR 0098](0098-equal-sidebar-entries.md), which keeps the context
+percentage on one-line entries
 Date: 2026-12-23
 
 Amends [ADR 0032](0032-grouped-sidebar.md): an entry's height also depends on the focus.

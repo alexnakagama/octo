@@ -41,25 +41,6 @@ impl Grid {
         })
     }
 
-    /// Like [`Grid::new`], but no card is larger than `max_w` × `max_h`; what
-    /// that leaves over is split around the grid.
-    pub fn capped(area: Rect, n: usize, max_w: u16, max_h: u16) -> Option<Grid> {
-        let mut grid = Grid::new(area, n)?;
-        let shrink = |len: u16, parts: usize, max: u16| {
-            // At most `len`, so it fits back into a `u16`.
-            len.min(u16::try_from(parts).unwrap_or(u16::MAX).saturating_mul(max))
-        };
-        let width = shrink(area.width, grid.cols, max_w);
-        let height = shrink(area.height, grid.rows, max_h);
-        grid.area = Rect::new(
-            area.x + (area.width - width) / 2,
-            area.y + (area.height - height) / 2,
-            width,
-            height,
-        );
-        Some(grid)
-    }
-
     pub fn cols(&self) -> usize {
         self.cols
     }
@@ -242,25 +223,6 @@ mod tests {
         assert_eq!(shown(3), [0, 1, 2, 3]);
         assert_eq!(shown(4), [2, 3, 4, 5]);
         assert_eq!(shown(10), [8, 9, 10]);
-    }
-
-    #[test]
-    fn capped_grid_is_centred() {
-        let area = Rect::new(2, 1, 200, 50);
-        let cards = Grid::capped(area, 2, 60, 16).unwrap().cards(0);
-        assert_eq!(
-            cards,
-            [
-                (0, Rect::new(42, 18, 60, 16)),
-                (1, Rect::new(102, 18, 60, 16))
-            ]
-        );
-        // Already under the cap: same as an uncapped grid.
-        let small = Rect::new(0, 0, 80, 15);
-        assert_eq!(
-            Grid::capped(small, 4, 60, 16).unwrap().cards(0),
-            Grid::new(small, 4).unwrap().cards(0)
-        );
     }
 
     #[test]

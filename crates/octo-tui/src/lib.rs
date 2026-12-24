@@ -272,8 +272,6 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
             app.show_bar(),
         );
         app.overview_cols = view::overview_cols(&app, Rect::new(0, 0, size.width, size.height));
-        let cols = view::workspace_cols(&app, Rect::new(0, 0, size.width, size.height));
-        app.set_workspace_cols(cols);
         app.preview_size = view::pr_preview_size(Rect::new(0, 0, size.width, size.height));
         app.help_bounds = view::help_bounds(&app, Rect::new(0, 0, size.width, size.height));
         let tiles = view::tile_areas(&app, areas.main);

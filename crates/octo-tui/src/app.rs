@@ -188,10 +188,6 @@ pub enum Mode {
     Navigator {
         selected: NavRow,
     },
-    /// Choosing a workspace from a card for each.
-    WorkspaceCards {
-        selected: WorkspaceId,
-    },
     /// Waiting for a `y` before doing something that can't be undone.
     Confirm(Pending),
     /// Typing a line of text into [`App::input`].
@@ -868,8 +864,6 @@ pub struct App {
     /// Cards side by side in the overview, 0 for its list; the run loop sets
     /// it from the screen size.
     pub overview_cols: usize,
-    /// Columns of the workspace cards as last drawn; 0 when they can't show.
-    pub workspace_cols: usize,
     /// Columns and rows of text the preview shows, as last drawn.
     pub preview_size: (u16, u16),
     /// How far the help screen scrolls and the rows of one of its pages; the
@@ -985,7 +979,6 @@ impl App {
             diff_split: DiffSplit::Auto,
             frame: 0,
             overview_cols: 1,
-            workspace_cols: 0,
             preview_size: (80, 20),
             help_bounds: (usize::MAX, 1),
             server_version: welcome.server_version,
@@ -1052,15 +1045,10 @@ impl App {
     /// The panes of the current workspace: the pinned ones first, then the
     /// others, each in the order set by hand.
     pub fn current_panes(&self) -> impl Iterator<Item = &PaneEntry> {
-        self.panes_of(self.current)
-    }
-
-    /// Like [`App::current_panes`], for workspace `ws`.
-    fn panes_of(&self, ws: WorkspaceId) -> impl Iterator<Item = &PaneEntry> {
         let mut panes: Vec<&PaneEntry> = self
             .panes
             .iter()
-            .filter(|p| p.info.workspace == ws)
+            .filter(|p| p.info.workspace == self.current)
             .collect();
         panes.sort_by_key(|p| (!p.info.pinned, p.info.order, p.info.id));
         panes.into_iter()
@@ -1073,11 +1061,7 @@ impl App {
 
     /// The panes of the current workspace in the order the sidebar shows them.
     pub fn sidebar_order(&self) -> Vec<PaneId> {
-        self.sidebar_order_of(self.current)
-    }
-
-    fn sidebar_order_of(&self, ws: WorkspaceId) -> Vec<PaneId> {
-        let mut ids: Vec<PaneId> = self.panes_of(ws).map(|p| p.info.id).collect();
+        let mut ids: Vec<PaneId> = self.current_panes().map(|p| p.info.id).collect();
         if self.sidebar_order == SidebarOrder::Attention {
             let waiting = self.waiting_by_age();
             let manual = ids.clone();
@@ -1159,54 +1143,15 @@ impl App {
         self.current = id;
         let view = self.views.remove(&id).unwrap_or_default();
         self.zoomed = view.zoomed;
-        self.splits = self.restored_splits(id, view.splits);
+        let saved = view
+            .splits
+            .filter(|t| t.leaves().iter().all(|&p| self.workspace_of(p) == Some(id)));
+        self.splits = saved.or_else(|| self.current_panes().next().map(|p| Splits::new(p.info.id)));
         self.focused = self.splits.as_ref().and_then(|t| {
             view.focused
                 .filter(|&f| t.contains(f))
                 .or_else(|| t.leaves().first().copied())
         });
-    }
-
-    /// The splits workspace `id` comes back with: the `saved` ones while all
-    /// their panes are still there, else its first pane.
-    fn restored_splits(&self, id: WorkspaceId, saved: Option<Splits>) -> Option<Splits> {
-        saved
-            .filter(|t| t.leaves().iter().all(|&p| self.workspace_of(p) == Some(id)))
-            .or_else(|| self.panes_of(id).next().map(|p| Splits::new(p.info.id)))
-    }
-
-    /// The splits workspace `id` shows, or would on switching to it; `None`
-    /// when it has no panes.
-    pub fn workspace_splits(&self, id: WorkspaceId) -> Option<Splits> {
-        if id == self.current {
-            return self.splits.clone();
-        }
-        let saved = self.views.get(&id).and_then(|v| v.splits.clone());
-        self.restored_splits(id, saved)
-    }
-
-    /// The panes of workspace `id` that are in none of its splits, in sidebar
-    /// order.
-    pub fn workspace_hidden(&self, id: WorkspaceId) -> Vec<PaneId> {
-        let shown = self
-            .workspace_splits(id)
-            .map(|t| t.leaves())
-            .unwrap_or_default();
-        let mut ids = self.sidebar_order_of(id);
-        ids.retain(|p| !shown.contains(p));
-        ids
-    }
-
-    /// Lines added and removed by the agents of workspace `id` together.
-    pub fn workspace_changes(&self, id: WorkspaceId) -> (u32, u32) {
-        self.panes_of(id)
-            .filter_map(|p| p.info.changes)
-            .fold((0, 0), |(added, removed), c| {
-                (
-                    added.saturating_add(c.insertions),
-                    removed.saturating_add(c.deletions),
-                )
-            })
     }
 
     /// Puts `id` on screen and focuses it, switching to its workspace first
@@ -1768,20 +1713,6 @@ impl App {
                 {
                     self.mode = Mode::Navigator {
                         selected: NavRow::Workspace(self.current),
-                    };
-                }
-                if let Mode::WorkspaceCards { selected } = self.mode {
-                    let selected = if selected == workspace {
-                        self.current
-                    } else {
-                        selected
-                    };
-                    self.mode = if self.workspaces.len() < 2 {
-                        Mode::Navigator {
-                            selected: NavRow::Workspace(selected),
-                        }
-                    } else {
-                        Mode::WorkspaceCards { selected }
                     };
                 }
             }
@@ -2885,87 +2816,10 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.navigator_move(selected, 1),
             KeyCode::Up | KeyCode::Char('k') => self.navigator_move(selected, -1),
             KeyCode::Enter => self.navigator_pick(selected),
-            KeyCode::Tab if self.has_workspace_cards() => {
-                let ws = match selected {
-                    NavRow::Workspace(id) => Some(id),
-                    NavRow::Pane(id) => self.workspace_of(id),
-                };
-                self.mode = Mode::WorkspaceCards {
-                    selected: ws.unwrap_or(self.current),
-                };
-            }
             KeyCode::Esc | KeyCode::Char('q' | 'g') => self.mode = Mode::Normal,
             _ => {}
         }
         Vec::new()
-    }
-
-    /// Whether the workspace cards can be shown: they fit, and there are at
-    /// least 2 workspaces to choose from.
-    pub fn has_workspace_cards(&self) -> bool {
-        self.workspace_cols > 0 && self.workspaces.len() >= 2
-    }
-
-    /// Records how many columns of workspace cards fit; with none, open cards
-    /// give way to the navigator.
-    pub fn set_workspace_cols(&mut self, cols: usize) {
-        self.workspace_cols = cols;
-        if cols == 0
-            && let Mode::WorkspaceCards { selected } = self.mode
-        {
-            self.mode = Mode::Navigator {
-                selected: NavRow::Workspace(selected),
-            };
-        }
-    }
-
-    fn on_key_workspace_cards(&mut self, key: KeyEvent, selected: WorkspaceId) -> Vec<Action> {
-        let at = self
-            .workspaces
-            .iter()
-            .position(|w| w.id == selected)
-            .unwrap_or(0);
-        let last = self.workspaces.len().saturating_sub(1);
-        let cols = self.workspace_cols.max(1);
-        let to = match key.code {
-            KeyCode::Left | KeyCode::Char('h') => at.saturating_sub(1),
-            KeyCode::Right | KeyCode::Char('l') => (at + 1).min(last),
-            KeyCode::Up | KeyCode::Char('k') => at.checked_sub(cols).unwrap_or(at),
-            // The last row may be shorter.
-            KeyCode::Down | KeyCode::Char('j') if at / cols < last / cols => (at + cols).min(last),
-            KeyCode::Enter => {
-                self.open_workspace_card(selected);
-                return Vec::new();
-            }
-            KeyCode::Char(d @ '1'..='9') => {
-                let idx = usize::from(d as u8 - b'1');
-                if let Some(id) = self.workspaces.get(idx).map(|w| w.id) {
-                    self.open_workspace_card(id);
-                }
-                return Vec::new();
-            }
-            KeyCode::Tab => {
-                self.mode = Mode::Navigator {
-                    selected: NavRow::Workspace(selected),
-                };
-                return Vec::new();
-            }
-            KeyCode::Esc | KeyCode::Char('q' | 'g') => {
-                self.mode = Mode::Normal;
-                return Vec::new();
-            }
-            _ => return Vec::new(),
-        };
-        if let Some(selected) = self.workspaces.get(to).map(|w| w.id) {
-            self.mode = Mode::WorkspaceCards { selected };
-        }
-        Vec::new()
-    }
-
-    /// Closes the workspace cards and goes to workspace `id`.
-    fn open_workspace_card(&mut self, id: WorkspaceId) {
-        self.mode = Mode::Normal;
-        self.switch_workspace(id);
     }
 
     /// What the palette lists for [`App::input`]: agents, the one needing
@@ -3290,7 +3144,6 @@ impl App {
             Mode::Files { selected } => self.on_key_files(key, selected),
             Mode::Away { selected } => self.on_key_away(key, selected),
             Mode::Navigator { selected } => self.on_key_navigator(key, selected),
-            Mode::WorkspaceCards { selected } => self.on_key_workspace_cards(key, selected),
             Mode::Prompt(what) => self.on_key_prompt(key, what),
             Mode::Menu { on, selected } => self.on_key_menu(key, on, selected),
             Mode::ThemePick { selected } => self.on_key_theme_pick(key, selected),
@@ -3705,24 +3558,6 @@ impl App {
                 _ => {}
             }
             return Vec::new();
-        }
-        if let Mode::WorkspaceCards { selected } = self.mode {
-            // The wheel moves a row, like the arrows.
-            let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-            match ev.kind {
-                MouseEventKind::ScrollUp => {
-                    return self.on_key_workspace_cards(key(KeyCode::Up), selected);
-                }
-                MouseEventKind::ScrollDown => {
-                    return self.on_key_workspace_cards(key(KeyCode::Down), selected);
-                }
-                MouseEventKind::Down(MouseButton::Left) => match target {
-                    Some(Target::WorkspaceCard(id)) => self.open_workspace_card(id),
-                    _ => self.mode = Mode::Normal,
-                },
-                _ => {}
-            }
-            return self.take_actions();
         }
         if let Mode::Help { scroll } = self.mode {
             match ev.kind {
@@ -4748,11 +4583,6 @@ impl App {
                     self.mode = Mode::Away { selected: 0 };
                 }
             }
-            Command::GoTo if self.has_workspace_cards() => {
-                self.mode = Mode::WorkspaceCards {
-                    selected: self.current,
-                };
-            }
             Command::GoTo => {
                 self.mode = Mode::Navigator {
                     selected: self
@@ -5350,51 +5180,6 @@ mod tests {
     }
 
     #[test]
-    fn workspace_cards_data() {
-        let changed = |mut p: PaneInfo, insertions, deletions| {
-            p.changes = Some(DiffStat {
-                files: 1,
-                insertions,
-                deletions,
-            });
-            p
-        };
-        let mut a = app(vec![
-            info(1, AgentState::Idle),
-            info(2, AgentState::Idle),
-            changed(in_ws(3, 2, AgentState::Idle), 5, 2),
-            changed(in_ws(4, 2, AgentState::Idle), 1, 1),
-        ]);
-        for (id, name) in [(2, "api"), (3, "empty")] {
-            a.on_server(ServerMsg::WorkspaceAdded(ws(id, name)));
-        }
-        let (one, two, three) = (WorkspaceId(1), WorkspaceId(2), WorkspaceId(3));
-        let leaves = |a: &App, id| a.workspace_splits(id).map(|t| t.leaves());
-
-        // Current, never opened, empty.
-        assert_eq!(leaves(&a, one), Some(vec![PaneId(1)]));
-        assert_eq!(a.workspace_hidden(one), [PaneId(2)]);
-        assert_eq!(leaves(&a, two), Some(vec![PaneId(3)]));
-        assert_eq!(a.workspace_hidden(two), [PaneId(4)]);
-        assert_eq!(leaves(&a, three), None);
-        assert!(a.workspace_hidden(three).is_empty());
-        assert_eq!(a.workspace_changes(one), (0, 0));
-        assert_eq!(a.workspace_changes(two), (6, 3));
-
-        // A visited one keeps the splits it was left with.
-        a.switch_workspace(two);
-        assert!(
-            a.splits
-                .as_mut()
-                .unwrap()
-                .split(PaneId(3), Dir::Right, PaneId(4))
-        );
-        a.switch_workspace(one);
-        assert_eq!(leaves(&a, two), Some(vec![PaneId(3), PaneId(4)]));
-        assert!(a.workspace_hidden(two).is_empty());
-    }
-
-    #[test]
     fn navigator_lists_panes_under_their_workspace() {
         let mut a = two_workspaces();
         a.on_server(ServerMsg::WorkspaceAdded(ws(3, "empty")));
@@ -5464,89 +5249,6 @@ mod tests {
             workspace: WorkspaceId(2),
         });
         assert_eq!(a.mode, selected(NavRow::Workspace(WorkspaceId(1))));
-    }
-
-    #[test]
-    fn workspace_cards_keys() {
-        let mut a = two_workspaces();
-        for id in 3..=5 {
-            a.on_server(ServerMsg::WorkspaceAdded(ws(id, "more")));
-        }
-        let cards = |id| Mode::WorkspaceCards {
-            selected: WorkspaceId(id),
-        };
-        let list = |id| Mode::Navigator {
-            selected: NavRow::Workspace(WorkspaceId(id)),
-        };
-        let keys = |a: &mut App, codes: &[KeyCode]| {
-            for &code in codes {
-                a.on_key(press(code));
-            }
-        };
-
-        // Without room, `g` opens the list and `Tab` stays in it.
-        open_navigator(&mut a);
-        keys(&mut a, &[KeyCode::Tab]);
-        assert!(matches!(a.mode, Mode::Navigator { .. }));
-        keys(&mut a, &[KeyCode::Esc]);
-
-        a.set_workspace_cols(3);
-        open_navigator(&mut a);
-        assert_eq!(a.mode, cards(1));
-        // Five cards in rows of three.
-        for (code, id) in [
-            (KeyCode::Char('h'), 1),
-            (KeyCode::Up, 1),
-            (KeyCode::Char('l'), 2),
-            (KeyCode::Right, 3),
-            (KeyCode::Down, 5),
-            (KeyCode::Char('j'), 5),
-            (KeyCode::Char('k'), 2),
-            (KeyCode::Left, 1),
-        ] {
-            keys(&mut a, &[code]);
-            assert_eq!(a.mode, cards(id), "{code:?}");
-        }
-        // `Tab` swaps both ways, keeping the workspace.
-        keys(&mut a, &[KeyCode::Right, KeyCode::Tab]);
-        assert_eq!(a.mode, list(2));
-        keys(&mut a, &[KeyCode::Down, KeyCode::Tab]);
-        assert_eq!(a.mode, cards(2));
-        keys(&mut a, &[KeyCode::Enter]);
-        assert_eq!((&a.mode, a.current), (&Mode::Normal, WorkspaceId(2)));
-
-        open_navigator(&mut a);
-        keys(&mut a, &[KeyCode::Char('9')]);
-        assert_eq!(a.mode, cards(2));
-        keys(&mut a, &[KeyCode::Char('1')]);
-        assert_eq!((&a.mode, a.current), (&Mode::Normal, WorkspaceId(1)));
-        for code in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('g')] {
-            open_navigator(&mut a);
-            keys(&mut a, &[KeyCode::Right, code]);
-            assert_eq!((&a.mode, a.current), (&Mode::Normal, WorkspaceId(1)));
-        }
-
-        // A closed workspace moves the selection to the current one.
-        let close = |a: &mut App, id| {
-            a.on_server(ServerMsg::WorkspaceRemoved {
-                workspace: WorkspaceId(id),
-            });
-        };
-        open_navigator(&mut a);
-        keys(&mut a, &[KeyCode::Right]);
-        close(&mut a, 2);
-        assert_eq!(a.mode, cards(1));
-        // No room any more: the list, on the same workspace.
-        keys(&mut a, &[KeyCode::Right]);
-        a.set_workspace_cols(0);
-        assert_eq!(a.mode, list(3));
-        a.set_workspace_cols(3);
-        keys(&mut a, &[KeyCode::Tab]);
-        // One workspace left: the list.
-        for id in [4, 5, 3] {
-            close(&mut a, id);
-        }
-        assert_eq!(a.mode, list(1));
     }
 
     #[test]

@@ -625,14 +625,8 @@ spawn = false               # default; true (with reply) lets the page start age
   are in, and follows a shell's `cd` into another one. Renaming it stops that. `main`
   and workspaces you named are never renamed
   ([ADR 0038](decisions/0038-workspace-folder.md)).
-- Prefix `g` shows a card per workspace, with a small map of its splits colored by
-  agent state, how many are in each state, its folder and the lines its worktree agents
-  changed; agents and shells in no split are on a `+` row. A tile with room says what
-  its agent is doing: its activity, or else the last line of its output. Move with the arrows or `h`/`j`/`k`/`l` (or the
-  wheel), then press Enter or click a card; `1`–`9` open by number, and `q`, `g` or
-  Esc close. Tab swaps to a list of every workspace with its agents and shells, and
-  back. With one workspace, or a terminal too small for cards, `g` opens the list
-  ([ADR 0097](decisions/0097-workspace-cards.md)).
+- Prefix `g` lists every workspace with its agents and shells; Enter (or a click)
+  goes to the selected one.
 - Prefix `:` opens the command palette: type to filter agents, workspaces and
   commands, move with ↑/↓ (or Ctrl-N/Ctrl-P, or the wheel) and press Enter, or
   click. With nothing typed, Enter goes to the agent that most needs you. "Close
@@ -644,6 +638,9 @@ spawn = false               # default; true (with reply) lets the page start age
   toggles to a list grouped under NEEDS YOU, WORKING and QUIET
   ([ADR 0032](decisions/0032-grouped-sidebar.md)); `sidebar_order` sets the starting
   one.
+- Every entry has two lines, whatever its state and whether it is selected; when they
+  don't fit, every entry has one. The second says what the agent is doing, or the folder
+  a shell is in ([ADR 0098](decisions/0098-equal-sidebar-entries.md)).
 - Prefix `*` pins the focused agent or shell, and unpins it. Pinned ones come first in
   their workspace whatever their state: marked `⚑` in the flat list, under a PINNED
   heading in the grouped one. They can be dragged among themselves only. The pin is

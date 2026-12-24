@@ -55,15 +55,12 @@ so they don't overwrite each other's files.
 - How far an agent is through its todo list, such as `2/5` (Claude Code), in the
   sidebar and the overview.
 - How full an agent's context window is, as a thin line such as `━━━╌╌ 62%` (Claude Code
-  and Codex), in the sidebar, the overview and the phone view. A quiet agent in the
-  grouped sidebar shows just the percentage until you focus it.
+  and Codex), in the sidebar, the overview and the phone view.
 - A brief glow when an agent starts waiting, finishes or fails.
 - A one-line count of agents by state at the bottom of the sidebar (shown when there
   is room).
 - An **attention queue**: one key jumps to whoever has waited longest.
 - An **overview** with a card per agent. Reply or answer a permission prompt from there.
-- A **workspace switcher** (prefix `g`) with a card per project: a small map of its
-  splits, colored by agent state, and what each agent is doing. `Tab` shows them as a list with every agent.
 - A **board** (prefix `B`) of agents by where their work stands: working, needs you,
   ready to review, PR open and merged. Cards move by themselves.
 - A **file view** (prefix `F`) of the files being changed, which agents are on each
@@ -207,7 +204,7 @@ collects it only while no client is attached, and loses it if it restarts.
 | Rename / close               | `r` `x` | Unsplit / zoom          | `0` `z` |
 | Next / previous              | `n` `p` | Move / resize           | arrows / Shift-arrows |
 | Oldest waiting               | `a` | New workspace               | `C`   |
-| Go to workspace / agent      | `g` | Rename / close workspace    | `,` `&` |
+| Go to any agent              | `g` | Rename / close workspace    | `,` `&` |
 | Overview                     | `o` | Switch workspace            | `1`–`9`, `(` `)` |
 | Help (every key)             | `?` |                             |       |
 | New agents from issues       | `I` |                             |       |
