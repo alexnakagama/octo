@@ -32,7 +32,7 @@ use crate::search::{Hit, Query, Search};
 use crate::select::Selection;
 use crate::spawn::{Field, SpawnForm};
 use crate::split::{Dir, Side, Splits};
-use crate::theme::Theme;
+use crate::theme::{NamedTheme, Theme};
 use crate::toast::{Toast, ToastKind, Toasts};
 use crate::view::{self, Target};
 
@@ -143,7 +143,9 @@ pub enum Action {
     /// Put this text on the system clipboard.
     Copy(String),
     /// Keep the theme of this name for future sessions.
-    SaveTheme(&'static str),
+    SaveTheme(String),
+    /// Read the custom themes again and pass them to [`App::themes_loaded`].
+    LoadThemes,
     /// Keep this sidebar width for future sessions.
     SaveSidebarWidth(u16),
     Detach,
@@ -917,6 +919,11 @@ pub struct App {
     pub icons: IconSet,
     /// The colors in use, not counting a preview; draw with [`App::theme`].
     pub saved_theme: Theme,
+    /// The name `saved_theme` is picked by: a custom theme may look like a
+    /// preset.
+    pub saved_theme_name: String,
+    /// The user's own themes, listed after the presets.
+    pub custom_themes: Vec<NamedTheme>,
 }
 
 /// The message for a mouse event passed on to a program. Only a press can
@@ -1008,6 +1015,8 @@ impl App {
             animations: true,
             icons: IconSet::default(),
             saved_theme: Theme::default(),
+            saved_theme_name: "default".to_owned(),
+            custom_themes: Vec::new(),
         };
         if empty {
             app.open_spawn(0, None);
@@ -1015,11 +1024,20 @@ impl App {
         app
     }
 
-    /// The colors to draw with: the highlighted preset while the theme picker
+    /// Every theme by name: the presets, then the custom ones. The theme
+    /// picker's rows index this.
+    pub fn themes(&self) -> impl Iterator<Item = (&str, Theme)> {
+        let custom = self.custom_themes.iter();
+        Theme::presets()
+            .map(|(name, theme)| -> (&str, Theme) { (name, theme) })
+            .chain(custom.map(|t| (t.name.as_str(), t.theme)))
+    }
+
+    /// The colors to draw with: the highlighted theme while the theme picker
     /// is open, otherwise [`App::saved_theme`].
     pub fn theme(&self) -> Theme {
         let preview = match self.mode {
-            Mode::ThemePick { selected } => Theme::presets().nth(selected),
+            Mode::ThemePick { selected } => self.themes().nth(selected),
             _ => None,
         };
         preview.map_or(self.saved_theme, |(_, theme)| theme)
@@ -2689,27 +2707,56 @@ impl App {
         self.mode = Mode::Overview { selected };
     }
 
-    /// Opens the theme picker on the theme in use.
-    fn open_theme_pick(&mut self) {
-        let selected = Theme::presets()
-            .position(|(_, theme)| theme == self.saved_theme)
+    /// Opens the theme picker on the theme in use, and asks for the custom
+    /// themes as they are now.
+    fn open_theme_pick(&mut self) -> Vec<Action> {
+        self.select_saved_theme();
+        vec![Action::LoadThemes]
+    }
+
+    fn select_saved_theme(&mut self) {
+        let selected = self
+            .themes()
+            .position(|(name, _)| name == self.saved_theme_name)
             .unwrap_or(0);
         self.mode = Mode::ThemePick { selected };
     }
 
+    /// Takes the custom themes asked for by [`Action::LoadThemes`]. After an
+    /// error the old ones stay.
+    pub(crate) fn themes_loaded(&mut self, result: Result<Vec<NamedTheme>, String>) {
+        let themes = match result {
+            Ok(themes) => themes,
+            Err(e) => {
+                let text = format!("themes not reloaded: {e}");
+                return self.toast(text, ToastKind::Warn, None);
+            }
+        };
+        self.custom_themes = themes;
+        let saved = self.custom_themes.iter();
+        if let Some(saved) = { saved }.find(|t| t.name == self.saved_theme_name) {
+            self.saved_theme = saved.theme;
+        }
+        if let Mode::ThemePick { .. } = self.mode {
+            self.select_saved_theme();
+        }
+    }
+
     /// Moves the theme picker's selection by `delta` rows, stopping at the ends.
     fn theme_move(&mut self, selected: usize, delta: isize) {
-        let last = Theme::presets().len().saturating_sub(1);
+        let last = self.themes().count().saturating_sub(1);
         self.mode = Mode::ThemePick {
             selected: selected.saturating_add_signed(delta).min(last),
         };
     }
 
     fn apply_theme(&mut self, index: usize) -> Vec<Action> {
-        let Some((name, theme)) = Theme::presets().nth(index) else {
+        let picked = self.themes().nth(index);
+        let Some((name, theme)) = picked.map(|(name, theme)| (name.to_owned(), theme)) else {
             return Vec::new();
         };
         self.saved_theme = theme;
+        self.saved_theme_name.clone_from(&name);
         self.mode = Mode::Normal;
         vec![Action::SaveTheme(name)]
     }
@@ -4591,7 +4638,7 @@ impl App {
                 };
             }
             Command::Sidebar => self.wide_sidebar = !self.wide_sidebar,
-            Command::Theme => self.open_theme_pick(),
+            Command::Theme => return self.open_theme_pick(),
             Command::PhoneView => {
                 self.mode = Mode::PhoneView;
                 if self.web_on() {
@@ -9605,7 +9652,7 @@ mod tests {
     #[test]
     fn theme_pick_opens_on_the_saved_theme_and_previews() {
         let mut a = two();
-        a.saved_theme = preset(2).1;
+        (a.saved_theme_name, a.saved_theme) = (preset(2).0.to_owned(), preset(2).1);
         a.on_key(prefix());
         a.on_key(press(KeyCode::Char('t')));
         assert_eq!(a.mode, Mode::ThemePick { selected: 2 });
@@ -9634,7 +9681,7 @@ mod tests {
         let (name, theme) = preset(1);
         assert_eq!(
             a.on_key(press(KeyCode::Enter)),
-            vec![Action::SaveTheme(name)]
+            vec![Action::SaveTheme(name.to_owned())]
         );
         assert_eq!(a.mode, Mode::Normal);
         assert_eq!(a.saved_theme, theme);
@@ -9643,6 +9690,75 @@ mod tests {
         a.theme_saved(name, Err("read-only".into()));
         assert_eq!(a.flash(), Some("theme not saved: read-only"));
         assert_eq!(a.saved_theme, theme);
+    }
+
+    /// Two custom themes, the first one a copy of the `default` preset.
+    fn custom_themes() -> Vec<NamedTheme> {
+        [("copy", Theme::default()), ("mine", preset(3).1)]
+            .map(|(name, theme)| NamedTheme {
+                name: name.to_owned(),
+                theme,
+            })
+            .into()
+    }
+
+    #[test]
+    fn theme_pick_lists_custom_themes_after_the_presets() {
+        let mut a = two();
+        a.custom_themes = custom_themes();
+        let copy = Theme::presets().len();
+        a.saved_theme_name = "copy".to_owned();
+        a.on_key(prefix());
+        a.on_key(press(KeyCode::Char('t')));
+        assert_eq!(a.mode, Mode::ThemePick { selected: copy });
+        for _ in 0..3 {
+            a.on_key(press(KeyCode::Down));
+        }
+        assert_eq!(a.mode, Mode::ThemePick { selected: copy + 1 });
+        assert_eq!(a.theme(), preset(3).1);
+        assert_eq!(
+            a.on_key(press(KeyCode::Enter)),
+            vec![Action::SaveTheme("mine".to_owned())]
+        );
+        assert_eq!(a.saved_theme_name, "mine");
+        assert_eq!(a.saved_theme, preset(3).1);
+    }
+
+    #[test]
+    fn theme_pick_reloads_the_custom_themes() {
+        let mut a = two();
+        a.custom_themes = custom_themes();
+        (a.saved_theme_name, a.saved_theme) = ("mine".to_owned(), preset(3).1);
+        a.on_key(prefix());
+        assert_eq!(
+            a.on_key(press(KeyCode::Char('t'))),
+            vec![Action::LoadThemes]
+        );
+
+        // A new theme sorts before the one in use, which changed color.
+        let mut themes = custom_themes();
+        themes[1].theme = preset(4).1;
+        let mut added = themes[0].clone();
+        added.name = "added".to_owned();
+        themes.insert(0, added);
+        a.themes_loaded(Ok(themes.clone()));
+        let selected = Theme::presets().len() + 2;
+        assert_eq!(a.mode, Mode::ThemePick { selected });
+        assert_eq!(a.saved_theme, preset(4).1);
+        assert_eq!(a.theme(), preset(4).1);
+
+        a.themes_loaded(Err("bad color".to_owned()));
+        let toast = a.toasts.iter().next().unwrap();
+        assert_eq!(toast.text, "themes not reloaded: bad color");
+        assert_eq!(toast.kind, ToastKind::Warn);
+        assert_eq!(a.custom_themes, themes);
+        assert_eq!(a.mode, Mode::ThemePick { selected });
+
+        // The theme in use is gone from the file: its colors stay.
+        a.themes_loaded(Ok(Vec::new()));
+        assert_eq!(a.mode, Mode::ThemePick { selected: 0 });
+        assert_eq!(a.saved_theme, preset(4).1);
+        assert_eq!(a.saved_theme_name, "mine");
     }
 
     #[test]
@@ -9671,7 +9787,7 @@ mod tests {
         assert_eq!(a.mode, Mode::ThemePick { selected: 0 });
         assert_eq!(
             a.on_mouse(click(), Some(Target::ThemeRow(3))),
-            vec![Action::SaveTheme(preset(3).0)]
+            vec![Action::SaveTheme(preset(3).0.to_owned())]
         );
         assert_eq!(a.saved_theme, preset(3).1);
 

@@ -41,7 +41,7 @@ pub use app::{DiffSplit, Prefix, SIDEBAR_MAX, SIDEBAR_MIN, SIDEBAR_WIDTH, Sideba
 pub use icons::{IconSet, IconStyle, ProfileIcon};
 pub use notify::NotifyStyle;
 pub use ratatui::style::Color;
-pub use theme::Theme;
+pub use theme::{NamedTheme, Theme};
 pub use todo::count as todo_count;
 pub use view::pr_label;
 
@@ -92,6 +92,9 @@ pub struct RemoteOptions {
 /// See [`TuiOptions::save_theme`].
 type SaveTheme = Box<dyn Fn(&str) -> Result<(), String> + Send>;
 
+/// See [`TuiOptions::load_themes`].
+type LoadThemes = Box<dyn Fn() -> Result<Vec<NamedTheme>, String> + Send>;
+
 /// See [`TuiOptions::save_sidebar_width`].
 type SaveSidebarWidth = Box<dyn Fn(u16) -> Result<(), String> + Send>;
 
@@ -118,12 +121,16 @@ pub struct TuiOptions {
     /// Columns of the full sidebar at startup.
     pub sidebar_width: u16,
     /// Colors of the UI chrome.
-    pub theme: Theme,
+    pub theme: NamedTheme,
+    /// The user's own themes, offered after the presets.
+    pub themes: Vec<NamedTheme>,
     /// Icons drawn next to a pane's name, by agent profile.
     pub icons: IconSet,
     /// Keeps the theme of this name for future sessions; the error is shown to
     /// the user. The client itself never touches files.
     pub save_theme: SaveTheme,
+    /// Reads the custom themes again, each time the theme picker opens.
+    pub load_themes: LoadThemes,
     /// Keeps the sidebar's width for future sessions, like `save_theme`.
     pub save_sidebar_width: SaveSidebarWidth,
     /// Set for a daemon on another machine: a lost connection is then
@@ -249,7 +256,9 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
     let mut app = App::new(welcome, opts.cwd, opts.prefix, opts.mouse);
     app.sidebar_order = opts.sidebar_order;
     app.sidebar_width = opts.sidebar_width;
-    app.saved_theme = opts.theme;
+    app.saved_theme = opts.theme.theme;
+    app.saved_theme_name = opts.theme.name;
+    app.custom_themes = opts.themes;
     app.nerd_font = opts.nerd_font;
     app.diff_highlight = opts.diff_highlight;
     app.diff_split = opts.diff_split;
@@ -368,9 +377,10 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
                 }
                 Action::Copy(text) => clipboard::copy(text)?,
                 Action::SaveTheme(name) => {
-                    let result = (opts.save_theme)(name);
-                    app.theme_saved(name, result);
+                    let result = (opts.save_theme)(&name);
+                    app.theme_saved(&name, result);
                 }
+                Action::LoadThemes => app.themes_loaded((opts.load_themes)()),
                 Action::SaveSidebarWidth(width) => {
                     let result = (opts.save_sidebar_width)(width);
                     app.sidebar_width_saved(result);

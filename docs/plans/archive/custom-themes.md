@@ -1,3 +1,4 @@
+Status: done 2026-12-24
 # Custom themes
 **Goal:** Define themes in `config.toml` that start from a preset and change some colors, and pick them with prefix `t`.   **ADR:** new 0099 (task 6); amends [0019](../../decisions/0019-themes.md), which rejected custom palettes, and [0020](../../decisions/0020-theme-picker.md).
 ## Decisions

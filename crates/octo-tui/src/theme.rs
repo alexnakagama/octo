@@ -51,6 +51,13 @@ pub struct Theme {
     pub syntax: Option<SyntaxColors>,
 }
 
+/// A theme and the name it is picked by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedTheme {
+    pub name: String,
+    pub theme: Theme,
+}
+
 impl Default for Theme {
     fn default() -> Self {
         Theme {
@@ -83,6 +90,31 @@ const LOGO_RAMP: [u8; 7] = [209, 210, 211, 212, 177, 141, 135];
 /// How far a changed row and its changed words are tinted from `base`.
 pub const ROW_TINT: f32 = 0.12;
 pub const WORD_TINT: f32 = 0.25;
+
+/// The keys [`Theme::set`] takes. They are part of the config format.
+const COLOR_KEYS: [&str; 18] = [
+    "base",
+    "text",
+    "muted",
+    "tab",
+    "border",
+    "accent",
+    "on_accent",
+    "status_bg",
+    "surface",
+    "selection",
+    "surface_focused",
+    "starting",
+    "working",
+    "waiting",
+    "idle",
+    "ok",
+    "error",
+    "warn",
+];
+
+/// The keys [`Theme::set_syntax`] takes, also part of the config format.
+const SYNTAX_KEYS: [&str; 6] = ["keyword", "string", "comment", "number", "type", "function"];
 
 type Preset = (&'static str, fn() -> Theme);
 
@@ -167,6 +199,69 @@ impl Theme {
             PulseKind::Done => self.ok,
             PulseKind::Failed => self.error,
         }
+    }
+
+    /// Changes the color called `key`.
+    pub fn set(&mut self, key: &str, color: Color) -> Result<(), String> {
+        let slot = match key {
+            "base" => &mut self.base,
+            "text" => &mut self.text,
+            "muted" => &mut self.muted,
+            "tab" => &mut self.tab,
+            "border" => &mut self.border,
+            "accent" => &mut self.accent,
+            "on_accent" => &mut self.on_accent,
+            "status_bg" => &mut self.status_bg,
+            "surface" => &mut self.surface,
+            "selection" => &mut self.selection,
+            "surface_focused" => &mut self.surface_focused,
+            "starting" => &mut self.starting,
+            "working" => &mut self.working,
+            "waiting" => &mut self.waiting,
+            "idle" => &mut self.idle,
+            "ok" => &mut self.ok,
+            "error" => &mut self.error,
+            "warn" => &mut self.warn,
+            _ => {
+                return Err(format!(
+                    "unknown color `{key}`; valid colors: {}",
+                    COLOR_KEYS.join(", ")
+                ));
+            }
+        };
+        *slot = color;
+        Ok(())
+    }
+
+    /// Changes the syntax color called `key`. A theme without highlighting
+    /// gets it, with `text` for every other token.
+    pub fn set_syntax(&mut self, key: &str, color: Color) -> Result<(), String> {
+        let text = self.text;
+        let mut colors = self.syntax.unwrap_or(SyntaxColors {
+            keyword: text,
+            string: text,
+            comment: text,
+            number: text,
+            kind: text,
+            function: text,
+        });
+        let slot = match key {
+            "keyword" => &mut colors.keyword,
+            "string" => &mut colors.string,
+            "comment" => &mut colors.comment,
+            "number" => &mut colors.number,
+            "type" => &mut colors.kind,
+            "function" => &mut colors.function,
+            _ => {
+                return Err(format!(
+                    "unknown syntax color `{key}`; valid syntax colors: {}",
+                    SYNTAX_KEYS.join(", ")
+                ));
+            }
+        };
+        *slot = color;
+        self.syntax = Some(colors);
+        Ok(())
     }
 
     /// The preset called `name`.
@@ -619,6 +714,65 @@ mod tests {
         for (name, _) in PRESETS {
             assert!(err.contains(name), "missing {name}");
         }
+    }
+
+    #[test]
+    fn every_color_key_sets_its_own_field() {
+        let mut theme = Theme::default();
+        for (i, key) in (0..).zip(COLOR_KEYS) {
+            theme.set(key, Color::Indexed(i)).unwrap();
+        }
+        assert_eq!(
+            colors(theme),
+            std::array::from_fn(|i| Color::Indexed(i as u8))
+        );
+        assert_eq!(theme.syntax, None);
+    }
+
+    #[test]
+    fn syntax_keys_set_their_own_fields() {
+        let mut theme = Theme::default();
+        for (i, key) in (0..).zip(SYNTAX_KEYS) {
+            theme.set_syntax(key, Color::Indexed(i)).unwrap();
+        }
+        let [keyword, string, comment, number, kind, function] =
+            std::array::from_fn(|i| Color::Indexed(i as u8));
+        assert_eq!(
+            theme.syntax,
+            Some(SyntaxColors {
+                keyword,
+                string,
+                comment,
+                number,
+                kind,
+                function,
+            })
+        );
+    }
+
+    #[test]
+    fn one_syntax_color_leaves_the_others_as_text() {
+        let mut theme = Theme::default();
+        theme.set("text", Color::White).unwrap();
+        theme.set_syntax("comment", Color::Green).unwrap();
+        assert_eq!(theme.syntax(Token::Comment), Some(Color::Green));
+        assert_eq!(theme.syntax(Token::Keyword), Some(Color::White));
+    }
+
+    #[test]
+    fn unknown_key_lists_the_valid_ones() {
+        let mut theme = Theme::default();
+        let err = theme.set("background", Color::Red).unwrap_err();
+        assert!(err.contains("`background`"));
+        for key in COLOR_KEYS {
+            assert!(err.contains(key), "missing {key}");
+        }
+        let err = theme.set_syntax("kind", Color::Red).unwrap_err();
+        assert!(err.contains("`kind`"));
+        for key in SYNTAX_KEYS {
+            assert!(err.contains(key), "missing {key}");
+        }
+        assert_eq!(theme, Theme::default());
     }
 
     #[test]

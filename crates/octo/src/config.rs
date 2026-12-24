@@ -11,8 +11,8 @@ use anyhow::{Context, Result, bail};
 use octo_core::profile::{AgentHooks, AgentProfile, PromptMode};
 use octo_server::WebBind;
 use octo_tui::{
-    Color, DiffSplit, IconSet, IconStyle, Prefix, ProfileIcon, SIDEBAR_MAX, SIDEBAR_MIN,
-    SIDEBAR_WIDTH, SidebarOrder, Theme,
+    Color, DiffSplit, IconSet, IconStyle, NamedTheme, Prefix, ProfileIcon, SIDEBAR_MAX,
+    SIDEBAR_MIN, SIDEBAR_WIDTH, SidebarOrder, Theme,
 };
 use serde::Deserialize;
 use toml_edit::{DocumentMut, Item};
@@ -41,7 +41,9 @@ pub struct Config {
     /// 0 turns it off.
     pub away_digest_min: u32,
     /// Colors of the UI chrome.
-    pub theme: Theme,
+    pub theme: NamedTheme,
+    /// The themes of the `[themes]` tables, by name. Presets aren't listed.
+    pub themes: Vec<NamedTheme>,
     /// The icons drawn next to agent names.
     pub icons: IconSet,
     /// Profiles to merge into the built-ins.
@@ -132,7 +134,8 @@ impl Default for Config {
             sidebar_order: SidebarOrder::default(),
             sidebar_width: SIDEBAR_WIDTH,
             away_digest_min: 5,
-            theme: Theme::default(),
+            theme: default_theme(),
+            themes: Vec::new(),
             icons: IconSet::default(),
             profiles: Vec::new(),
             overlap_ignore: None,
@@ -166,6 +169,8 @@ struct RawConfig {
     sidebar_width: Option<i64>,
     away_digest_min: Option<u32>,
     theme: Option<String>,
+    #[serde(default)]
+    themes: BTreeMap<String, RawTheme>,
     overlap_ignore: Option<Vec<String>>,
     update_check: Option<bool>,
     #[serde(default, rename = "profile")]
@@ -179,6 +184,17 @@ struct RawConfig {
     push: RawPush,
     #[serde(default)]
     awake: RawAwake,
+}
+
+/// Serde can't flatten and deny unknown fields at once: every other key is
+/// taken as a color, and `Theme::set` rejects the unknown ones.
+#[derive(Deserialize)]
+struct RawTheme {
+    extends: Option<String>,
+    #[serde(default)]
+    syntax: BTreeMap<String, String>,
+    #[serde(flatten)]
+    colors: BTreeMap<String, String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -269,7 +285,6 @@ pub fn load(path: &Path) -> Result<Config> {
 /// Sets `theme` in the config file at `path`, keeping everything else as
 /// written. The file is read again on every call, and left alone on error.
 pub fn save_theme(path: &Path, name: &str) -> Result<()> {
-    Theme::parse(name).map_err(anyhow::Error::msg)?;
     write_key(path, "theme", name.into())
 }
 
@@ -366,9 +381,10 @@ fn parse(text: &str) -> Result<Config> {
             bail!("invalid diff_split `{other}`: expected \"auto\", \"on\" or \"off\"")
         }
     };
+    let themes = parse_themes(raw.themes)?;
     let theme = match raw.theme {
-        Some(name) => Theme::parse(&name).map_err(anyhow::Error::msg)?,
-        None => Theme::default(),
+        Some(name) => find_theme(name, &themes)?,
+        None => default_theme(),
     };
     if raw.overlap_ignore.iter().flatten().any(String::is_empty) {
         bail!("overlap_ignore has an empty entry");
@@ -417,6 +433,7 @@ fn parse(text: &str) -> Result<Config> {
         sidebar_width,
         away_digest_min: raw.away_digest_min.unwrap_or(5),
         theme,
+        themes,
         icons,
         profiles,
         overlap_ignore: raw.overlap_ignore,
@@ -425,6 +442,62 @@ fn parse(text: &str) -> Result<Config> {
         push,
         awake,
     })
+}
+
+fn default_theme() -> NamedTheme {
+    NamedTheme {
+        name: "default".to_owned(),
+        theme: Theme::default(),
+    }
+}
+
+fn parse_themes(raw: BTreeMap<String, RawTheme>) -> Result<Vec<NamedTheme>> {
+    raw.into_iter()
+        .map(|(name, raw)| {
+            if name.is_empty() {
+                bail!("a theme has an empty name");
+            }
+            if Theme::presets().any(|(preset, _)| preset == name) {
+                bail!("theme `{name}` has the name of a preset");
+            }
+            let theme = parse_theme(raw).with_context(|| format!("theme `{name}`"))?;
+            Ok(NamedTheme { name, theme })
+        })
+        .collect()
+}
+
+fn parse_theme(raw: RawTheme) -> Result<Theme> {
+    let mut theme = match raw.extends {
+        Some(name) => Theme::parse(&name)
+            .map_err(anyhow::Error::msg)
+            .context("extends")?,
+        None => Theme::default(),
+    };
+    // The UI colors come first: unset syntax colors take the final `text`.
+    for (key, value) in raw.colors {
+        let color = parse_color(&value).with_context(|| format!("color `{key}`"))?;
+        theme.set(&key, color).map_err(anyhow::Error::msg)?;
+    }
+    for (key, value) in raw.syntax {
+        let color = parse_color(&value).with_context(|| format!("syntax color `{key}`"))?;
+        theme.set_syntax(&key, color).map_err(anyhow::Error::msg)?;
+    }
+    Ok(theme)
+}
+
+/// The preset or custom theme called `name`.
+fn find_theme(name: String, custom: &[NamedTheme]) -> Result<NamedTheme> {
+    let found = Theme::parse(&name)
+        .ok()
+        .or_else(|| custom.iter().find(|t| t.name == name).map(|t| t.theme));
+    let Some(theme) = found else {
+        let presets = Theme::presets().map(|(preset, _)| preset);
+        let names: Vec<&str> = presets
+            .chain(custom.iter().map(|t| t.name.as_str()))
+            .collect();
+        bail!("unknown theme `{name}`; valid themes: {}", names.join(", "));
+    };
+    Ok(NamedTheme { name, theme })
 }
 
 fn parse_awake(raw: RawAwake) -> Option<Awake> {
@@ -767,15 +840,90 @@ mod tests {
 
     #[test]
     fn parses_theme() {
-        assert_eq!(parse("").unwrap().theme, Theme::default());
+        assert_eq!(parse("").unwrap().theme, default_theme());
+        assert!(parse("").unwrap().themes.is_empty());
         let config = parse("theme = \"tokyo-night\"").unwrap();
-        assert_eq!(config.theme, Theme::parse("tokyo-night").unwrap());
+        assert_eq!(config.theme.name, "tokyo-night");
+        assert_eq!(config.theme.theme, Theme::parse("tokyo-night").unwrap());
+    }
+
+    #[test]
+    fn custom_themes_extend_a_preset() {
+        let config = parse(
+            "theme = \"mine\"\n\
+             [themes.mine]\nextends = \"nord\"\naccent = \"#010203\"\n\
+             [themes.mine.syntax]\ntype = \"#040506\"\n\
+             [themes.also]\n",
+        )
+        .unwrap();
+        let names: Vec<&str> = config.themes.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["also", "mine"]);
+        assert_eq!(config.themes[0].theme, Theme::default());
+        let mut expected = Theme::parse("nord").unwrap();
+        expected.set("accent", Color::from_u32(0x010203)).unwrap();
+        expected
+            .set_syntax("type", Color::from_u32(0x040506))
+            .unwrap();
+        assert_eq!(config.theme.name, "mine");
+        assert_eq!(config.theme.theme, expected);
+        assert_eq!(config.themes[1], config.theme);
+    }
+
+    #[test]
+    fn unset_syntax_colors_take_the_custom_text() {
+        let config = parse(
+            "[themes.mine]\ntext = \"#010203\"\n\
+             [themes.mine.syntax]\ncomment = \"#040506\"\n",
+        )
+        .unwrap();
+        let mut expected = Theme::default();
+        expected.set("text", Color::from_u32(0x010203)).unwrap();
+        expected
+            .set_syntax("comment", Color::from_u32(0x040506))
+            .unwrap();
+        assert_eq!(config.themes[0].theme, expected);
+    }
+
+    #[test]
+    fn rejects_bad_custom_themes() {
+        let cases: [(&str, &[&str]); 7] = [
+            ("[themes.\"\"]", &["empty name"]),
+            ("[themes.nord]", &["`nord`", "preset"]),
+            (
+                "[themes.mine]\nextends = \"other\"\n[themes.other]",
+                &["`mine`", "extends", "`other`"],
+            ),
+            (
+                "[themes.mine]\naccnt = \"#010203\"",
+                &["`mine`", "`accnt`", "accent"],
+            ),
+            (
+                "[themes.mine]\naccent = \"red\"",
+                &["`mine`", "`accent`", "#rrggbb"],
+            ),
+            (
+                "[themes.mine.syntax]\nkind = \"#010203\"",
+                &["`mine`", "`kind`", "type"],
+            ),
+            (
+                "[themes.mine.syntax]\ntype = \"#12\"",
+                &["`mine`", "`type`", "#rrggbb"],
+            ),
+        ];
+        for (text, parts) in cases {
+            let e = error(text);
+            for part in parts {
+                assert!(e.contains(part), "{text}: {e}");
+            }
+        }
     }
 
     #[test]
     fn rejects_unknown_theme() {
-        let e = error("theme = \"solarized\"");
-        assert!(e.contains("solarized") && e.contains("tokyo-night"), "{e}");
+        let e = error("theme = \"solarized\"\n[themes.mine]");
+        for part in ["solarized", "tokyo-night", "mine"] {
+            assert!(e.contains(part), "{e}");
+        }
     }
 
     #[test]
@@ -953,6 +1101,17 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         assert!(save_theme(&path, "solarized").is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn save_theme_takes_a_custom_name_and_keeps_its_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let table = "[themes.mine]\nextends = \"nord\" # base\naccent = \"#010203\"\n";
+        std::fs::write(&path, table).unwrap();
+        save_theme(&path, "mine").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, format!("theme = \"mine\"\n{table}"));
     }
 
     #[test]

@@ -668,8 +668,14 @@ async fn attach(
         sidebar_order: config.sidebar_order,
         away_digest_min: config.away_digest_min,
         theme: config.theme,
+        themes: config.themes,
         save_theme: Box::new(|name| {
             config::save_theme(&paths::config_path(), name).map_err(|e| format!("{e:#}"))
+        }),
+        load_themes: Box::new(|| {
+            config::load(&paths::config_path())
+                .map(|config| config.themes)
+                .map_err(|e| format!("{e:#}"))
         }),
         sidebar_width: config.sidebar_width,
         save_sidebar_width: Box::new(|width| {

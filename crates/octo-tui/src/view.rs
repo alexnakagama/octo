@@ -201,7 +201,7 @@ pub enum Target {
     MenuItem(usize),
     /// Outside the menu, while it is open.
     MenuOutside,
-    /// A row of the theme picker, indexing [`Theme::presets`].
+    /// A theme in the theme picker, indexing [`App::themes`].
     ThemeRow(usize),
     /// Outside the theme picker, while it is open.
     ThemeOutside,
@@ -266,14 +266,17 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
             .then(|| Target::MenuItem(usize::from(row - inner.y)));
     }
     if let Mode::ThemePick { selected } = app.mode {
-        let area = theme_area(screen);
+        let area = theme_area(app, screen);
         if !area.contains(pos) {
             return Some(Target::ThemeOutside);
         }
         let inner = Block::bordered().inner(area);
-        return inner.contains(pos).then(|| {
-            Target::ThemeRow(theme_offset(selected, inner.height) + usize::from(row - inner.y))
-        });
+        if !inner.contains(pos) {
+            return None;
+        }
+        let rows = theme_rows(app);
+        let at = theme_offset(&rows, selected, inner.height) + usize::from(row - inner.y);
+        return rows.get(at).copied().flatten().map(Target::ThemeRow);
     }
     if let Mode::Board { selected } = app.mode {
         let area = board_area(app, screen);
@@ -759,24 +762,47 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_toasts(f, app, areas.main);
 }
 
+/// Most lines of text in a toast.
+const TOAST_LINES: usize = 8;
+
 /// Where each toast goes, with its index in [`App::toasts`]: stacked from the
 /// top-right of `main`, leaving out those there are no rows for.
 pub fn toast_areas(app: &App, main: Rect) -> Vec<(usize, Rect)> {
-    const HEIGHT: u16 = 3;
-    let fits = usize::from(main.height / HEIGHT);
-    let place = |(row, (i, t)): (u16, (usize, &Toast))| {
+    let mut areas = Vec::new();
+    let mut y = main.y;
+    for (i, t) in app.toasts.iter().enumerate() {
         let wanted = u16::try_from(width(&t.text).saturating_add(4)).unwrap_or(u16::MAX);
         let w = wanted.min(main.width / 2);
-        (
-            i,
-            Rect::new(main.right() - w, main.y + row * HEIGHT, w, HEIGHT),
-        )
-    };
-    (0u16..)
-        .zip(app.toasts.iter().enumerate())
-        .take(fits)
-        .map(place)
-        .collect()
+        let rows = toast_rows(t, w, main.height).len();
+        let h = u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(2);
+        if h > main.bottom().saturating_sub(y) {
+            break;
+        }
+        areas.push((i, Rect::new(main.right() - w, y, w, h)));
+        y += h;
+    }
+    areas
+}
+
+/// The text of a toast `w` columns wide on `height` rows, one string per line.
+/// A warning wraps, so that its reason isn't cut off; the rest take one line.
+fn toast_rows(t: &Toast, w: u16, height: u16) -> Vec<String> {
+    // Borders, the glyph and the space after it.
+    let room = usize::from(w.saturating_sub(4));
+    if t.kind != ToastKind::Warn {
+        return vec![truncate(&t.text, room)];
+    }
+    let max = TOAST_LINES
+        .min(usize::from(height.saturating_sub(2)))
+        .max(1);
+    let mut rows = review::wrap(t.text.trim_end(), room);
+    if rows.len() > max {
+        rows.truncate(max);
+        if let Some(last) = rows.last_mut() {
+            *last = truncate(&format!("{last}…"), room);
+        }
+    }
+    rows
 }
 
 fn draw_toasts(f: &mut Frame, app: &App, main: Rect) {
@@ -801,15 +827,21 @@ fn draw_toasts(f: &mut Frame, app: &App, main: Rect) {
             .unwrap_or(color);
         let block = overlay_block(&theme).border_style(Style::default().fg(border));
         let inner = block.inner(area);
-        let room = usize::from(inner.width).saturating_sub(2);
-        let line = Line::from(vec![
-            Span::styled(glyph, Style::default().fg(color)),
-            Span::raw(" "),
-            Span::raw(truncate(&t.text, room)),
-        ]);
+        let lines: Vec<Line> = toast_rows(t, area.width, main.height)
+            .into_iter()
+            .enumerate()
+            .map(|(row, text)| {
+                let mark = if row == 0 { glyph } else { " " };
+                Line::from(vec![
+                    Span::styled(mark, Style::default().fg(color)),
+                    Span::raw(" "),
+                    Span::raw(text),
+                ])
+            })
+            .collect();
         f.render_widget(Clear, area);
         f.render_widget(block, area);
-        f.render_widget(Paragraph::new(line), inner);
+        f.render_widget(Paragraph::new(lines), inner);
     }
 }
 
@@ -3020,15 +3052,32 @@ fn draw_prefix_menu(f: &mut Frame, app: &App, status: Rect) {
     }
 }
 
-/// A preset's swatches: a `●` per color, each between spaces.
+/// A theme's swatches: a `●` per color, each between spaces.
 const SWATCHES_WIDTH: u16 = 11;
+/// Most columns of a theme's name in the picker.
+const THEME_NAME_MAX: usize = 24;
+/// Splits the custom themes from the presets.
+const CUSTOM_THEMES: &str = "custom";
+
+/// The lines of the theme picker: a theme's index in [`App::themes`], or
+/// `None` for the heading of the custom ones. Drawing, scrolling and
+/// hit-testing all go through this.
+fn theme_rows(app: &App) -> Vec<Option<usize>> {
+    let presets = Theme::presets().len();
+    let mut rows: Vec<_> = (0..app.themes().count()).map(Some).collect();
+    if rows.len() > presets {
+        rows.insert(presets, None);
+    }
+    rows
+}
 
 /// The theme picker: bottom right, above the status line, so the sidebar and
 /// pane headers stay visible during the preview.
-fn theme_area(screen: Rect) -> Rect {
-    // Borders, a space on each side of the longest name, and the swatches.
-    let width = theme_name_width() as u16 + SWATCHES_WIDTH + 4;
-    let height = Theme::presets().len() as u16 + 2;
+fn theme_area(app: &App, screen: Rect) -> Rect {
+    // Borders, the mark of the saved theme and the spaces around it and the
+    // longest name, and the swatches.
+    let width = theme_name_width(app) as u16 + SWATCHES_WIDTH + 6;
+    let height = u16::try_from(theme_rows(app).len() + 2).unwrap_or(u16::MAX);
     let above_status = Rect {
         height: screen.height.saturating_sub(1),
         ..screen
@@ -3042,43 +3091,57 @@ fn theme_area(screen: Rect) -> Rect {
     .intersection(above_status)
 }
 
-fn theme_name_width() -> usize {
-    Theme::presets()
-        .map(|(name, _)| name.len())
+fn theme_name_width(app: &App) -> usize {
+    app.themes()
+        .map(|(name, _)| width(name))
         .max()
         .unwrap_or(0)
+        .min(THEME_NAME_MAX)
 }
 
-/// The first row shown when only `height` fit. Used for both drawing and
-/// hit-testing.
-fn theme_offset(selected: usize, height: u16) -> usize {
-    (selected + 1).saturating_sub(usize::from(height))
+/// The first line shown when only `height` fit.
+fn theme_offset(rows: &[Option<usize>], selected: usize, height: u16) -> usize {
+    let at = rows.iter().position(|&row| row == Some(selected));
+    at.map_or(0, |at| (at + 1).saturating_sub(usize::from(height)))
 }
 
 fn draw_theme_menu(f: &mut Frame, app: &App, selected: usize) {
-    let area = theme_area(f.area());
+    let area = theme_area(app, f.area());
     let block = overlay_block(&app.theme()).title(" theme ");
     let inner = block.inner(area);
-    let width = theme_name_width();
+    let name_width = theme_name_width(app);
+    let themes: Vec<_> = app.themes().collect();
+    let rows = theme_rows(app);
     // The highlight covers only the name: a whole-row one would repaint the
     // swatches.
-    let items: Vec<ListItem> = Theme::presets()
-        .enumerate()
-        .map(|(i, (name, preset))| {
-            let label = Span::raw(format!(" {name:<width$} "));
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|&row| {
+            let Some((i, &(name, theme))) = row.and_then(|i| Some((i, themes.get(i)?))) else {
+                let heading = Line::from(format!(" {CUSTOM_THEMES}"));
+                return ListItem::new(heading.fg(app.theme().muted));
+            };
+            let mark = if name == app.saved_theme_name {
+                '✓'
+            } else {
+                ' '
+            };
+            let name = truncate(name, name_width);
+            let pad = " ".repeat(name_width.saturating_sub(width(&name)));
+            let label = Span::raw(format!(" {mark} {name}{pad} "));
             let label = if i == selected {
                 label.style(menu_highlight(&app.theme()))
             } else {
                 label
             };
-            let swatch = Style::default().bg(preset.base);
+            let swatch = Style::default().bg(theme.base);
             let mut spans = vec![label, Span::styled(" ", swatch)];
             for color in [
-                preset.accent,
-                preset.working,
-                preset.waiting,
-                preset.ok,
-                preset.error,
+                theme.accent,
+                theme.working,
+                theme.waiting,
+                theme.ok,
+                theme.error,
             ] {
                 spans.push(Span::styled("●", swatch.fg(color)));
                 spans.push(Span::styled(" ", swatch));
@@ -3087,8 +3150,8 @@ fn draw_theme_menu(f: &mut Frame, app: &App, selected: usize) {
         })
         .collect();
     let mut state = ListState::default()
-        .with_offset(theme_offset(selected, inner.height))
-        .with_selected(Some(selected));
+        .with_offset(theme_offset(&rows, selected, inner.height))
+        .with_selected(rows.iter().position(|&row| row == Some(selected)));
     f.render_widget(Clear, area);
     f.render_stateful_widget(List::new(items).block(block), area, &mut state);
 }
@@ -4244,9 +4307,7 @@ fn help_column(sections: &[help::Section], theme: &Theme) -> Vec<Line<'static>> 
 /// The versions and the theme in use.
 fn help_footer(app: &App) -> String {
     let version = env!("CARGO_PKG_VERSION");
-    let theme = Theme::presets()
-        .find(|(_, preset)| *preset == app.saved_theme)
-        .map_or("custom", |(name, _)| name);
+    let theme = &app.saved_theme_name;
     let mut footer = format!(" octo {version} · theme {theme}");
     if app.server_version != version {
         footer.push_str(&format!(" · server {}", app.server_version));
@@ -4409,6 +4470,7 @@ mod tests {
 
     use super::*;
     use crate::app::{Action, CatchUpView, Launch, PrPreview, SIDEBAR_MAX, SIDEBAR_MIN};
+    use crate::theme::NamedTheme;
     use octo_protocol::CatchUp;
     use octo_protocol::{RepoInfo, WebStatus};
     use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -4801,6 +4863,29 @@ mod tests {
         let main = Rect::new(30, 0, 70, 20);
         assert_eq!(toast_areas(&app, main), [(0, Rect::new(65, 0, 35, 3))]);
         let shown = screen(&app, 100, 20);
+        assert!(shown.lines().nth(1).unwrap().contains('…'), "{shown}");
+    }
+
+    #[test]
+    fn long_warning_wraps_to_show_its_end() {
+        let text = format!("{} the reason", "x".repeat(60));
+        let mut app = toast_app(&["older", text.as_str()]);
+        app.toasts.remove(0);
+        app.toasts.push(Toast {
+            text,
+            kind: ToastKind::Warn,
+            pane: None,
+            born: Instant::now(),
+        });
+        let main = Rect::new(30, 0, 70, 20);
+        let areas = toast_areas(&app, main);
+        assert_eq!(areas[0], (0, Rect::new(65, 0, 35, 5)));
+        // The next one starts under it.
+        assert_eq!(areas[1].1.y, 5);
+        let shown = screen(&app, 100, 20);
+        assert!(shown.contains("reason"), "{shown}");
+        // Cut with a mark when there are too few rows.
+        let shown = screen(&app, 100, 4);
         assert!(shown.lines().nth(1).unwrap().contains('…'), "{shown}");
     }
 
@@ -6957,7 +7042,7 @@ mod tests {
         let height = Theme::presets().count() as u16 + 3;
         let mut term = Terminal::new(TestBackend::new(110, height)).unwrap();
         term.draw(|f| draw(f, &app)).unwrap();
-        let area = theme_area(Rect::new(0, 0, 110, height));
+        let area = theme_area(&app, Rect::new(0, 0, 110, height));
         for (i, (name, preset)) in Theme::presets().enumerate() {
             let y = area.y + 1 + i as u16;
             let row = row_text(&term, y);
@@ -7001,7 +7086,7 @@ mod tests {
         let mut app = worktree_app(AgentState::Idle, 1);
         command(&mut app, 't');
         let screen = Rect::new(0, 0, 110, 12);
-        let area = theme_area(screen);
+        let area = theme_area(&app, screen);
         assert_eq!((area.right(), area.bottom()), (110, 11));
         assert_eq!(
             hit(&app, screen, area.x + 2, area.y + 3),
@@ -7024,12 +7109,78 @@ mod tests {
             term.draw(|f| draw(f, &app)).unwrap();
             let screen = Rect::new(0, 0, w, h);
             hit(&app, screen, 0, 0);
-            assert_eq!(theme_area(screen).intersection(screen), theme_area(screen));
+            let area = theme_area(&app, screen);
+            assert_eq!(area.intersection(screen), area);
         }
         // Two rows fit, so the list has scrolled to the selected last one.
         let screen = Rect::new(0, 0, 40, 5);
         let last = Theme::presets().len() - 1;
         assert_eq!(hit(&app, screen, 38, 2), Some(Target::ThemeRow(last)));
+    }
+
+    /// The picker open with two custom themes, the first one saved.
+    fn picking_custom() -> App {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        app.custom_themes = ["mine", "a name far too long for the theme picker"]
+            .map(|name| NamedTheme {
+                name: name.to_owned(),
+                theme: Theme::default(),
+            })
+            .into();
+        app.saved_theme_name = "mine".to_owned();
+        command(&mut app, 't');
+        app
+    }
+
+    #[test]
+    fn theme_menu_groups_custom_themes_under_a_heading() {
+        let mut app = picking_custom();
+        let presets = Theme::presets().len();
+        let height = presets as u16 + 6;
+        let screen = Rect::new(0, 0, 110, height);
+        let area = theme_area(&app, screen);
+        let (heading, mine) = (area.y + 1 + presets as u16, area.y + 2 + presets as u16);
+
+        assert_eq!(
+            hit(&app, screen, area.x + 2, mine),
+            Some(Target::ThemeRow(presets))
+        );
+        assert_eq!(
+            hit(&app, screen, area.x + 2, mine + 1),
+            Some(Target::ThemeRow(presets + 1))
+        );
+        assert_eq!(hit(&app, screen, area.x + 2, heading), None);
+
+        // The mark stays on the saved theme while another one is previewed.
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let mut term = Terminal::new(TestBackend::new(110, height)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        assert!(row_text(&term, heading).contains("custom"));
+        assert!(row_text(&term, mine).contains("✓ mine"));
+        let long = row_text(&term, mine + 1);
+        assert!(long.contains("a name far too long for… "), "{long}");
+        assert!(!long.contains('✓'), "{long}");
+    }
+
+    #[test]
+    fn theme_menu_scrolls_past_the_heading() {
+        let mut app = picking_custom();
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        // Two lines fit: the heading leaves room for the two custom themes.
+        let screen = Rect::new(0, 0, 60, 5);
+        let presets = Theme::presets().len();
+        assert_eq!(hit(&app, screen, 58, 1), Some(Target::ThemeRow(presets)));
+        assert_eq!(
+            hit(&app, screen, 58, 2),
+            Some(Target::ThemeRow(presets + 1))
+        );
+    }
+
+    #[test]
+    fn theme_menu_without_custom_themes_has_no_heading() {
+        let mut app = worktree_app(AgentState::Idle, 1);
+        command(&mut app, 't');
+        assert!(theme_rows(&app).iter().all(Option::is_some));
     }
 
     #[test]

@@ -330,7 +330,7 @@ prefix = "C-a"                # C-<char> or C-Space (default: C-b)
 theme = "tokyo-night"         # default, octo, catppuccin-mocha,
                               # catppuccin-latte, tokyo-night, gruvbox-dark,
                               # rose-pine, rose-pine-dawn (light), nord,
-                              # kanagawa or everforest-dark
+                              # kanagawa, everforest-dark or one of [themes]
 sidebar_order = "attention"   # default: grouped by state; or "created",
                               # a flat list you can drag to reorder
 sidebar_width = 30            # 20 to 80; dragging the sidebar's edge saves it
@@ -367,6 +367,10 @@ url = "https://ntfy.sh/octo-REPLACE-WITH-A-LONG-RANDOM-STRING"
 # token = "tk_..."            # optional, sent as a bearer token
 delay_s = 30                  # push if still waiting after this long; 0 = at once
 actions = false               # answer buttons on the push; needs [web] reply
+
+[themes.mine]                 # your own theme; see the agent hook setup doc
+extends = "nord"              # the preset to start from
+accent = "#ff8800"
 
 [awake]                       # no automatic sleep while agents work
 enabled = true                # false leaves sleep to your system

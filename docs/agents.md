@@ -610,6 +610,35 @@ port = 7878                 # default; 0 picks a free port
 bind = "0.0.0.0"            # default, every interface; must be an IP address
 reply = false               # default; true lets the page type into agents
 spawn = false               # default; true (with reply) lets the page start agents
+
+[themes.mine]               # a theme of your own, picked as "mine"
+extends = "nord"            # the preset to start from (default: "default")
+base = "#101014"            # background of the sidebar and overlays
+text = "#e6e6e6"            # main text
+muted = "#8a8a99"           # secondary text
+tab = "#a0a0b0"             # a workspace in the bar that isn't current
+border = "#3a3a48"          # sidebar edge and split dividers
+accent = "#ff8800"          # highlights
+on_accent = "#101014"       # text on an accent or state-colored background
+status_bg = "#181820"       # status line
+surface = "#1c1c24"         # workspace bar and unfocused pane headers
+selection = "#2c2c3a"       # focused sidebar entry and selected menu row
+surface_focused = "#262633" # focused pane header
+starting = "#7aa2f7"        # agent states
+working = "#e0af68"
+waiting = "#f7768e"
+idle = "#9ece6a"
+ok = "#9ece6a"              # successful exit and added lines
+error = "#f7768e"           # failed exit and removed lines
+warn = "#e0af68"            # warnings
+
+[themes.mine.syntax]        # code in the diff view
+keyword = "#bb9af7"
+string = "#9ece6a"
+comment = "#6b7089"
+number = "#ff9e64"
+type = "#2ac3de"
+function = "#7aa2f7"
 ```
 
 - `layout` and `max_tiles` are still accepted but ignored; split with prefix `|` or `-`
@@ -652,15 +681,24 @@ spawn = false               # default; true (with reply) lets the page start age
   45 neither is drawn. Agents in the rail can be clicked and right-clicked; if they
   don't all fit, only the counts are shown ([ADR 0033](decisions/0033-slim-sidebar.md)).
 - Prefix `t` lists the themes and previews the selected one. Enter (or a click)
-  applies it and saves it as `theme`; Esc goes back. This is the only key octo writes
-  to the file: comments and formatting are kept, and the file is created if missing.
+  applies it and saves it as `theme`; Esc goes back. Your own themes come after the
+  presets, under `custom`, and `✓` marks the saved one. Opening the list reads
+  `[themes]` again, so you can edit a color and see it without detaching; if the file
+  is invalid, the old themes stay and a toast says why. Picking a theme writes only the
+  `theme` key: comments and formatting are kept, and the file is created if missing.
   If saving fails, a toast says why and the theme lasts until you detach
   ([ADR 0020](decisions/0020-theme-picker.md)).
 - `theme` is one of `default`, `octo`, `catppuccin-mocha`, `catppuccin-latte` (light),
   `tokyo-night`, `gruvbox-dark`, `rose-pine`, `rose-pine-dawn` (light), `nord`,
-  `kanagawa` or `everforest-dark`. It colors octo's bars, sidebar, headers, menus
-  and diff view, not what the agents print. All but `default` need a truecolor
+  `kanagawa`, `everforest-dark` or the name of one of your own. It colors octo's bars,
+  sidebar, headers, menus and diff view, not what the agents print. All but `default`
+  need a truecolor
   terminal; without one their colors are approximated or wrong.
+- `[themes.<name>]` defines a theme: a preset (`extends`) with some colors changed.
+  Every key in the example above is optional, and colors are `#rrggbb`. Custom themes
+  can't extend each other or take a preset's name. On `default`, which has no syntax
+  colors, setting one turns highlighting on and the others use `text`. Low contrast
+  isn't checked ([ADR 0099](decisions/0099-custom-themes.md)).
 - `overlap_ignore` lists files that don't count as
   [overlapping](#overlapping-changes). An entry without `/` matches a file name
   anywhere; with one, it is a path from the repository's root and everything below it.
@@ -699,7 +737,7 @@ spawn = false               # default; true (with reply) lets the page start age
 - Precedence: `OCTO_NOTIFY_CMD` and `OCTO_AGENT_HOOKS` win over the file.
 - `C-[`, `C-m` and `C-i` are not valid prefixes (they are Esc, Enter and Tab).
 - An invalid file (bad TOML, unknown key, empty name or command, duplicate profile,
-  bad prefix, unknown theme) makes `octo` print the error and exit. `octo hook` and
+  bad prefix, unknown theme, a broken `[themes]` table) makes `octo` print the error and exit. `octo hook` and
   `octo kill-server` ignore the file.
 - Settings are read once at startup. The daemon uses the profiles, notifier,
   hooks, `[web]` and `overlap_ignore` settings it started with, so after changing them run `octo kill-server`

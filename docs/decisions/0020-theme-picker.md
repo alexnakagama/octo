@@ -1,7 +1,7 @@
 # ADR 0020: Live theme picker
 
 Status: Accepted, amended by [ADR 0092](0092-sidebar-resize.md) (`sidebar_width` is
-written back too)
+written back too) and [ADR 0099](0099-custom-themes.md) (custom themes)
 Date: 2026-12-11
 
 Builds on [ADR 0019](0019-themes.md) (themes) and [0009](0009-config-file.md) (config
