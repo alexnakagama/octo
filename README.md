@@ -100,7 +100,7 @@ so they don't overwrite each other's files.
 
 - Mouse support, scrollback search and copy over SSH (OSC 52).
 - [Remote sessions](#remote-sessions): the UI here, the agents on another machine.
-- Command palette and eleven themes.
+- Command palette, eleven themes and [your own](#configuration).
 - A scriptable CLI: `new`, `send`, `wait`, `capture`, `diff`, `ls --json`.
 
 ## Install
@@ -121,7 +121,7 @@ Each [release](https://github.com/alexnakagama/octo/releases/latest) has archive
 for x86_64 and aarch64, on Linux (static) and macOS.
 
 ```sh
-VERSION=v0.21.0
+VERSION=v0.22.0
 TARGET=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl,
                                    #    x86_64-apple-darwin, aarch64-apple-darwin
 curl -LO "https://github.com/alexnakagama/octo/releases/download/$VERSION/octo-$VERSION-$TARGET.tar.gz"
