@@ -228,7 +228,8 @@ running until the state matches or the pane goes away
   pinned and unpinned, [ADR 0094](decisions/0094-sidebar-pin.md)) or the workspace bar
   ([ADR 0087](decisions/0087-workspace-drag-sort.md)), and drag to copy a pane's text,
   done in the client from a frozen copy of its screen
-  ([ADR 0022](decisions/0022-copy-selection.md)).
+  ([ADR 0022](decisions/0022-copy-selection.md)). Ctrl+click opens a URL written out in
+  a pane (`link.rs`); OSC 8 links, whose URL is hidden behind other text, don't work.
 - A restored pane starts with an empty screen, and only Claude and Codex resume their
   conversation ([ADR 0008](decisions/0008-session-restore.md),
   [ADR 0047](decisions/0047-codex-support.md)).

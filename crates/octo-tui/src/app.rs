@@ -204,6 +204,8 @@ pub struct App {
     pub workspace_drag: Option<WorkspaceDrag>,
     /// The sidebar's edge being dragged.
     pub sidebar_resize: Option<SidebarResize>,
+    /// The left button is down since it opened a link.
+    link_pressed: bool,
     /// When the sidebar's edge was last pressed, unless it was dragged since.
     sidebar_press: Option<Instant>,
     /// Text being selected with the mouse.
@@ -296,6 +298,7 @@ impl App {
             sidebar_drag: None,
             workspace_drag: None,
             sidebar_resize: None,
+            link_pressed: false,
             sidebar_press: None,
             selection: None,
             search: None,
@@ -412,7 +415,7 @@ impl App {
         counts
     }
 
-    fn set_flash(&mut self, msg: impl Into<String>) {
+    pub fn set_flash(&mut self, msg: impl Into<String>) {
         self.toast(msg.into(), ToastKind::Info, None);
     }
 

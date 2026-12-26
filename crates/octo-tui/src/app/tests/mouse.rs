@@ -558,3 +558,41 @@ fn selection_is_cleared_by_focus_change_removal_and_resize() {
     );
     assert!(a.selection.is_none());
 }
+
+#[test]
+fn ctrl_click_opens_the_link_under_the_pointer() {
+    let mut a = two();
+    // The program asked for the mouse, with SGR encoding.
+    a.on_server(ServerMsg::Snapshot {
+        pane: PaneId(1),
+        seq: 1,
+        size: Size { rows: 3, cols: 40 },
+        data: b"\x1b[?1000h\x1b[?1006hsee https://a.example/x now".to_vec(),
+    });
+    let on = |col| {
+        Some(Target::Term {
+            pane: PaneId(1),
+            col,
+            row: 0,
+        })
+    };
+    let ctrl = |ev: MouseEvent| MouseEvent {
+        modifiers: KeyModifiers::CONTROL,
+        ..ev
+    };
+    let open = vec![Action::OpenLink("https://a.example/x".into())];
+    assert_eq!(a.on_mouse(ctrl(click()), on(6)), open);
+    // The release isn't passed on, whether or not Ctrl is still held.
+    assert_eq!(a.on_mouse(release(), on(6)), vec![]);
+
+    // Anything else still reaches the program, releases included.
+    for ev in [click(), release()] {
+        assert!(matches!(a.on_mouse(ev, on(6))[..], [Action::Send(_)]));
+        assert!(matches!(a.on_mouse(ctrl(ev), on(0))[..], [Action::Send(_)]));
+    }
+
+    // It works in a pane without the focus, and leaves the focus alone.
+    a.show(PaneId(2));
+    assert_eq!(a.on_mouse(ctrl(click()), on(6)), open);
+    assert_eq!(a.focused(), Some(PaneId(2)));
+}

@@ -98,7 +98,7 @@ so they don't overwrite each other's files.
 
 **Terminal comforts**
 
-- Mouse support, scrollback search and copy over SSH (OSC 52).
+- Mouse support, Ctrl+click to open links, scrollback search and copy over SSH (OSC 52).
 - [Remote sessions](#remote-sessions): the UI here, the agents on another machine.
 - Command palette, eleven themes and [your own](#configuration).
 - A scriptable CLI: `new`, `send`, `wait`, `capture`, `diff`, `ls --json`.

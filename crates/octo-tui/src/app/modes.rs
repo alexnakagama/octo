@@ -16,6 +16,8 @@ pub enum Action {
     },
     /// Put this text on the system clipboard.
     Copy(String),
+    /// Open this URL in the browser.
+    OpenLink(String),
     /// Keep the theme of this name for future sessions.
     SaveTheme(String),
     /// Read the custom themes again and pass them to [`App::themes_loaded`].

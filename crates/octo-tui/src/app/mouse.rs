@@ -11,6 +11,7 @@ use super::App;
 use super::modes::{Action, MenuFor, Mode};
 use super::sidebar::{SidebarDrag, SidebarOrder};
 use crate::keys;
+use crate::link;
 use crate::select::Selection;
 use crate::view::Target;
 
@@ -49,6 +50,9 @@ impl App {
         // A drag in progress is ours: the program under the pointer must not
         // see it.
         if let Some(actions) = self.on_selecting(&ev) {
+            return actions;
+        }
+        if let Some(actions) = self.on_link(&ev, target) {
             return actions;
         }
         if let Some(resize) = self.sidebar_resize {
@@ -343,6 +347,37 @@ impl App {
             self.sidebar_drag = Some(SidebarDrag { pane, over: None });
         }
         actions
+    }
+
+    /// Ctrl+click on a link opens it, even if the program under it uses the
+    /// mouse; that program sees neither the press nor its release.
+    /// `None` means the caller should go on.
+    fn on_link(&mut self, ev: &MouseEvent, target: Option<Target>) -> Option<Vec<Action>> {
+        if self.link_pressed {
+            match ev.kind {
+                MouseEventKind::Drag(MouseButton::Left) => return Some(Vec::new()),
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.link_pressed = false;
+                    return Some(Vec::new());
+                }
+                // The release was lost; this press starts over.
+                MouseEventKind::Down(_) => self.link_pressed = false,
+                _ => {}
+            }
+        }
+        if ev.kind != MouseEventKind::Down(MouseButton::Left)
+            || !ev.modifiers.contains(KeyModifiers::CONTROL)
+            || !matches!(self.mode, Mode::Normal | Mode::Scroll)
+        {
+            return None;
+        }
+        let Some(Target::Term { pane, col, row }) = target else {
+            return None;
+        };
+        let entry = self.panes.iter().find(|p| p.info.id == pane)?;
+        let url = link::at(entry.mirror.screen(), col, row)?;
+        self.link_pressed = true;
+        Some(vec![Action::OpenLink(url)])
     }
 
     /// Ends a drag in the workspace bar, released over `target`.

@@ -17,6 +17,7 @@ mod highlight;
 pub mod icons;
 mod issues;
 mod keys;
+mod link;
 mod logo;
 mod mirror;
 mod notify;
@@ -396,6 +397,15 @@ pub async fn run(conn: Connection, welcome: Welcome, opts: TuiOptions) -> io::Re
                     }
                 }
                 Action::Copy(text) => clipboard::copy(text)?,
+                Action::OpenLink(url) => {
+                    if link::open(&url) {
+                        app.set_flash("opening link");
+                    } else {
+                        clipboard::copy(url)?;
+                        app.set_flash("no browser here: link copied");
+                    }
+                    frames.request_now();
+                }
                 Action::SaveTheme(name) => {
                     let result = (opts.save_theme)(&name);
                     app.theme_saved(&name, result);

@@ -358,6 +358,15 @@ octo writes the text to the clipboard with OSC 52, which also works over SSH, an
 nothing arrives over SSH or inside tmux, check that your terminal (or tmux's
 `set-clipboard`) allows OSC 52.
 
+## Opening links
+
+Ctrl+click an `http` or `https` URL in a pane to open it in your browser, even if the
+program in the pane uses the mouse. With `--host` it opens on your machine. If octo
+itself runs where there is no display, such as inside an SSH login, the URL is copied
+instead. Only a URL written out on screen works, not a link behind other text, and one
+that the program broke into lines itself opens only up to the break. With
+`mouse = false`, links are left to your terminal.
+
 ## Reviewing changes
 
 On a pane with a worktree, prefix `v` shows what the agent changed, new files
