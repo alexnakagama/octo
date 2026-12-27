@@ -106,7 +106,11 @@ fn reply_is_refused_where_it_cannot_be_given() {
     assert_eq!(a.reply, None);
 
     a.panes[0].info.command = vec!["/bin/zsh".into()];
-    a.panes[0].info.activity = None;
+    // Listed for what an agent started in it by hand reports.
+    a.panes[0].info.activity = Some(octo_protocol::Activity {
+        kind: ActivityKind::TurnDone,
+        text: String::new(),
+    });
     a.on_key(press(KeyCode::Char('r')));
     assert_eq!(a.flash(), Some("can't reply: it is a shell"));
 }

@@ -89,7 +89,7 @@ pub fn hit(app: &App, screen: Rect, col: u16, row: u16) -> Option<Target> {
             let card = grid.cards(selected).into_iter().find(|c| c.1.contains(pos));
             return Some(card.map_or(Target::OverviewOutside, |(i, _)| Target::OverviewRow(i)));
         }
-        let area = overview_area(screen, app.overview_order().len());
+        let area = overview_area(screen, app.overview_order().len().max(1));
         if !area.contains(pos) {
             return Some(Target::OverviewOutside);
         }

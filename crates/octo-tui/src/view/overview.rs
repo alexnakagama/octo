@@ -105,7 +105,7 @@ pub fn overview_cols(app: &App, screen: Rect) -> usize {
     overview_grid(app, screen).map_or(0, |grid| grid.cols())
 }
 
-/// Every pane, waiting ones first (oldest first), then the rest: a card each,
+/// Every agent, waiting ones first (oldest first), then the rest: a card each,
 /// or a row each when the screen is too small for cards.
 pub(super) fn draw_overview(f: &mut Frame, app: &App, selected: usize) {
     let order = app.overview_order();
@@ -142,7 +142,7 @@ pub(super) fn draw_overview(f: &mut Frame, app: &App, selected: usize) {
 }
 
 fn draw_overview_list(f: &mut Frame, app: &App, order: &[PaneId], selected: usize) {
-    let area = overview_area(f.area(), order.len());
+    let area = overview_area(f.area(), order.len().max(1));
     let inner_width = usize::from(area.width.saturating_sub(2));
     let now = octo_protocol::now_ms();
 
@@ -196,6 +196,14 @@ fn draw_overview_list(f: &mut Frame, app: &App, order: &[PaneId], selected: usiz
             ListItem::new(Line::from(spans))
         })
         .collect();
+    if items.is_empty() {
+        let empty = Paragraph::new(" no agents")
+            .style(Style::default().fg(app.theme().muted))
+            .block(overlay_block(&app.theme()).title(" overview "));
+        f.render_widget(Clear, area);
+        f.render_widget(empty, area);
+        return;
+    }
     let list = List::new(items)
         .block(overlay_block(&app.theme()).title(" overview "))
         .highlight_style(Style::default().bg(app.theme().selection).bold());

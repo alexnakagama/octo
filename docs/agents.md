@@ -60,7 +60,8 @@ Agents without hooks show none.
 The overview shows a card per agent with the end of its screen, without the input
 box, and a list if the terminal is too small for cards. Move with the arrows or
 `h`/`j`/`k`/`l`, then press Enter or click a card
-([ADR 0026](decisions/0026-overview-cards.md)).
+([ADR 0026](decisions/0026-overview-cards.md)). Shells are left out, unless an agent
+started by hand in one reports through its hooks.
 
 Press `r` to reply to the selected agent. At a permission prompt, `1`/`2`/`3`
 choose and `d` denies, without Enter (not in the list). Otherwise type one line and

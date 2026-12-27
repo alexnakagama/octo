@@ -46,7 +46,7 @@ pub enum Mode {
     Scroll,
     /// Reading what the focused pane's agent changed, held in [`App::diff`].
     Diff,
-    /// Browsing every pane in [`App::overview_order`].
+    /// Browsing the agents in [`App::overview_order`].
     Overview {
         selected: usize,
     },

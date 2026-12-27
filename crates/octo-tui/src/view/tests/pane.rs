@@ -352,6 +352,7 @@ fn exit_card_lines_cover_code_signal_and_unknown_spawn() {
         lines.iter().map(|l| l.to_string()).collect()
     };
     let mut info = many(1).panes[0].info.clone();
+    info.command = vec!["sh".into()];
     info.spawned_at = 1_000_000;
     info.state_since = 1_000_000 + 42 * 60_000;
     let now = info.state_since + 3 * 60_000;

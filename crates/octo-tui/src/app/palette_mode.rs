@@ -19,7 +19,7 @@ impl App {
             let ws = self.workspaces.iter().find(|w| w.id == id);
             ws.map_or("", |w| w.name.as_str())
         };
-        let mut order = self.overview_order();
+        let mut order = self.attention_order();
         order.sort_by_key(|&id| Some(id) == self.focused);
         let agents = order
             .into_iter()

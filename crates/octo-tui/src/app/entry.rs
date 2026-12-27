@@ -19,6 +19,12 @@ pub(crate) fn is_shell(info: &PaneInfo) -> bool {
         .is_some_and(|name| SHELLS.contains(&name))
 }
 
+/// A shell no agent was started in by hand: such an agent's hooks report what
+/// it does and its usage.
+pub(super) fn is_plain_shell(info: &PaneInfo) -> bool {
+    is_shell(info) && info.activity.is_none() && info.usage.is_none()
+}
+
 /// How long a state change glows, in ticks of [`App::frame`].
 pub const PULSE_FRAMES: usize = 12;
 

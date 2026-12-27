@@ -4,11 +4,24 @@ use octo_protocol::PaneId;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use super::App;
+use super::entry::is_plain_shell;
 use super::modes::{Action, Mode};
 
 impl App {
-    /// Overview rows: waiting panes by age, then the rest by id.
+    /// Overview rows: the agents of [`Self::attention_order`], without the
+    /// plain shells.
     pub fn overview_order(&self) -> Vec<PaneId> {
+        let mut order = self.attention_order();
+        order.retain(|&id| {
+            self.panes
+                .iter()
+                .any(|p| p.info.id == id && !is_plain_shell(&p.info))
+        });
+        order
+    }
+
+    /// Every pane: waiting ones by age, then the rest by id.
+    pub(super) fn attention_order(&self) -> Vec<PaneId> {
         let mut order = self.waiting_by_age();
         let mut rest: Vec<PaneId> = self
             .panes
@@ -21,14 +34,18 @@ impl App {
         order
     }
 
-    /// Selects pane `id` in the overview, if it is open and lists that pane.
+    /// Selects pane `id` in the overview, if it is open. When it doesn't list
+    /// that pane, only keeps the selection on a card.
     pub(super) fn overview_select(&mut self, id: PaneId) {
-        if !matches!(self.mode, Mode::Overview { .. }) {
+        let Mode::Overview { selected } = self.mode else {
             return;
-        }
-        if let Some(selected) = self.overview_order().iter().position(|&p| p == id) {
-            self.mode = Mode::Overview { selected };
-        }
+        };
+        let order = self.overview_order();
+        let last = order.len().saturating_sub(1);
+        let at = order.iter().position(|&p| p == id);
+        self.mode = Mode::Overview {
+            selected: at.unwrap_or(selected.min(last)),
+        };
     }
 
     pub(super) fn on_key_overview(&mut self, key: KeyEvent, selected: usize) -> Vec<Action> {

@@ -55,7 +55,7 @@ fn info(id: u32, state: AgentState) -> PaneInfo {
         workspace: WorkspaceId(1),
         name: format!("p{id}"),
         profile: "shell".into(),
-        command: vec!["sh".into()],
+        command: vec!["claude".into()],
         cwd: None,
         state,
         title: None,

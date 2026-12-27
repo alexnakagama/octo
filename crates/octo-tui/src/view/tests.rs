@@ -261,7 +261,7 @@ fn many(n: u32) -> App {
             workspace: octo_protocol::WorkspaceId(1),
             name: format!("agent-{i}"),
             profile: "shell".into(),
-            command: vec!["sh".into()],
+            command: vec!["claude".into()],
             cwd: None,
             state: AgentState::Idle,
             title: None,

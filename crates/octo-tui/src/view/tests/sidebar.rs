@@ -945,6 +945,7 @@ fn focusing_an_agent_moves_no_sidebar_rows() {
 fn sidebar_shows_the_folder_of_a_shell() {
     let mut app = many(1);
     app.home = Some("/home/u".into());
+    app.panes[0].info.command = vec!["sh".into()];
     app.panes[0].info.cwd = Some("/home/u/code/octo".into());
     app.panes[0].info.title = Some("u@host".into());
     let line = |app: &App, total| {

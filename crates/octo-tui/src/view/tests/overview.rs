@@ -295,3 +295,12 @@ fn overview_falls_back_to_the_list_on_a_small_screen() {
     // The border belongs to the list but is no row.
     assert_eq!(hit(&app, screen, area.x, area.y), None);
 }
+
+#[test]
+fn overview_says_when_there_are_no_agents() {
+    let mut app = worktree_app(AgentState::Idle, 1);
+    app.panes[0].info.command = vec!["/bin/zsh".into()];
+    command(&mut app, 'o');
+    let text = screen(&app, 80, 20);
+    assert!(text.contains("no agents"), "{text}");
+}

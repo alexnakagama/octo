@@ -28,8 +28,11 @@ fn board_cards_settle_like_sidebar_groups() {
 fn board_lists_oldest_first_and_counts_the_quiet() {
     let since = |id, state, state_since| PaneInfo {
         state_since,
-        command: vec!["claude".into()],
         ..info(id, state)
+    };
+    let shell = PaneInfo {
+        command: vec!["sh".into()],
+        ..info(7, AgentState::Idle)
     };
     let a = app(vec![
         since(1, AgentState::Working, 20),
@@ -38,7 +41,7 @@ fn board_lists_oldest_first_and_counts_the_quiet() {
         since(4, AgentState::Idle, 0),
         since(5, AgentState::Exited { code: Some(0) }, 0),
         since(6, AgentState::Exited { code: Some(1) }, 0),
-        info(7, AgentState::Idle),
+        shell,
     ]);
     assert_eq!(a.board_columns()[0], [PaneId(2), PaneId(1), PaneId(3)]);
     assert_eq!(a.board_quiet(), (1, 2), "the shell is not counted");

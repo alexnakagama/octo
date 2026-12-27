@@ -413,7 +413,7 @@ impl App {
             self.splits = self.focused.map(Splits::new);
         }
         if let Mode::Overview { selected } = self.mode {
-            let last = self.panes.len().saturating_sub(1);
+            let last = self.overview_order().len().saturating_sub(1);
             self.mode = Mode::Overview {
                 selected: selected.min(last),
             };

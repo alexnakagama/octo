@@ -109,3 +109,32 @@ fn mouse_wheel_moves_overview_selection_and_diff() {
     a.on_mouse(wheel(MouseEventKind::ScrollUp), Some(Target::Diff));
     assert_eq!(a.diff.as_ref().map(|d| d.offset), Some(0));
 }
+
+fn shell(id: u32) -> PaneInfo {
+    PaneInfo {
+        command: vec!["/bin/zsh".into()],
+        ..info(id, AgentState::Idle)
+    }
+}
+
+#[test]
+fn overview_leaves_plain_shells_out() {
+    let mut by_hand = shell(3);
+    by_hand.activity = Some(octo_protocol::Activity {
+        kind: ActivityKind::Tool,
+        text: "Edit a.rs".into(),
+    });
+    let mut a = app(vec![shell(1), info(2, AgentState::Idle), by_hand]);
+    assert_eq!(a.overview_order(), [2, 3].map(PaneId));
+    // The palette still finds the shell.
+    let listed = a
+        .palette_lines()
+        .iter()
+        .any(|l| matches!(l, PaletteLine::Row(PaletteRow::Pane(PaneId(1)))));
+    assert!(listed);
+
+    // The agent in pane 3 is gone: the selection stays on a card.
+    a.mode = Mode::Overview { selected: 1 };
+    a.on_server(ServerMsg::PaneUpdated(shell(3)));
+    assert_eq!(a.mode, Mode::Overview { selected: 0 });
+}
